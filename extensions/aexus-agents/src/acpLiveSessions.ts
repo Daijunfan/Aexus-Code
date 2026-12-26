@@ -261,10 +261,57 @@ async function clineSessions(since: number): Promise<LiveSession[]> {
 	return sessions;
 }
 
+export function parseAntigravityAnnotationTitle(text: string): string | undefined {
+	const match = /^title\s*:\s*("(?:[^"\\\r\n]|\\.)*")/m.exec(text);
+	if (!match) { return undefined; }
+	try {
+		const parsed = JSON.parse(match[1]);
+		return typeof parsed === 'string' && parsed.trim() ? parsed.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+const annotationTitleCache = new Map<string, { mtimeMs: number; size: number; title?: string }>();
+
+export async function readAntigravityAnnotationTitle(home: string, id: string): Promise<{ readonly title?: string; readonly mtimeMs: number } | undefined> {
+	const file = path.join(home, 'annotations', id + '.pbtxt');
+	let stat;
+	try {
+		stat = await fs.stat(file);
+	} catch {
+		annotationTitleCache.delete(file);
+		return undefined;
+	}
+	const cached = annotationTitleCache.get(file);
+	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+		return { title: cached.title, mtimeMs: stat.mtimeMs };
+	}
+	try {
+		const text = await fs.readFile(file, 'utf8');
+		const title = parseAntigravityAnnotationTitle(text);
+		if (annotationTitleCache.has(file)) { annotationTitleCache.delete(file); }
+		annotationTitleCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, title });
+		while (annotationTitleCache.size > 512) {
+			const oldest = annotationTitleCache.keys().next().value;
+			if (oldest === undefined) { break; }
+			annotationTitleCache.delete(oldest);
+		}
+		return { title, mtimeMs: stat.mtimeMs };
+	} catch {
+		annotationTitleCache.delete(file);
+		return undefined;
+	}
+}
+
 export class AcpLiveSessions {
 	private readonly tails = new Map<string, { size: number; mtimeMs: number; seen: number; cascade: Cascade }>();
 	private dshDirectoryTime = 0;
 	private dshOpen: Array<NativeSession & { start: number; blocked: boolean }> = [];
+
+	private readAnnotationTitle(home: string, id: string): Promise<{ readonly title?: string; readonly mtimeMs: number } | undefined> {
+		return readAntigravityAnnotationTitle(home, id);
+	}
 
 	private async tail(file: string, owner?: string): Promise<Cascade> {
 		const { size, mtimeMs } = await fs.stat(file);
@@ -336,10 +383,15 @@ export class AcpLiveSessions {
 			if (!modifiedAt && updated < since) { continue; }
 			if (!row.pending && !wakeAt && updated < since) { continue; }
 			const initialTurnRunning = !idle && !modifiedAt && row.last_user_input_step_index < 0 && updated >= since;
+			const annotation = await this.readAnnotationTitle(home, row.id);
+			const dbTitle = typeof row.title === 'string' ? row.title.trim() : '';
+			const resolvedTitle = annotation?.title || dbTitle;
+			const finalUpdated = Math.max(updated, annotation?.mtimeMs ?? 0);
 			const parent: LiveSession = {
-				engine: 'antigravity', id: row.id, cwd: workspace(row.workspace_uris), created: updated, updated,
+				engine: 'antigravity', id: row.id, cwd: workspace(row.workspace_uris), created: updated, updated: finalUpdated,
 				parentId: row.parent_conversation_id || undefined, agentName: row.agent_name || undefined, model, nativePending,
-				label: row.title || `${row.agent_name || model || 'Antigravity'} · ${row.id.slice(0, 8)}`,
+				label: resolvedTitle || `${row.agent_name || model || 'Antigravity'} · ${row.id.slice(0, 8)}`,
+				...(annotation?.title ? { customLabel: true } : {}),
 				wakeAt,
 				activity: wakeAt || (!idle && ((current && signal.state === 'work') || (initialTurnRunning && (!current || signal.state !== 'wait')))) ? 'running' : 'waiting',
 			};

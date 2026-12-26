@@ -125,7 +125,8 @@ import {
 } from './adeSessionEditor.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
-import { AdeSessionsService, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
+import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
+import { AdeNativeSessionBinder } from './adeNativeSessionBinder.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
 import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
 
@@ -190,6 +191,42 @@ export function registerAction2Safe(ctor: { new(): Action2 }): void {
 
 registerSingleton(IAdeProjectsService, AdeProjectsService, InstantiationType.Delayed);
 CommandsRegistry.registerCommand('_aexus.switchAgentProject', switchAgentProject);
+CommandsRegistry.registerCommand('_aexus.notifySessionTitleChanged', (accessor, payload?: { readonly resource?: string; readonly label?: string; readonly custom?: boolean }) => {
+	if (!payload || typeof payload.resource !== 'string' || typeof payload.label !== 'string') {
+		return;
+	}
+	const trimmed = payload.label.trim();
+	if (!trimmed) {
+		return;
+	}
+	try {
+		accessor.get(IAdeSessionsService).applyExternalTitleUpdate?.(URI.parse(payload.resource), trimmed, Boolean(payload.custom));
+	} catch {
+		// Ignore malformed URI payloads from external callers.
+	}
+});
+CommandsRegistry.registerCommand('_aexus.borrowSessionEditor', async (accessor, sessionResourceArg?: URI | string) => {
+	const sessionUri = typeof sessionResourceArg === 'string'
+		? (() => { try { return URI.parse(sessionResourceArg); } catch { return undefined; } })()
+		: (URI.isUri(sessionResourceArg) ? sessionResourceArg : undefined);
+	if (!sessionUri) {
+		return false;
+	}
+	const groups = accessor.get(IEditorGroupsService);
+	const targetGroup = groups.activeGroup;
+	if (!targetGroup) {
+		return false;
+	}
+	const hiddenGroups = groups.groups.filter(g => !isGroupOnCurrentPage(g));
+	const match = findSessionInGroups(hiddenGroups, sessionUri.toString());
+	if (!match || !isSingletonSessionEditor(match.editor)) {
+		return false;
+	}
+	const instantiation = accessor.get(IInstantiationService);
+	const sessions = accessor.get(IAdeSessionsService);
+	const label = sessions.getSessionTitle?.(sessionUri) || match.editor.getName();
+	return borrowSingletonSessionEditor(instantiation, match.group, match.editor, targetGroup, { resource: sessionUri, label });
+});
 CommandsRegistry.registerCommand('_aexus.focusAntigravityEditor', async (accessor) => {
 	const groups = accessor.get(IEditorGroupsService);
 	const visibleGroups = groups.groups.filter(isGroupOnCurrentPage);
@@ -367,6 +404,7 @@ export class AdeAutonomousModeStatusContribution extends Disposable implements I
 
 registerWorkbenchContribution2(AdeCloudHostWorkbenchContribution.ID, AdeCloudHostWorkbenchContribution, WorkbenchPhase.BlockRestore);
 registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, WorkbenchPhase.AfterRestored);
+registerWorkbenchContribution2(AdeNativeSessionBinder.ID, AdeNativeSessionBinder, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeAutonomousModeStatusContribution.ID, AdeAutonomousModeStatusContribution, WorkbenchPhase.AfterRestored);
 
 // Wire ADE Multi-Diff & Telemetry HUD contributions

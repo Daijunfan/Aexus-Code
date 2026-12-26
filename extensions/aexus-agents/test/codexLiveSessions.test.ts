@@ -174,3 +174,29 @@ test('Codex stays running between reasoning events but yields to a real input re
 	appendFileSync(file, event('task_complete'));
 	assert.deepEqual(await active(), []);
 });
+
+test('Codex falls back to sqlite title and overlays session_index.jsonl renames', async t => {
+	const { db, home, add, active, live } = fixture(t);
+	db.exec('ALTER TABLE threads ADD COLUMN title TEXT');
+	add('game-pm', 'vscode', event('agent_message'));
+	add('idle-thread', 'vscode', event('task_complete'));
+	db.exec("UPDATE threads SET name = NULL, title = 'Game-PM' WHERE id = 'game-pm'");
+	let [row] = await active();
+	assert.equal(row.label, 'Game-PM');
+	assert.equal(row.customLabel, undefined);
+	assert.equal(live.recentTitles.get('game-pm')?.label, 'Game-PM');
+
+	const indexFile = path.join(home, 'session_index.jsonl');
+	const nowIso = new Date(Date.now() + 2000).toISOString();
+	writeFileSync(indexFile, [
+		JSON.stringify({ id: 'game-pm', thread_name: 'Game-PM Renamed', updated_at: nowIso }),
+		JSON.stringify({ id: 'idle-thread', thread_name: 'Idle Renamed', updated_at: nowIso }),
+	].join('\n') + '\n');
+	[row] = await active();
+	assert.equal(row.label, 'Game-PM Renamed');
+	assert.equal(row.customLabel, true);
+	assert.equal(live.recentTitles.get('game-pm')?.label, 'Game-PM Renamed');
+	assert.equal(live.recentTitles.get('game-pm')?.custom, true);
+	assert.equal(live.recentTitles.get('idle-thread')?.label, 'Idle Renamed');
+	assert.equal(live.recentTitles.get('idle-thread')?.custom, true);
+});

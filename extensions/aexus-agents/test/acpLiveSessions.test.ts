@@ -335,3 +335,31 @@ test('Antigravity detects brand-new CLI print-mode turns with zero timestamps as
 	t.mock.timers.tick(STALE_MS + 5_000);
 	assert.deepEqual(await live.active(), []);
 });
+
+test('Antigravity overlays annotations/<id>.pbtxt title over conversation_summaries.db', async t => {
+	let mtime = Date.now();
+	const { db, files, live } = setup(t, () => mtime);
+	db.exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT, last_user_input_time TEXT,
+		last_user_input_step_index INTEGER, status TEXT, killed INTEGER, parent_conversation_id TEXT, app_data_dir TEXT
+	)`);
+	const stamp = new Date(mtime - 5000).toISOString().replace('T', ' ');
+	const workspace = JSON.stringify([pathToFileURL(path.resolve('demo-proj')).href]);
+	db.prepare(`INSERT INTO conversation_summaries VALUES (?, 'Stale DB Title', ?, ?, ?, 1, 'CASCADE_RUN_STATUS_RUNNING', 0, '', 'antigravity')`)
+		.run('conv-1', workspace, stamp, stamp);
+
+	let rows = await live.active();
+	assert.equal(rows[0]?.label, 'Stale DB Title');
+	assert.equal(rows[0]?.customLabel, undefined);
+
+	files.set('conv-1.pbtxt', Buffer.from('title: "Native Renamed \\"Title\\""\nlast_user_view_time {\n  seconds: 1\n}\n'));
+	rows = await live.active();
+	assert.equal(rows[0]?.label, 'Native Renamed "Title"');
+	assert.equal(rows[0]?.customLabel, true);
+
+	mtime += 2000;
+	files.set('conv-1.pbtxt', Buffer.from('title: "Second Rename"\n'));
+	rows = await live.active();
+	assert.equal(rows[0]?.label, 'Second Rename');
+	assert.equal(rows[0]?.customLabel, true);
+});

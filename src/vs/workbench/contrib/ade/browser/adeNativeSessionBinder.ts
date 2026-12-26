@@ -1,0 +1,291 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) Microsoft Corporation. All rights reserved.
+ *  Licensed under the MIT License. See License.txt in the project root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { isEqual } from '../../../../base/common/resources.js';
+import { URI } from '../../../../base/common/uri.js';
+import { IWorkbenchContribution } from '../../../common/contributions.js';
+import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
+import { IAdeSessionsService } from './adeSessionsService.js';
+
+export const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
+export const CLAUDE_PANEL_VIEW_TYPE = 'mainThreadWebview-claudeVSCodePanel';
+
+const CODEX_BIND_REQUEST_METHODS = new Set(['thread/start', 'thread/startAeon', 'thread/fork', 'thread/resume']);
+const CODEX_IMMEDIATE_BIND_METHODS = new Set(['turn/start', 'turn/steer', 'thread/resume', 'thread/read']);
+const PENDING_REQUEST_TTL_MS = 60_000;
+const MAX_PENDING_REQUESTS = 64;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
+
+function isUuid(value: unknown): value is string {
+	return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
+function isSafeSessionId(value: unknown): value is string {
+	return typeof value === 'string' && SAFE_SESSION_ID_RE.test(value.trim());
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function extractClaudeSessionIdFromState(rawState: string | undefined): string | undefined {
+	if (!rawState) {
+		return undefined;
+	}
+	try {
+		const parsed = asRecord(JSON.parse(rawState));
+		if (!parsed) {
+			return undefined;
+		}
+		const candidate = parsed.sessionID ?? parsed.sessionId;
+		return isSafeSessionId(candidate) ? candidate.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Passive, read-only observer for third-party native agent webview tabs (Codex & Claude).
+ *
+ * Binds blank `/extension/panel/new` Codex tabs and unbound Claude webview panels to their
+ * concrete `aexus-<engine>:/<id>` session resource as soon as the thread/session ID is
+ * established, and propagates in-webview renames immediately to `IAdeSessionsService`.
+ */
+export class AdeNativeSessionBinder extends Disposable implements IWorkbenchContribution {
+	static readonly ID = 'workbench.contrib.adeNativeSessionBinder';
+
+	private readonly tracked = new Map<WebviewInput, DisposableStore>();
+
+	constructor(
+		@IEditorService private readonly editors: IEditorService,
+		@IEditorGroupsService private readonly groups: IEditorGroupsService,
+		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+	) {
+		super();
+
+		this._register(this.editors.onDidEditorsChange(() => this.scanAllEditors()));
+		this._register(this.editors.onDidVisibleEditorsChange(() => this.scanAllEditors()));
+		this._register(this.groups.onDidAddGroup(() => this.scanAllEditors()));
+		this.scanAllEditors();
+	}
+
+	override dispose(): void {
+		for (const store of this.tracked.values()) {
+			store.dispose();
+		}
+		this.tracked.clear();
+		super.dispose();
+	}
+
+	private scanAllEditors(): void {
+		const activeInputs = new Set<WebviewInput>();
+		for (const group of this.groups.groups) {
+			for (const editor of group.editors) {
+				if (editor instanceof WebviewInput && (editor.viewType === CODEX_EDITOR_VIEW_TYPE || editor.viewType === CLAUDE_PANEL_VIEW_TYPE)) {
+					activeInputs.add(editor);
+					if (!this.tracked.has(editor)) {
+						this.attach(editor);
+					}
+				}
+			}
+		}
+		for (const [input, store] of [...this.tracked.entries()]) {
+			if (!activeInputs.has(input) || input.isDisposed()) {
+				store.dispose();
+				this.tracked.delete(input);
+			}
+		}
+	}
+
+	private bindInput(input: WebviewInput, resource: URI): void {
+		if (input.isDisposed()) {
+			return;
+		}
+		const alreadyBound = Boolean(input.agentSessionResource && isEqual(input.agentSessionResource, resource));
+		if (!alreadyBound) {
+			input.agentSessionResource = resource;
+		}
+		const title = this.sessions.getSessionTitle?.(resource);
+		if (title) {
+			input.setTitleOverride(title);
+		}
+		if (!alreadyBound) {
+			this.sessions.syncTitles?.();
+		}
+	}
+
+	private attach(input: WebviewInput): void {
+		const store = new DisposableStore();
+		this.tracked.set(input, store);
+		store.add(input.onWillDispose(() => {
+			if (this.tracked.get(input) === store) {
+				this.tracked.delete(input);
+			}
+			store.dispose();
+		}));
+
+		if (input.viewType === CODEX_EDITOR_VIEW_TYPE) {
+			this.attachCodex(input, store);
+		} else if (input.viewType === CLAUDE_PANEL_VIEW_TYPE) {
+			this.attachClaude(input, store);
+		}
+	}
+
+	private attachCodex(input: WebviewInput, store: DisposableStore): void {
+		const pendingRequests = new Map<string, number>();
+
+		const prunePending = (now: number) => {
+			for (const [key, ts] of pendingRequests) {
+				if (now - ts > PENDING_REQUEST_TTL_MS) {
+					pendingRequests.delete(key);
+				}
+			}
+			while (pendingRequests.size > MAX_PENDING_REQUESTS) {
+				const oldest = pendingRequests.keys().next().value;
+				if (oldest === undefined) {
+					break;
+				}
+				pendingRequests.delete(oldest);
+			}
+		};
+
+		store.add(input.webview.onMessage(({ message }) => {
+			const msg = asRecord(message);
+			if (!msg || msg.type !== 'mcp-request') {
+				return;
+			}
+			const req = asRecord(msg.request) ?? msg;
+			const method = typeof req.method === 'string' ? req.method : undefined;
+			const params = asRecord(req.params);
+			if (!method) {
+				return;
+			}
+			if (CODEX_BIND_REQUEST_METHODS.has(method) && (typeof req.id === 'string' || typeof req.id === 'number')) {
+				const now = Date.now();
+				prunePending(now);
+				pendingRequests.set(String(req.id), now);
+			}
+			if (CODEX_IMMEDIATE_BIND_METHODS.has(method) && isUuid(params?.threadId)) {
+				this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }));
+			}
+			if (method === 'thread/name/set' && isUuid(params?.threadId)) {
+				const rawName = typeof params.name === 'string' ? params.name : (typeof params.threadName === 'string' ? params.threadName : undefined);
+				const trimmed = rawName?.trim();
+				if (trimmed) {
+					this.sessions.applyExternalTitleUpdate?.(
+						URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }),
+						trimmed,
+						true,
+					);
+				}
+			}
+		}));
+
+		store.add(input.webview.onDidPostMessage(raw => {
+			const msg = asRecord(raw);
+			if (!msg) {
+				return;
+			}
+			if (msg.type === 'mcp-response') {
+				const body = asRecord(msg.message) ?? asRecord(msg.response) ?? msg;
+				const id = (typeof body.id === 'string' || typeof body.id === 'number') ? String(body.id) : undefined;
+				if (!id || !pendingRequests.has(id)) {
+					return;
+				}
+				const sentAt = pendingRequests.get(id)!;
+				pendingRequests.delete(id);
+				if (Date.now() - sentAt > PENDING_REQUEST_TTL_MS) {
+					return;
+				}
+				const result = asRecord(body.result);
+				const thread = asRecord(result?.thread);
+				const threadId = thread?.id ?? result?.threadId;
+				if (isUuid(threadId)) {
+					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() }));
+				}
+				return;
+			}
+			if (msg.type === 'mcp-notification') {
+				// Never bind on broadcast `thread/started` (shared across all Codex tabs).
+				const method = typeof msg.method === 'string' ? msg.method : undefined;
+				if (method !== 'thread/name/updated') {
+					return;
+				}
+				const params = asRecord(msg.params);
+				if (!isUuid(params?.threadId)) {
+					return;
+				}
+				const rawName = typeof params.threadName === 'string' ? params.threadName : (typeof params.name === 'string' ? params.name : undefined);
+				const trimmed = rawName?.trim();
+				if (trimmed) {
+					this.sessions.applyExternalTitleUpdate?.(
+						URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }),
+						trimmed,
+						true,
+					);
+				}
+			}
+		}));
+	}
+
+	private attachClaude(input: WebviewInput, store: DisposableStore): void {
+		let confirmed = false;
+
+		const bindFromState = (rawState: string | undefined) => {
+			const stateId = extractClaudeSessionIdFromState(rawState);
+			if (stateId && !input.agentSessionResource) {
+				this.bindInput(input, URI.from({ scheme: 'aexus-claude', path: '/' + stateId }));
+			}
+		};
+
+		bindFromState(input.webview.state);
+		store.add(input.webview.onDidUpdateState(state => bindFromState(state)));
+
+		store.add(input.webview.onMessage(({ message }) => {
+			const msg = asRecord(message);
+			if (!msg) {
+				return;
+			}
+			const req = asRecord(msg.request) ?? msg;
+			const reqType = typeof req.type === 'string' ? req.type : undefined;
+			if (reqType === 'update_session_state') {
+				if (req.panelNoLongerHosts === true || req.isFarewell === true) {
+					return;
+				}
+				const rawId = req.sessionId ?? req.sessionID;
+				if (!isSafeSessionId(rawId)) {
+					return;
+				}
+				const idConfirmed = req.idConfirmed === true;
+				const idFromList = req.idFromList === true;
+				const targetResource = URI.from({ scheme: 'aexus-claude', path: '/' + rawId.trim() });
+				// Allow initial bind, or rebind when confirmed/selected from list (or if previous bind was unconfirmed).
+				if (!input.agentSessionResource || idConfirmed || idFromList || !confirmed) {
+					if (idConfirmed) {
+						confirmed = true;
+					}
+					this.bindInput(input, targetResource);
+				}
+				return;
+			}
+			if (reqType === 'rename_session') {
+				const rawId = req.sessionId ?? req.sessionID;
+				const title = typeof req.title === 'string' ? req.title.trim() : '';
+				if (isSafeSessionId(rawId) && title) {
+					this.sessions.applyExternalTitleUpdate?.(
+						URI.from({ scheme: 'aexus-claude', path: '/' + rawId.trim() }),
+						title,
+						true,
+					);
+				}
+			}
+		}));
+	}
+}

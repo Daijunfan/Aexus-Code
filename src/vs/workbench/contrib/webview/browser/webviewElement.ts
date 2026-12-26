@@ -408,7 +408,13 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 	private readonly _onDidDispose = this._register(new Emitter<void>());
 	public readonly onDidDispose = this._onDidDispose.event;
 
+	private readonly _onDidPostMessage = this._register(new Emitter<unknown>());
+	public readonly onDidPostMessage = this._onDidPostMessage.event;
+
 	public postMessage(message: any, transfer?: ArrayBuffer[]): Promise<boolean> {
+		if (this._onDidPostMessage.hasListeners()) {
+			this._onDidPostMessage.fire(message);
+		}
 		return this._send('message', { message, transfer });
 	}
 

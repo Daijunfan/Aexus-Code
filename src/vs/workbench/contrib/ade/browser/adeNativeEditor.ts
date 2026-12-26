@@ -70,6 +70,7 @@ interface NativeTarget {
 const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
 const remoteNativeUnsupportedUntil = new Map<string, number>();
 const explicitBuiltInChatFallbacks = new WeakSet<EditorInput>();
+const inFlightNativeOpens = new Map<string, Promise<boolean>>();
 
 function remoteUnsupportedKey(alias: string, engine?: string): string {
 	const hostKey = alias.trim().toLowerCase();
@@ -130,6 +131,26 @@ export async function openRemoteConversation(instantiation: IInstantiationServic
 }
 
 export async function openNativeEditor(
+	instantiation: IInstantiationService, engineId: string, project?: URI, target?: NativeTarget, isCurrent?: () => boolean,
+): Promise<boolean> {
+	const coalesceKey = target?.resource.toString();
+	if (coalesceKey) {
+		const existing = inFlightNativeOpens.get(coalesceKey);
+		if (existing) {
+			return existing;
+		}
+		const opening = doOpenNativeEditor(instantiation, engineId, project, target, isCurrent).finally(() => {
+			if (inFlightNativeOpens.get(coalesceKey) === opening) {
+				inFlightNativeOpens.delete(coalesceKey);
+			}
+		});
+		inFlightNativeOpens.set(coalesceKey, opening);
+		return opening;
+	}
+	return doOpenNativeEditor(instantiation, engineId, project, target, isCurrent);
+}
+
+async function doOpenNativeEditor(
 	instantiation: IInstantiationService, engineId: string, project?: URI, target?: NativeTarget, isCurrent?: () => boolean,
 ): Promise<boolean> {
 	const engine = normalizeAdeShortEngineId(engineId);
@@ -203,6 +224,24 @@ export async function openNativeEditor(
 	if (previous && previousGroup && !(engine === 'pi' && previous.typeId === 'workbench.input.adeExtensionWebview')) {
 		await previousGroup.openEditor(previous, reveal);
 		return true;
+	}
+	if (target && !isCurrent && groups.activeGroup) {
+		const hiddenPageGroups = groups.groups.filter(g => Boolean((g as { readonly pageHidden?: boolean }).pageHidden));
+		const hiddenGroup = hiddenPageGroups.find(g => g.editors.some(editor => nativeSessionResource(editor)?.toString() === target.resource.toString()));
+		const hiddenEditor = hiddenGroup?.editors.find(editor => nativeSessionResource(editor)?.toString() === target.resource.toString());
+		if (hiddenGroup && hiddenEditor) {
+			const { borrowSingletonSessionEditor, isSingletonSessionEditor } = await import('./adeSessionsService.js');
+			if (isSingletonSessionEditor(hiddenEditor)) {
+				const borrowed = await borrowSingletonSessionEditor(instantiation, hiddenGroup, hiddenEditor, groups.activeGroup, {
+					...target,
+					label: target.label || info?.label || hiddenEditor.getName(),
+					projectUri: folder,
+				});
+				if (borrowed) {
+					return true;
+				}
+			}
+		}
 	}
 
 	if (engine === 'pi') {

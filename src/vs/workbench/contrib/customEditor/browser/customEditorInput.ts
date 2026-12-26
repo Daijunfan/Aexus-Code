@@ -239,7 +239,7 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 	}
 
 	override getName(): string {
-		const customTitle = this.getWebviewTitle();
+		const customTitle = this.titleOverride || this.getWebviewTitle();
 		if (customTitle) {
 			return customTitle;
 		}
@@ -297,7 +297,7 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 	}
 
 	override getTitle(verbosity?: Verbosity): string {
-		const customTitle = this.getWebviewTitle();
+		const customTitle = this.titleOverride || this.getWebviewTitle();
 		if (customTitle) {
 			return customTitle;
 		}
@@ -319,14 +319,22 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 		}
 		return this === other || (other instanceof CustomEditorInput
 			&& this.viewType === other.viewType
-			&& isEqual(this.resource, other.resource));
+			&& (isEqual(this.resource, other.resource)
+				|| (!!this.agentSessionResource && !!other.agentSessionResource && isEqual(this.agentSessionResource, other.agentSessionResource))));
 	}
 
 	public override copy(): EditorInput {
-		return CustomEditorInput.create(this.instantiationService,
+		const copy = CustomEditorInput.create(this.instantiationService,
 			{ resource: this.resource, viewType: this.viewType, webviewTitle: this.getWebviewTitle(), preferredName: undefined, iconPath: this.iconPath, },
 			this.group,
 			this.webview.options);
+		if (copy instanceof CustomEditorInput) {
+			copy.agentSessionResource = this.agentSessionResource;
+			if (this.titleOverride) {
+				copy.setTitleOverride(this.titleOverride);
+			}
+		}
+		return copy;
 	}
 
 	public override isReadonly(): boolean | IMarkdownString {

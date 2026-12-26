@@ -96,6 +96,7 @@ export interface NativeSession {
 	parentId?: string;
 	cwd: string;
 	label: string;
+	customLabel?: boolean;
 	created: number;
 	updated: number;
 	file?: string;

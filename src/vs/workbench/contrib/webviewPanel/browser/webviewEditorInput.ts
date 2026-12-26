@@ -52,6 +52,7 @@ export class WebviewInput extends EditorInput {
 	agentSessionResource?: URI;
 
 	private _webviewTitle: string;
+	private _titleOverride?: string;
 	private _iconPath?: WebviewIconPath;
 	private _group?: GroupIdentifier;
 
@@ -99,7 +100,7 @@ export class WebviewInput extends EditorInput {
 	}
 
 	public override getName(): string {
-		return this._webviewTitle;
+		return this._titleOverride || this._webviewTitle;
 	}
 
 	public override getTitle(_verbosity?: Verbosity): string {
@@ -108,6 +109,19 @@ export class WebviewInput extends EditorInput {
 
 	public override getDescription(): string | undefined {
 		return undefined;
+	}
+
+	public get titleOverride(): string | undefined {
+		return this._titleOverride;
+	}
+
+	public setTitleOverride(value: string | undefined): void {
+		const next = value?.trim() || undefined;
+		if (this._titleOverride === next) {
+			return;
+		}
+		this._titleOverride = next;
+		this._onDidChangeLabel.fire();
 	}
 
 	public setWebviewTitle(value: string): void {
@@ -170,6 +184,7 @@ export class WebviewInput extends EditorInput {
 		this._hasTransferred = true;
 		other._webview = this._webview;
 		other.agentSessionResource = this.agentSessionResource;
+		other._titleOverride = this._titleOverride;
 		return other;
 	}
 

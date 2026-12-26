@@ -292,6 +292,11 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 			this._webviewEvents.add(webview.onDidBlur(() => { this._onDidBlur.fire(); }));
 			this._webviewEvents.add(webview.onDidClickLink(x => { this._onDidClickLink.fire(x); }));
 			this._webviewEvents.add(webview.onMessage(x => { this._onMessage.fire(x); }));
+			this._webviewEvents.add(webview.onDidPostMessage(x => {
+				if (this._onDidPostMessage.hasListeners()) {
+					this._onDidPostMessage.fire(x);
+				}
+			}));
 			this._webviewEvents.add(webview.onMissingCsp(x => { this._onMissingCsp.fire(x); }));
 			this._webviewEvents.add(webview.onDidWheel(x => { this._onDidWheel.fire(x); }));
 			this._webviewEvents.add(webview.onFatalError(x => { this._onFatalError.fire(x); }));
@@ -393,6 +398,9 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 
 	private readonly _onMessage = this._register(new Emitter<WebviewMessageReceivedEvent>());
 	public readonly onMessage = this._onMessage.event;
+
+	private readonly _onDidPostMessage = this._register(new Emitter<unknown>());
+	public readonly onDidPostMessage = this._onDidPostMessage.event;
 
 	private readonly _onMissingCsp = this._register(new Emitter<ExtensionIdentifier>());
 	public readonly onMissingCsp = this._onMissingCsp.event;

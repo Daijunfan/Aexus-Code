@@ -70,9 +70,21 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 
 	public override serialize(input: CustomEditorInput): string | undefined {
 		const dirty = input.isDirty();
+		let serializedResource = input.resource;
+		if (
+			input.viewType === 'chatgpt.conversationEditor'
+			&& input.resource.scheme === 'openai-codex'
+			&& input.resource.path === '/extension/panel/new'
+			&& input.agentSessionResource?.scheme === 'aexus-codex'
+		) {
+			const boundId = input.agentSessionResource.path.replace(/^\/+/, '');
+			if (boundId) {
+				serializedResource = URI.from({ scheme: 'openai-codex', authority: 'route', path: `/local/${boundId}` });
+			}
+		}
 		const data: SerializedCustomEditor = {
 			...this.toJson(input),
-			editorResource: input.resource.toJSON(),
+			editorResource: serializedResource.toJSON(),
 			panelId: input.panelId,
 			dirty,
 			backupId: dirty ? input.backupId : undefined,
@@ -99,9 +111,14 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 	): CustomEditorInput {
 		const saved: SerializedCustomEditor = JSON.parse(serializedEditorInput);
 		const data = this.fromJson(saved);
+		const sessionResource = URI.revive(data.agentSessionResource);
 		const panel = saved.panelId && CustomEditorInput.retainedPanel(saved.panelId);
-		if (panel && panel.viewType === data.viewType && isEqual(panel.resource, data.editorResource)) {
+		if (panel && panel.viewType === data.viewType && (
+			isEqual(panel.resource, data.editorResource)
+			|| (!!panel.agentSessionResource && !!sessionResource && isEqual(panel.agentSessionResource, sessionResource))
+		)) {
 			if (typeof data.group === 'number') { panel.updateGroup(data.group); }
+			if (data.titleOverride) { panel.setTitleOverride(data.titleOverride); }
 			return panel;
 		}
 
@@ -114,6 +131,10 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 			preferredName: data.editorResource.scheme === 'openai-codex' ? data.title : undefined,
 			iconPath: data.iconPath,
 		}, webview, { startsDirty: data.dirty, backupId: data.backupId });
+		customInput.agentSessionResource = sessionResource;
+		if (data.titleOverride) {
+			customInput.setTitleOverride(data.titleOverride);
+		}
 		if (typeof data.group === 'number') {
 			customInput.updateGroup(data.group);
 		}

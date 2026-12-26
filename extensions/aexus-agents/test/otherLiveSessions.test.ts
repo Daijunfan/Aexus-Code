@@ -192,3 +192,34 @@ for (const engine of ['kilo', 'opencode']) {
 		assert.equal((await states()).working, undefined);
 	});
 }
+
+test('Claude live sessions overlay jsonl custom-title and custom-title.json sidecar', async t => {
+	const { root, live } = await setup(t);
+	const pidDir = path.join(root, 'claude', 'sessions');
+	const dir = path.join(root, 'claude', 'projects', '-demo');
+	await mkdir(pidDir, { recursive: true });
+	await mkdir(dir, { recursive: true });
+	const file = path.join(dir, 'renamed-session.jsonl');
+	await writeFile(path.join(pidDir, process.pid + '.json'), JSON.stringify({
+		sessionId: 'renamed-session', pid: process.pid, cwd: '/demo', name: 'Original Name',
+		startedAt: Date.now() - 60_000, statusUpdatedAt: Date.now() - 10_000, status: 'busy',
+	}));
+	await writeFile(file,
+		event('user', { role: 'user', content: 'hello' })
+		+ event('assistant', { content: [{ type: 'thinking' }] })
+		+ JSON.stringify({ type: 'custom-title', sessionId: 'renamed-session', customTitle: 'JSONL Title' }) + '\n',
+	);
+
+	let rows = await live.active();
+	assert.equal(rows[0]?.label, 'JSONL Title');
+	assert.equal(rows[0]?.customLabel, true);
+
+	await delay(25);
+	const sidecarDir = path.join(dir, 'renamed-session');
+	await mkdir(sidecarDir, { recursive: true });
+	await writeFile(path.join(sidecarDir, 'custom-title.json'), JSON.stringify({ customTitle: 'Sidecar Title' }));
+
+	rows = await live.active();
+	assert.equal(rows[0]?.label, 'Sidecar Title');
+	assert.equal(rows[0]?.customLabel, true);
+});

@@ -31,6 +31,7 @@ export interface SerializedWebview {
 	readonly iconPath: SerializedIconPath | undefined;
 	readonly group?: number;
 	readonly agentSessionResource?: UriComponents;
+	readonly titleOverride?: string;
 }
 
 export interface DeserializedWebview {
@@ -45,6 +46,7 @@ export interface DeserializedWebview {
 	readonly iconPath: WebviewIconPath | undefined;
 	readonly group?: number;
 	readonly agentSessionResource?: UriComponents;
+	readonly titleOverride?: string;
 }
 
 export class WebviewEditorInputSerializer implements IEditorSerializer {
@@ -93,6 +95,9 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 			group: data.group
 		});
 		input.agentSessionResource = URI.revive(data.agentSessionResource);
+		if (data.titleOverride) {
+			input.setTitleOverride(data.titleOverride);
+		}
 		return input;
 	}
 
@@ -111,6 +116,7 @@ export class WebviewEditorInputSerializer implements IEditorSerializer {
 		return {
 			origin: input.webview.origin,
 			agentSessionResource: input.agentSessionResource,
+			titleOverride: input.titleOverride,
 			viewType: input.viewType,
 			providedId: input.providerId,
 			title: input.getName(),

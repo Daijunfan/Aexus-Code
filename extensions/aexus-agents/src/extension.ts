@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { watch as watchFs, type FSWatcher } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import { listenForCli } from './adeCli';
@@ -10,11 +11,11 @@ import { secretaryPrompt, secretaryTemplateKey, visiblePrompt } from './secretar
 import { registerSecretaryDocs } from './secretaryDocs';
 import { readPlanQuota } from './planQuota';
 import { isLocalCliSession } from './acp';
-import { AcpLiveSessions, antigravityTurn } from './acpLiveSessions';
+import { AcpLiveSessions, antigravityTurn, readAntigravityAnnotationTitle } from './acpLiveSessions';
 import { OtherLiveSessions } from './otherLiveSessions';
 import { type LiveSession, type SessionProgress } from './sessionActivity';
 import { restoreCodexClipboardImages } from './codexImages';
-import { CodexLiveSessions } from './codexLiveSessions';
+import { CodexLiveSessions, readCodexSessionIndex } from './codexLiveSessions';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
@@ -586,6 +587,44 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		return { ...saved, model, thinking: saved.thinking ?? (model === record.lastModel ? record.lastThinking : undefined) };
 	};
 
+	// A local resource ID can outlive the engine ID assigned on first use.
+	// Serialize writes per record and resolve its native ID at execution time.
+	const titleWrites = new WeakMap<RecordEntry, Promise<true | 'pending'>>();
+
+	const notifySessionTitleChanged = (record: RecordEntry, custom?: boolean): void => {
+		void Promise.resolve(vscode.commands.executeCommand('_aexus.notifySessionTitleChanged', {
+			resource: resource(record).toString(),
+			label: record.label,
+			custom,
+		})).catch(() => undefined);
+	};
+
+	const isPlaceholderSessionLabel = (label: string): boolean => {
+		const trimmed = label.trim();
+		if (!trimmed) { return true; }
+		return /^(?:Codex|Claude|Antigravity|Cline|Pi|DSH)\s+Session\s+[0-9a-f-]{6,}$/i.test(trimmed)
+			|| /^Antigravity\s*·\s*/i.test(trimmed)
+			|| /^New\s+(?:Chat|Session|Conversation)$/i.test(trimmed);
+	};
+
+	const applyExternalTitle = (record: RecordEntry, nextLabel: string, updatedAt: number, custom: boolean): boolean => {
+		if (record.secretary || record.pendingTitle || titleWrites.has(record)) { return false; }
+		const trimmed = nextLabel.trim();
+		if (!trimmed || trimmed === record.label || isPlaceholderSessionLabel(trimmed)) { return false; }
+		if (!custom && (record.customLabel || (!isPlaceholderSessionLabel(record.label) && record.label !== record.initialTitle))) {
+			return false;
+		}
+		const lastUpdated = record.labelUpdatedAt ?? 0;
+		if (lastUpdated > 0 && updatedAt < lastUpdated) { return false; }
+		record.label = trimmed;
+		if (custom) { record.customLabel = true; }
+		record.labelUpdatedAt = Math.max(lastUpdated, updatedAt || Date.now());
+		if (trimmed !== record.initialTitle) { record.initialTitle = undefined; }
+		updateItem(record);
+		notifySessionTitleChanged(record, Boolean(record.customLabel));
+		return true;
+	};
+
 	const findLocalRecord = (engine: string, id: string): RecordEntry | undefined => {
 		const direct = records.get(key(engine, id));
 		return (direct && !direct.cloudProjectUri)
@@ -593,14 +632,38 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			: [...records.values()].find(record => record.engine === engine && record.id === id && !record.cloudProjectUri);
 	};
 	const updateFromScan = (record: RecordEntry, session: NativeSession) => {
-		const label = record.customLabel ? record.label : session.label;
-		if (!record.customLabel && session.label !== record.initialTitle) { record.initialTitle = undefined; }
+		const prevLabel = record.label;
+		const prevCustomLabel = record.customLabel;
+		const prevLabelUpdatedAt = record.labelUpdatedAt ?? 0;
+		const sessionUpdatedAt = session.updated || 0;
+		const incomingLabel = session.label?.trim() || '';
+		const canAdoptNativeLabel = !record.secretary
+			&& !record.pendingTitle
+			&& !titleWrites.has(record)
+			&& Boolean(incomingLabel)
+			&& (!isPlaceholderSessionLabel(incomingLabel) || !prevLabel.trim())
+			&& (prevLabelUpdatedAt === 0 || sessionUpdatedAt >= prevLabelUpdatedAt)
+			&& (!prevCustomLabel || (Boolean(session.customLabel) && incomingLabel !== prevLabel));
+		const label = canAdoptNativeLabel ? incomingLabel : record.label;
+		const customLabel = canAdoptNativeLabel ? (Boolean(session.customLabel) || prevCustomLabel) : prevCustomLabel;
+		const labelChanged = label !== prevLabel;
+		const labelUpdatedAt = labelChanged
+			? Math.max(prevLabelUpdatedAt, sessionUpdatedAt || Date.now())
+			: record.labelUpdatedAt;
+		if (canAdoptNativeLabel && label !== record.initialTitle) { record.initialTitle = undefined; }
 		const { attachedSidebar, attachedProjectUri, preserveSessionId } = record;
 		Object.assign(record, session, {
-			label, provisional: session.provisional ?? record.provisional,
+			label,
+			customLabel,
+			labelUpdatedAt,
+			provisional: session.provisional ?? record.provisional,
 			attachedSidebar, attachedProjectUri, preserveSessionId,
 			...(attachedSidebar && { parentId: undefined, readOnly: false }),
 		});
+		if (labelChanged) {
+			updateItem(record);
+			notifySessionTitleChanged(record, Boolean(record.customLabel));
+		}
 	};
 	const accept = (engine: string, session: NativeSession): RecordEntry => {
 		const existing = findLocalRecord(engine, session.id);
@@ -657,12 +720,20 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	const refreshLiveSessions = () => {
 		liveProbe ??= Promise.all(sources.map(source => source.active().catch(() => []))).then(batches => {
 			lastLiveProbe = Date.now();
+			let titlesChanged = false;
 			recentUpdates.clear();
 			for (const [id, updated] of liveCodex.recentUpdates) {
-				const record = records.get(key('codex', id));
-				if (!record || record.cloudProjectUri || record.secretary) { continue; }
+				const record = findLocalRecord('codex', id);
+				if (!record || record.secretary) { continue; }
 				record.updated = Math.max(record.updated, updated);
 				recentUpdates.set(resource(record).toString(), record.updated);
+			}
+			for (const [id, titleEntry] of liveCodex.recentTitles) {
+				const record = findLocalRecord('codex', id);
+				if (!record) { continue; }
+				if (applyExternalTitle(record, titleEntry.label, titleEntry.updatedAt, titleEntry.custom)) {
+					titlesChanged = true;
+				}
 			}
 			externalTurns.clear();
 			// Workers are a live projection. They must never be saved into the
@@ -673,15 +744,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				if (!unique.has(id) || !live.taskId) { unique.set(id, live); }
 			}
 			for (const live of unique.values()) {
-				const { engine, id, cwd, label, created, updated, file } = live;
+				const { engine, id, cwd, label, created, updated, file, customLabel } = live;
 				const existing = findLocalRecord(engine, id);
 				if (!isProjectSession(existing ?? live)) { continue; }
 				const record: RecordEntry = existing ?? (live.parentId
 					? { ...live, readOnly: true }
-					: accept(engine, { id, cwd, label, created, updated, file }));
+					: accept(engine, { id, cwd, label, created, updated, file, ...(customLabel && { customLabel: true }) }));
+				if (existing && applyExternalTitle(existing, label, updated, Boolean(customLabel))) {
+					titlesChanged = true;
+				}
 				if (isRecordTurnActive(record)) { continue; }
 				record.updated = Math.max(record.updated, updated);
 				externalTurns.set(record, live);
+			}
+			if (titlesChanged) {
+				void save();
 			}
 		}).finally(() => { liveProbe = undefined; });
 		return withCleanTimeout(liveProbe, 750, undefined);
@@ -1539,35 +1616,65 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		save,
 	});
 
-	// A local resource ID can outlive the engine ID assigned on first use.
-	// Serialize writes per record and resolve its native ID at execution time.
-	const titleWrites = new WeakMap<RecordEntry, Promise<true | 'pending'>>();
 	const renameRecord = (record: RecordEntry, title: string, flushDraft = false): Promise<true | 'pending'> => {
 		const previous = titleWrites.get(record);
-		const task = (async (): Promise<true | 'pending'> => {
-			if (previous) { await previous.catch(() => undefined); }
-			if (deleting.has(record) || findCachedRecord(resource(record)) !== record) {
-				throw new Error(vscode.l10n.t('This conversation is no longer available.'));
-			}
-			if (flushDraft && record.pendingTitle !== title) { return true; }
-			const resolved = await runtimeForRecord(record);
-			if (!resolved.engine.rename) { throw new Error(vscode.l10n.t('This engine does not support renaming conversations.')); }
-			// Claude, Pi, Cline and Antigravity expose the durable record only
-			// after sending. The other engines can already address a new draft.
-			const defer = record.unmaterialized || (record.provisional && ['claude', 'pi', 'cline', 'antigravity'].includes(record.engine));
-			if (!defer) {
-				const cancel = new vscode.CancellationTokenSource();
-				try {
-					await resolved.engine.rename(record, title, cancel.token);
-				} finally { cancel.dispose(); }
-			}
-			record.pendingTitle = defer ? title : undefined;
+		const optimistic = !flushDraft && !deleting.has(record) && findCachedRecord(resource(record)) === record;
+		const prevLabel = record.label;
+		const prevCustomLabel = record.customLabel;
+		const prevInitialTitle = record.initialTitle;
+		const prevPendingTitle = record.pendingTitle;
+		const prevLabelUpdatedAt = record.labelUpdatedAt;
+		const optimisticAt = Math.max(Date.now(), (prevLabelUpdatedAt ?? 0) + 1);
+		if (optimistic) {
 			record.label = title;
 			record.customLabel = true;
 			record.initialTitle = undefined;
+			record.labelUpdatedAt = optimisticAt;
 			updateItem(record);
-			await save();
-			return defer ? 'pending' : true;
+			notifySessionTitleChanged(record, true);
+		}
+		let task!: Promise<true | 'pending'>;
+		task = (async (): Promise<true | 'pending'> => {
+			try {
+				if (previous) { await previous.catch(() => undefined); }
+				if (deleting.has(record) || findCachedRecord(resource(record)) !== record) {
+					throw new Error(vscode.l10n.t('This conversation is no longer available.'));
+				}
+				if (flushDraft && record.pendingTitle !== title) { return true; }
+				const resolved = await runtimeForRecord(record);
+				if (!resolved.engine.rename) { throw new Error(vscode.l10n.t('This engine does not support renaming conversations.')); }
+				// Claude, Pi, Cline and Antigravity expose the durable record only
+				// after sending. The other engines can already address a new draft.
+				const defer = record.unmaterialized || (record.provisional && ['claude', 'pi', 'cline', 'antigravity'].includes(record.engine));
+				if (!defer) {
+					const cancel = new vscode.CancellationTokenSource();
+					try {
+						await resolved.engine.rename(record, title, cancel.token);
+					} finally { cancel.dispose(); }
+				}
+				if (titleWrites.get(record) === task) {
+					record.pendingTitle = defer ? title : undefined;
+					record.label = title;
+					record.customLabel = true;
+					record.initialTitle = undefined;
+					record.labelUpdatedAt = Math.max(record.labelUpdatedAt ?? 0, Date.now());
+					updateItem(record);
+					notifySessionTitleChanged(record, true);
+					await save();
+				}
+				return defer ? 'pending' : true;
+			} catch (error) {
+				if (optimistic && titleWrites.get(record) === task && record.label === title && record.labelUpdatedAt === optimisticAt) {
+					record.label = prevLabel;
+					record.customLabel = prevCustomLabel;
+					record.initialTitle = prevInitialTitle;
+					record.pendingTitle = prevPendingTitle;
+					record.labelUpdatedAt = prevLabelUpdatedAt;
+					updateItem(record);
+					notifySessionTitleChanged(record, Boolean(prevCustomLabel));
+				}
+				throw error;
+			}
 		})();
 		titleWrites.set(record, task);
 		return task.finally(() => { if (titleWrites.get(record) === task) { titleWrites.delete(record); } });
@@ -3050,5 +3157,117 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			return { results, truncated: results.length >= maxResults };
 		}),
 	);
+	// Lightweight event-driven watchers for native title stores so external renames
+	// (Codex session_index.jsonl and Antigravity annotations/*.pbtxt) propagate immediately.
+	const titleWatchers: FSWatcher[] = [];
+	let titleWatchDisposed = false;
+	let codexTitleWatchTimer: ReturnType<typeof setTimeout> | undefined;
+	const agyTitleWatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	const agyPendingIds = new Map<string, { ids: Set<string>; scanAll: boolean }>();
+
+	const startNativeTitleWatchers = () => {
+		const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), '.codex');
+		const syncCodexIndexTitles = async () => {
+			if (titleWatchDisposed) { return; }
+			const titles = await readCodexSessionIndex(codexHome);
+			if (titleWatchDisposed || !titles.size) { return; }
+			let changed = false;
+			for (const record of records.values()) {
+				if (record.engine !== 'codex' || record.cloudProjectUri) { continue; }
+				const entry = titles.get(record.id);
+				if (entry && applyExternalTitle(record, entry.label, entry.updatedAt, true)) {
+					changed = true;
+				}
+			}
+			if (changed) { void save(); }
+		};
+		try {
+			const watcher = watchFs(codexHome, { persistent: false }, (_eventType, filename) => {
+				if (titleWatchDisposed) { return; }
+				const name = typeof filename === 'string' ? filename : undefined;
+				if (name && name !== 'session_index.jsonl') { return; }
+				if (codexTitleWatchTimer) { clearTimeout(codexTitleWatchTimer); }
+				codexTitleWatchTimer = setTimeout(() => {
+					codexTitleWatchTimer = undefined;
+					void syncCodexIndexTitles();
+				}, 150);
+			});
+			watcher.on('error', () => { /* ignore transient fs.watch errors */ });
+			titleWatchers.push(watcher);
+		} catch { /* Codex home absent */ }
+
+		const agyHomes = [
+			path.join(os.homedir(), '.gemini', 'antigravity'),
+			path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+		];
+		for (const agyHome of agyHomes) {
+			const annotationsDir = path.join(agyHome, 'annotations');
+			const syncAgyAnnotations = async () => {
+				if (titleWatchDisposed) { return; }
+				const pending = agyPendingIds.get(agyHome);
+				if (!pending) { return; }
+				agyPendingIds.delete(agyHome);
+				const ids = pending.scanAll
+					? [...records.values()].filter(r => r.engine === 'antigravity' && !r.cloudProjectUri).map(r => r.id)
+					: [...pending.ids];
+				let changed = false;
+				for (const id of ids) {
+					if (titleWatchDisposed) { return; }
+					const record = findLocalRecord('antigravity', id);
+					if (!record) { continue; }
+					const annotation = await readAntigravityAnnotationTitle(agyHome, id);
+					if (annotation?.title && applyExternalTitle(record, annotation.title, annotation.mtimeMs, true)) {
+						changed = true;
+					}
+				}
+				if (changed) { void save(); }
+			};
+			try {
+				const watcher = watchFs(annotationsDir, { persistent: false }, (_eventType, filename) => {
+					if (titleWatchDisposed) { return; }
+					const name = typeof filename === 'string' ? filename : undefined;
+					if (name && !name.endsWith('.pbtxt')) { return; }
+					let pending = agyPendingIds.get(agyHome);
+					if (!pending) {
+						pending = { ids: new Set<string>(), scanAll: false };
+						agyPendingIds.set(agyHome, pending);
+					}
+					if (name) {
+						pending.ids.add(name.slice(0, -'.pbtxt'.length));
+					} else {
+						pending.scanAll = true;
+					}
+					const prevTimer = agyTitleWatchTimers.get(agyHome);
+					if (prevTimer) { clearTimeout(prevTimer); }
+					agyTitleWatchTimers.set(agyHome, setTimeout(() => {
+						agyTitleWatchTimers.delete(agyHome);
+						void syncAgyAnnotations();
+					}, 150));
+				});
+				watcher.on('error', () => { /* ignore transient fs.watch errors */ });
+				titleWatchers.push(watcher);
+			} catch { /* Antigravity annotations directory absent */ }
+		}
+	};
+	startNativeTitleWatchers();
+	context.subscriptions.push({
+		dispose: () => {
+			titleWatchDisposed = true;
+			if (codexTitleWatchTimer) {
+				clearTimeout(codexTitleWatchTimer);
+				codexTitleWatchTimer = undefined;
+			}
+			for (const timer of agyTitleWatchTimers.values()) {
+				clearTimeout(timer);
+			}
+			agyTitleWatchTimers.clear();
+			agyPendingIds.clear();
+			for (const watcher of titleWatchers) {
+				try { watcher.close(); } catch { /* ignore */ }
+			}
+			titleWatchers.length = 0;
+		},
+	});
+
 	void listenForCli(context).catch(error => console.error('ADE CLI', error));
 }

@@ -262,6 +262,7 @@ export interface IWebview extends IDisposable {
 	readonly onMissingCsp: Event<ExtensionIdentifier>;
 
 	readonly onMessage: Event<WebviewMessageReceivedEvent>;
+	readonly onDidPostMessage: Event<unknown>;
 
 	postMessage(message: any, transfer?: readonly ArrayBuffer[]): Promise<boolean>;
 

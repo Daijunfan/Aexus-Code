@@ -225,6 +225,9 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 			// First check to see if an existing group exists
 			const groupInColumn = this._editorGroupService.getGroups(GroupsOrder.GRID_APPEARANCE)[showOptions.viewColumn];
 			if (groupInColumn) {
+				if ((groupInColumn as { readonly pageHidden?: boolean }).pageHidden) {
+					return ACTIVE_GROUP;
+				}
 				return groupInColumn.id;
 			}
 

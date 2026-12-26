@@ -29,6 +29,61 @@ interface RolloutState extends TurnState {
 
 type IndexedThread = NativeSession & { model?: string; agentName?: string };
 
+export interface CodexIndexTitle {
+	readonly label: string;
+	readonly updatedAt: number;
+}
+
+interface SessionIndexCacheEntry {
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly titles: Map<string, CodexIndexTitle>;
+}
+
+const sessionIndexCache = new Map<string, SessionIndexCacheEntry>();
+
+export async function readCodexSessionIndex(home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')): Promise<Map<string, CodexIndexTitle>> {
+	const file = path.join(home, 'session_index.jsonl');
+	let stat;
+	try {
+		stat = await fs.stat(file);
+	} catch {
+		sessionIndexCache.delete(file);
+		return new Map();
+	}
+	const cached = sessionIndexCache.get(file);
+	if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+		return cached.titles;
+	}
+	const titles = new Map<string, CodexIndexTitle>();
+	try {
+		const content = await fs.readFile(file, 'utf8');
+		for (const line of content.split('\n')) {
+			if (!line) { continue; }
+			try {
+				const entry = JSON.parse(line) as { id?: unknown; thread_name?: unknown; title?: unknown; updated_at?: unknown };
+				const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+				const rawLabel = typeof entry.thread_name === 'string'
+					? entry.thread_name.trim()
+					: (typeof entry.title === 'string' ? entry.title.trim() : '');
+				if (!id || !rawLabel) { continue; }
+				const parsedAt = typeof entry.updated_at === 'string' ? Date.parse(entry.updated_at) : NaN;
+				const updatedAt = Number.isFinite(parsedAt) && parsedAt > 0 ? parsedAt : stat.mtimeMs;
+				titles.set(id, { label: rawLabel, updatedAt });
+			} catch { /* Incomplete trailing JSONL append. */ }
+		}
+	} catch {
+		return new Map();
+	}
+	sessionIndexCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, titles });
+	while (sessionIndexCache.size > 16) {
+		const oldest = sessionIndexCache.keys().next().value;
+		if (oldest === undefined) { break; }
+		sessionIndexCache.delete(oldest);
+	}
+	return titles;
+}
+
 function recentThreads(home: string, since: number): IndexedThread[] {
 	// Codex Desktop multiplexes threads over one app-server. Its local index
 	// tracks writes to resumed threads even when they were created months ago.
@@ -38,9 +93,10 @@ function recentThreads(home: string, since: number): IndexedThread[] {
 		// Older indexes carry spawn metadata only in source. An open edge
 		// describes parentage, not a running turn.
 		const columns = db.prepare('PRAGMA table_info(threads)').all().map(c => c.name);
+		const hasTitle = columns.includes('title');
 		const edges = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'thread_spawn_edges'").get();
 		const rows = db.prepare(`
-			SELECT id, cwd, rollout_path, name, created_at, updated_at, source
+			SELECT id, cwd, rollout_path, name ${hasTitle ? ', title' : ''}, created_at, updated_at, source
 				${columns.includes('updated_at_ms') ? ', updated_at_ms' : ''}
 				${columns.includes('model') ? ', model' : ''}
 				${columns.includes('agent_nickname') ? ', agent_nickname' : ''}
@@ -62,10 +118,15 @@ function recentThreads(home: string, since: number): IndexedThread[] {
 				} catch { /* Plain-text sources have no spawn metadata. */ }
 				if (!parentId) { continue; }
 			}
+			const id = String(row.id);
+			const rawName = typeof row.name === 'string' ? row.name.trim() : '';
+			const rawTitle = hasTitle && typeof row.title === 'string' ? row.title.trim() : '';
+			const resolvedTitle = rawName || rawTitle;
 			threads.push({
-				id: String(row.id), cwd: String(row.cwd), file: String(row.rollout_path),
+				id, cwd: String(row.cwd), file: String(row.rollout_path),
 				parentId, agentName, model: row.model ? String(row.model) : undefined,
-				label: row.name ? String(row.name) : agentName || `Codex Session ${String(row.id).slice(0, 8)}`,
+				label: resolvedTitle || agentName || `Codex Session ${id.slice(0, 8)}`,
+				...(rawName && rawName !== id ? { customLabel: true } : {}),
 				created: Number(row.created_at) * 1000, updated: Number(row.updated_at_ms) || Number(row.updated_at) * 1000,
 			});
 		}
@@ -194,10 +255,17 @@ export class CodexLiveSessions {
 	private readonly cache = new Map<string, RolloutState>();
 	// Include completed threads even when an entire reply fell between polls.
 	readonly recentUpdates = new Map<string, number>();
+	// Track native/custom titles seen across recent threads and session_index.jsonl.
+	readonly recentTitles = new Map<string, { readonly label: string; readonly updatedAt: number; readonly custom: boolean }>();
 
 	async active(home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')): Promise<LiveSession[]> {
 		const since = Date.now() - STALE_MS;
 		this.recentUpdates.clear();
+		this.recentTitles.clear();
+		const indexTitles = await readCodexSessionIndex(home);
+		for (const [id, entry] of indexTitles) {
+			this.recentTitles.set(id, { label: entry.label, updatedAt: entry.updatedAt, custom: true });
+		}
 		let threads: IndexedThread[];
 		try {
 			threads = recentThreads(home, since);
@@ -205,7 +273,20 @@ export class CodexLiveSessions {
 			return [];
 		}
 		for (const thread of threads) {
-			if (!thread.parentId) { this.recentUpdates.set(thread.id, thread.updated); }
+			const indexed = indexTitles.get(thread.id);
+			if (indexed) {
+				thread.label = indexed.label;
+				thread.customLabel = true;
+				thread.updated = Math.max(thread.updated, indexed.updatedAt);
+			}
+			if (!thread.parentId) {
+				this.recentUpdates.set(thread.id, thread.updated);
+				if (indexed) {
+					this.recentTitles.set(thread.id, { label: indexed.label, updatedAt: Math.max(thread.updated, indexed.updatedAt), custom: true });
+				} else if (thread.label && !thread.label.startsWith('Codex Session ')) {
+					this.recentTitles.set(thread.id, { label: thread.label, updatedAt: thread.updated, custom: Boolean(thread.customLabel) });
+				}
+			}
 		}
 		const files = new Set(threads.map(thread => thread.file));
 		for (const file of this.cache.keys()) {

@@ -49,6 +49,8 @@ export interface RecordEntry extends NativeSession {
 	engine: string;
 	initialTitle?: string;
 	customLabel?: boolean;
+	/** Timestamp (ms) when `label` was last authoritatively updated (local rename or native title). */
+	labelUpdatedAt?: number;
 	/** A draft title to write once the engine assigns its durable session ID. */
 	pendingTitle?: string;
 	resourceId?: string;

@@ -455,6 +455,69 @@ function registerOpenEditorAPICommands(): void {
 		}
 	});
 
+	const findOpenCodexEditor = (
+		editorGroupsService: IEditorGroupsService,
+		uri: URI,
+		viewId?: string,
+	): { group: IEditorGroup; editor: EditorInput; hidden: boolean } | undefined => {
+		if (uri.scheme !== 'openai-codex' || uri.authority !== 'route' || !uri.path.startsWith('/local/')) {
+			return undefined;
+		}
+		const targetSessionKey = `aexus-codex:${uri.path.slice('/local'.length)}`;
+		const matchesEditor = (editor: EditorInput) => {
+			if (viewId && editor.editorId !== viewId) {
+				return false;
+			}
+			if (editor.resource && isEqual(editor.resource, uri)) {
+				return true;
+			}
+			const bound = (editor as EditorInput & { readonly agentSessionResource?: URI }).agentSessionResource;
+			return Boolean(URI.isUri(bound) && bound.toString() === targetSessionKey);
+		};
+		const visibleGroups: IEditorGroup[] = [];
+		const hiddenGroups: IEditorGroup[] = [];
+		for (const group of editorGroupsService.groups) {
+			if ((group as { readonly pageHidden?: boolean }).pageHidden) {
+				hiddenGroups.push(group);
+			} else {
+				visibleGroups.push(group);
+			}
+		}
+		for (const group of visibleGroups) {
+			const editor = group.editors.find(matchesEditor);
+			if (editor) {
+				return { group, editor, hidden: false };
+			}
+		}
+		for (const group of hiddenGroups) {
+			const editor = group.editors.find(matchesEditor);
+			if (editor) {
+				return { group, editor, hidden: true };
+			}
+		}
+		return undefined;
+	};
+
+	const revealExistingCodexEditor = async (
+		accessor: ServicesAccessor,
+		editorGroupsService: IEditorGroupsService,
+		existing: { group: IEditorGroup; editor: EditorInput; hidden: boolean },
+		uri: URI,
+		options?: ITextEditorOptions,
+	): Promise<void> => {
+		if (!existing.hidden) {
+			await existing.group.openEditor(existing.editor, { pinned: true, ...options });
+			return;
+		}
+		const targetSessionUri = URI.from({ scheme: 'aexus-codex', path: uri.path.slice('/local'.length) });
+		const borrowed = await accessor.get(ICommandService)
+			.executeCommand<boolean>('_aexus.borrowSessionEditor', targetSessionUri)
+			.catch(() => false);
+		if (!borrowed) {
+			existing.group.moveEditor(existing.editor, editorGroupsService.activeGroup, { pinned: true });
+		}
+	};
+
 	CommandsRegistry.registerCommand(API_OPEN_EDITOR_COMMAND_ID, async function (accessor: ServicesAccessor, resourceArg: UriComponents | string, columnAndOptions?: [EditorGroupColumn?, ITextEditorOptions?], label?: string, context?: IOpenEvent<unknown>) {
 		const editorService = accessor.get(IEditorService);
 		const editorGroupsService = accessor.get(IEditorGroupsService);
@@ -465,6 +528,22 @@ function registerOpenEditorAPICommands(): void {
 
 		const resourceOrString = typeof resourceArg === 'string' ? resourceArg : URI.from(resourceArg, true);
 		const [columnArg, optionsArg] = columnAndOptions ?? [];
+
+		// Deduplicate Codex extension-initiated opens (e.g. navigate-in-new-editor-tab) against
+		// already-open or dynamically bound `/extension/panel/new` Codex tabs across all pages.
+		const parsedCodexUri = URI.isUri(resourceOrString)
+			? resourceOrString
+			: (matchesScheme(resourceOrString, 'openai-codex') ? URI.parse(resourceOrString) : undefined);
+		if (parsedCodexUri?.scheme === 'openai-codex') {
+			const existing = findOpenCodexEditor(editorGroupsService, parsedCodexUri, 'chatgpt.conversationEditor');
+			if (existing) {
+				if (optionsArg?.preserveFocus) {
+					return;
+				}
+				await revealExistingCodexEditor(accessor, editorGroupsService, existing, parsedCodexUri, optionsArg);
+				return;
+			}
+		}
 
 		// use editor options or editor view column or resource scheme
 		// as a hint to use the editor service for opening directly
@@ -552,12 +631,19 @@ function registerOpenEditorAPICommands(): void {
 		const [columnArg, optionsArg] = columnAndOptions ?? [];
 
 		const uri = URI.from(resource, true);
-		// Codex replays openWith for every restored tab without specifying a column.
-		// Resolving an existing custom editor again moves it into the active page
-		// and starts its renderer before the tab is visible.
-		if (id === 'chatgpt.conversationEditor' && uri.scheme === 'openai-codex' && columnArg === ACTIVE_GROUP && optionsArg?.preserveFocus &&
-			editorService.findEditors(uri).some(({ editor }) => editor.editorId === id)) {
-			return;
+		if (id === 'chatgpt.conversationEditor' && uri.scheme === 'openai-codex') {
+			const existing = findOpenCodexEditor(editorGroupsService, uri, id);
+			// Codex replays openWith for every restored tab without specifying a column.
+			// Resolving an existing custom editor again moves it into the active page
+			// and starts its renderer before the tab is visible.
+			if (columnArg === ACTIVE_GROUP && optionsArg?.preserveFocus &&
+				(existing || editorService.findEditors(uri).some(({ editor }) => editor.editorId === id))) {
+				return;
+			}
+			if (existing) {
+				await revealExistingCodexEditor(accessor, editorGroupsService, existing, uri, optionsArg);
+				return;
+			}
 		}
 
 		await editorService.openEditor({ resource: uri, options: { pinned: true, ...optionsArg, override: id } }, columnToEditorGroup(editorGroupsService, configurationService, columnArg));

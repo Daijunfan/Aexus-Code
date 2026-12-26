@@ -343,8 +343,18 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			const key = sessionKey(tab.editor);
 			if (!key) { continue; }
 			const existing = open.get(key);
-			if (!existing || (existing.editor instanceof AdePageTab && !(tab.editor instanceof AdePageTab))) {
+			if (!existing) {
 				open.set(key, tab);
+				continue;
+			}
+			if (existing.editor instanceof AdePageTab && !(tab.editor instanceof AdePageTab)) {
+				open.set(key, tab);
+			} else if (!(existing.editor instanceof AdePageTab) && !(tab.editor instanceof AdePageTab)) {
+				const existingActive = this.part.getGroup(existing.id)?.activeEditor === existing.editor;
+				const tabActive = this.part.getGroup(tab.id)?.activeEditor === tab.editor;
+				if (!existingActive && tabActive) {
+					open.set(key, tab);
+				}
 			}
 		}
 		return open;
@@ -371,7 +381,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	}
 
 	// Allow the same session to stay open across multiple pages; only deduplicate
-	// redundant placeholders or duplicate tabs within the same page.
+	// redundant placeholders or duplicate singleton tabs within the same page.
 	private async removeDuplicates(): Promise<void> {
 		for (const page of this.pages) {
 			const open = this.openSessionsOnPage(page);
@@ -380,7 +390,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				const keep = key && open.get(key);
 				if (!keep || this.opening.has(editor) || editor.isDirty()) { continue; }
 				if (keep.id === id && keep.editor === editor) { continue; }
-				if (!(editor instanceof AdePageTab)) { continue; }
+				if (!(editor instanceof AdePageTab) && !isSingletonSessionEditor(editor)) { continue; }
 				await this.part.getGroup(id)?.closeEditor(editor, { preserveFocus: true });
 			}
 		}

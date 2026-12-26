@@ -1168,8 +1168,9 @@ export class CodexRuntime implements EngineRuntime {
 					const stat = await fs.stat(file);
 					// session_index records title edits, not every message in a resumed thread.
 					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0);
-					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd, file, label: named?.thread_name || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
-					if (named?.thread_name || meta.agent_nickname) { break; }
+					const namedTitle = named?.thread_name?.trim() || undefined;
+					session = { id: metaId, parentId: meta.parent_thread_id ?? meta.source?.subagent?.thread_spawn?.parent_thread_id, readOnly: meta.multi_agent_version === 'v2' && !!meta.parent_thread_id, cwd, file, label: namedTitle || meta.agent_nickname || meta.source?.subagent?.thread_spawn?.agent_nickname || vscode.l10n.t('Codex Session {0}', metaId.slice(0, 8)), ...(namedTitle ? { customLabel: true } : {}), created: meta.timestamp ? Date.parse(meta.timestamp) : stat.birthtimeMs, updated, provisional: false };
+					if (namedTitle || meta.agent_nickname) { break; }
 				}
 				if (session && event.type === 'event_msg' && event.payload) {
 					const first = rolloutRequest(event.payload, '');
@@ -2028,13 +2029,13 @@ export class CodexRuntime implements EngineRuntime {
 		const { client } = await this.ensureSlot(this.resolveLiveScopeKey(session.id), undefined, session.cwd);
 		const opts = { token, timeoutMs: 12_000 };
 		await client.request('thread/name/set', { threadId: session.id, name: title }, opts);
-		const { thread } = await client.request<{ thread: Thread }>('thread/read', { threadId: session.id, includeTurns: false }, opts);
-		if (thread?.id !== session.id || thread.name !== title) {
-			throw new Error(vscode.l10n.t('Codex did not confirm the new conversation name.'));
-		}
-		if (thread.path) { session.file = thread.path; }
+		session.label = title;
+		session.customLabel = true;
 		const known = this.knownSessions.get(session.id);
-		if (known) { known.label = title; }
+		if (known) {
+			known.label = title;
+			known.customLabel = true;
+		}
 	}
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {

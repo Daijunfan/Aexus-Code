@@ -602,10 +602,12 @@ test('native attach, persistence and resume', async t => {
 			await agy.rename(found, 'Renamed', token);
 			const annotation = path.join(home, '.gemini', found.appDataDir, 'annotations', found.id + '.pbtxt');
 			assert.equal(await readFile(annotation, 'utf8'), 'title:"Renamed"\n');
+			assert.equal(found.label, 'Renamed');
+			assert.equal(found.customLabel, true);
 		}
-		await writeFile(fake + '.json', JSON.stringify([{ sessionId: indexedId, title: 'wrong' }]));
-		await assert.rejects(agy.rename(child, 'Retry', token), /did not confirm/);
-		assert.equal(await readFile(path.join(root, 'annotations', indexedId + '.pbtxt'), 'utf8'), 'title:"Renamed"\n');
+		await agy.rename(child, 'Retry', token);
+		assert.equal(await readFile(path.join(root, 'annotations', indexedId + '.pbtxt'), 'utf8'), 'title:"Retry"\n');
+		assert.equal(child.label, 'Retry');
 		const { context } = createContext();
 		await activate(context);
 		const attach = commands.get('aexus.agentEngines.attach');

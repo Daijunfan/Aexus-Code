@@ -418,6 +418,7 @@ interface ClaudeLocalMetaCacheEntry {
 	readonly id?: string;
 	readonly foundCwd?: string;
 	readonly label?: string;
+	readonly customLabel?: boolean;
 }
 
 const claudeLocalMetaCache = new Map<string, ClaudeLocalMetaCacheEntry>();
@@ -838,6 +839,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					...(child && { parentId: child.identity.sessionId, readOnly: true }),
 					cwd: effCwd,
 					label: meta.label || vscode.l10n.t('Claude Session {0}', meta.id.slice(0, 8)),
+					...(meta.customLabel && { customLabel: true }),
 					created: candidate.stat.birthtimeMs,
 					updated: candidate.stat.mtimeMs,
 					file: candidate.file,
@@ -887,6 +889,7 @@ export class ClaudeRuntime implements EngineRuntime {
 					id: effId,
 					foundCwd,
 					label: foundCustomTitle || foundAgentName || foundUserLabel,
+					customLabel: Boolean(foundCustomTitle),
 				};
 				if (claudeLocalMetaCache.has(candidate.file)) {
 					claudeLocalMetaCache.delete(candidate.file);

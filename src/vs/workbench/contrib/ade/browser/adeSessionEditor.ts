@@ -142,9 +142,18 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 		if (sessions.onDidChangeEngines) {
 			this._register(sessions.onDidChangeEngines(() => this._onDidChangeLabel.fire()));
 		}
+		const matchesSession = (resource: URI) => {
+			const key = this.sessionResource?.toString() ?? this.conversation.session;
+			return Boolean(key && resource.toString() === key);
+		};
 		if (sessions.onDidRenameSession) {
 			this._register(sessions.onDidRenameSession(e => {
-				if (e.resource.toString() === this.conversation.session) { this._onDidChangeLabel.fire(); }
+				if (matchesSession(e.resource)) { this._onDidChangeLabel.fire(); }
+			}));
+		}
+		if (sessions.onDidChangeSessionTitle) {
+			this._register(sessions.onDidChangeSessionTitle(resource => {
+				if (matchesSession(resource)) { this._onDidChangeLabel.fire(); }
 			}));
 		}
 	}

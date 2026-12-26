@@ -27,6 +27,11 @@ export class AdePageTab extends EditorInput {
 				if (e.resource.toString() === session.resource.toString()) { this._onDidChangeLabel.fire(); }
 			}));
 		}
+		if (sessions.onDidChangeSessionTitle) {
+			this._register(sessions.onDidChangeSessionTitle(resource => {
+				if (resource.toString() === session.resource.toString()) { this._onDidChangeLabel.fire(); }
+			}));
+		}
 		if (sessions.onDidChangeEngines) {
 			this._register(sessions.onDidChangeEngines(() => this._onDidChangeLabel.fire()));
 		}

@@ -539,29 +539,33 @@ describe('Wave 7 Track A + Track B2: Session Race Elimination, 8-Engine Self-Hea
 		}
 	});
 
-	test('Codex renames the native thread, checks the same ID and title, and never sends a turn', async t => {
+	test('Codex renames the native thread immediately via thread/name/set without redundant thread/read or turn', async t => {
 		const { CodexRuntime, vscodeMock } = await loadWave7Bundle();
-		const session = { id: 'native', resourceId: 'local', cwd: createTempDir('aexus-codex-title-') };
+		const session: { id: string; resourceId: string; cwd: string; label?: string; customLabel?: boolean } = { id: 'native', resourceId: 'local', cwd: createTempDir('aexus-codex-title-') };
 		const runtime = new CodexRuntime('unused');
 		const cts = vscodeMock.createCts();
 		t.after(() => { runtime.dispose(); cts.dispose(); });
 		const name = '交互与排版 & "方案"';
-		let reply = { id: session.id, name };
+		let failNext = false;
 		const requests: string[] = [];
 		t.mock.method(runtime, 'ensureSlot', async () => ({ client: {
 			async request(method: string, params: { threadId: string; name?: string }) {
 				requests.push(method);
 				assert.equal(params.threadId, session.id);
-				if (method === 'thread/name/set') { assert.equal(params.name, name); return {}; }
-				return { thread: reply };
+				if (method === 'thread/name/set') {
+					assert.equal(params.name, name);
+					if (failNext) { throw new Error('rename rejected'); }
+					return {};
+				}
+				throw new Error('unexpected RPC: ' + method);
 			}
 		} }));
 		await runtime.rename(session, name, cts.token);
-		assert.deepEqual(requests, ['thread/name/set', 'thread/read']);
-		reply = { id: 'other', name };
-		await assert.rejects(runtime.rename(session, name, cts.token));
-		reply = { id: session.id, name: 'old' };
-		await assert.rejects(runtime.rename(session, name, cts.token));
+		assert.deepEqual(requests, ['thread/name/set']);
+		assert.equal(session.label, name);
+		assert.equal(session.customLabel, true);
+		failNext = true;
+		await assert.rejects(runtime.rename(session, name, cts.token), /rename rejected/);
 	});
 
 	test('Codex applies access on resume and on each turn of an already loaded thread', async t => {

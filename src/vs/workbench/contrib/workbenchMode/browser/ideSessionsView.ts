@@ -871,7 +871,18 @@ export class IdeSessionsViewPane extends ViewPane {
 			this._register(Event.debounce(this.sessionsService.onDidChangeSessions, () => undefined, 50)(() => this.refreshSessionCatalog()));
 		}
 		if (this.sessionsService?.onDidChangeSessionTitle) {
-			this._register(this.sessionsService.onDidChangeSessionTitle(() => this.renderSessionList()));
+			this._register(this.sessionsService.onDidChangeSessionTitle(resource => {
+				const title = this.sessionsService?.getSessionTitle?.(resource);
+				if (title) {
+					this.acceptSessionTitle(resource, title);
+				} else {
+					if (this.customSessionTitles.delete(resource.toString())) {
+						this.saveCustomSessionTitlesToStorage();
+					}
+					this.lastRenderedListSignature = undefined;
+					this.renderSessionList(this.sessionList?.scrollTop);
+				}
+			}));
 		}
 		if (this.sessionsService?.onDidRenameSession) {
 			this._register(this.sessionsService.onDidRenameSession(({ resource, label }) => this.acceptSessionTitle(resource, label)));
@@ -1188,11 +1199,6 @@ export class IdeSessionsViewPane extends ViewPane {
 				}
 			}
 			this.saveCurrentSessionCache();
-			for (const editor of this.editorService.editors) {
-				if (editor instanceof ChatEditorInput && this.uriIdentityService.extUri.isEqual(editor.sessionResource, resource)) {
-					editor.setTitleOverride(saved);
-				}
-			}
 		}
 		this.lastRenderedListSignature = undefined;
 		this.renderSessionList(this.sessionList?.scrollTop);

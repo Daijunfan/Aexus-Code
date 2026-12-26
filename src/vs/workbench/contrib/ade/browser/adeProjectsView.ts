@@ -17,6 +17,8 @@ import { IAction, Separator, toAction } from '../../../../base/common/actions.js
 import { IntervalTimer, RunOnceScheduler } from '../../../../base/common/async.js';
 import { Event } from '../../../../base/common/event.js';
 import { FuzzyScore } from '../../../../base/common/filters.js';
+import { Schemas } from '../../../../base/common/network.js';
+import { isMacintosh, isWindows } from '../../../../base/common/platform.js';
 import { basename, joinPath, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -875,6 +877,17 @@ export class AdeProjectsView extends ViewPane {
 					label: localize('openInTerminal', "Open in Integrated Terminal"),
 					run: () => this.commandService.executeCommand('workbench.action.terminal.new', { cwd: item.folder.uri }),
 				}),
+				...(item.folder.uri.scheme === Schemas.file ? [
+					toAction({
+						id: 'ade.folder.openInOS',
+						label: isMacintosh
+							? adeBi(localize('adeOpenInFinder', "Open in Finder"), '在访达中打开')
+							: isWindows
+								? adeBi(localize('adeRevealInExplorer', "Reveal in File Explorer"), '在文件资源管理器中显示')
+								: adeBi(localize('adeOpenContainingFolder', "Open Containing Folder"), '打开所在文件夹'),
+						run: () => this.commandService.executeCommand('revealFileInOS', item.folder.uri),
+					}),
+				] : []),
 				...(isCloud ? [
 					toAction({
 						id: 'ade.folder.manageCloudHost',

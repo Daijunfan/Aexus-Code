@@ -563,6 +563,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
 	private renamingKey: string | undefined;
+	private suppressOpenUntil = 0;
 	private pendingRebuildAfterRename = false;
 	private reordering = false;
 
@@ -653,7 +654,19 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				this._register(this.adeSessions.onDidDeleteSession(resource => this.forgetSession(resource)));
 			}
 			if (this.adeSessions.onDidChangeSessionTitle) {
-				this._register(this.adeSessions.onDidChangeSessionTitle(() => this.scheduleRebuild()));
+				this._register(this.adeSessions.onDidChangeSessionTitle(resource => {
+					const key = resource.toString();
+					const updated = this.adeSessions?.getSessionTitle?.(resource);
+					if (updated) {
+						if (this.customTitles.get(key) !== updated) {
+							this.customTitles.set(key, updated);
+							this.persistCustomTitles();
+						}
+					} else if (this.customTitles.delete(key)) {
+						this.persistCustomTitles();
+					}
+					this.scheduleRebuild();
+				}));
 			}
 			if (this.adeSessions.onDidRenameSession) {
 				this._register(this.adeSessions.onDidRenameSession(({ resource, label }) => {
@@ -1012,8 +1025,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				new SessionRowRenderer({
 					getEngineIcon: (engineId) => this.adeSessions?.getIcon(engineId),
 					isRenaming: (key) => this.renamingKey === key,
-					onCommitRename: (entry, nextTitle) => { void this.commitRename(entry, nextTitle); },
+					onCommitRename: (entry, nextTitle) => {
+						this.suppressOpenUntil = Date.now() + 350;
+						void this.commitRename(entry, nextTitle);
+					},
 					onCancelRename: () => {
+						this.suppressOpenUntil = Date.now() + 350;
 						this.renamingKey = undefined;
 						if (this.pendingRebuildAfterRename) {
 							this.pendingRebuildAfterRename = false;
@@ -1051,7 +1068,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		);
 		this._register(this.list.onDidOpen(ev => {
 			const row = ev.element;
-			if (row && this.renamingKey !== row.key) {
+			if (row && this.renamingKey !== row.key && Date.now() >= this.suppressOpenUntil) {
 				void this.openSession(row);
 			}
 		}));
@@ -1755,7 +1772,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				projectName = this.adeProjects?.getProjectName(sess.projectUri) || extractProjectName(sess.projectUri);
 				projectNames.set(projectKey, projectName);
 			}
-			const label = this.adeSessions?.getSessionTitle?.(sess.resource) || this.customTitles.get(key) || sess.label || this.adeSessions?.getEngineName(sess.engineId) || sess.engineId;
+			const serviceTitle = this.adeSessions?.getSessionTitle?.(sess.resource);
+			const cachedTitle = this.customTitles.get(key);
+			const label = serviceTitle || (sess.customLabel && sess.label ? sess.label : undefined) || cachedTitle || sess.label || this.adeSessions?.getEngineName(sess.engineId) || sess.engineId;
 
 			upsert({
 				...sess,

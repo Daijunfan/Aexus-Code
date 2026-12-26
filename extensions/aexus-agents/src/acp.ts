@@ -14,6 +14,7 @@ import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import * as vscode from 'vscode';
 import { AntigravityTranscript, planSteps } from './antigravityTranscript';
+import { readAntigravityAnnotationTitle } from './acpLiveSessions';
 import { type AcpContentBlock, addAcpAttachments, addDshAttachments } from './acpHistory';
 import { readClineTurnUsage } from './clineUsage';
 import { renameDshSession } from './dshRename';
@@ -2393,16 +2394,28 @@ export class AntigravityRuntime extends AcpRuntime {
 					rows = JSON.parse(stdout.trim() || '[]');
 				} else { continue; }
 				readAnyDb ||= indexed;
+				const annotationFiles = new Set(await fs.readdir(path.join(home, 'annotations')).catch(() => []));
 				for (const row of rows) {
 					if (row.killed || (!nativeId && row.parent_conversation_id) || (row.app_data_dir && row.app_data_dir !== appDataDir)) { continue; }
 					if (seen.has(row.conversation_id)) { continue; }
 					seen.add(row.conversation_id);
 					const cwd = this.resolveWorkspaceCwd(row.workspace_uris, normalizedProjectCwd, !!nativeId) || projectCwd || os.homedir();
-					const updated = this.parseTimestamp(row.last_modified_time, this.parseTimestamp(row.last_user_input_time, 0));
-					const cleanedTitle = (row.title || row.preview || '').trim();
+					const annotation = annotationFiles.has(row.conversation_id + '.pbtxt')
+						? await readAntigravityAnnotationTitle(home, row.conversation_id)
+						: undefined;
+					const updated = Math.max(
+						this.parseTimestamp(row.last_modified_time, this.parseTimestamp(row.last_user_input_time, 0)),
+						annotation?.mtimeMs ?? 0,
+					);
+					const cleanedTitle = (annotation?.title || row.title || row.preview || '').trim();
 					const label = cleanedTitle.split('\n')[0].slice(0, 100)
 						|| vscode.l10n.t('Antigravity Session {0}', row.conversation_id.slice(0, 8));
-					const session: NativeSession = { id: row.conversation_id, cwd, label, created: updated, updated, provisional: false, ...(nativeId && { appDataDir }), ...(row.parent_conversation_id && { parentId: row.parent_conversation_id, readOnly: true }) };
+					const session: NativeSession = {
+						id: row.conversation_id, cwd, label, created: updated, updated, provisional: false,
+						...(annotation?.title && { customLabel: true }),
+						...(nativeId && { appDataDir }),
+						...(row.parent_conversation_id && { parentId: row.parent_conversation_id, readOnly: true }),
+					};
 					this.knownSessions.set(session.id, session);
 					if (nativeId) { return [session]; }
 					result.push(session);
@@ -2661,55 +2674,16 @@ export class AntigravityRuntime extends AcpRuntime {
 			if (token.isCancellationRequested) { throw new vscode.CancellationError(); }
 			await files.createDirectory(dir);
 			await write(updated);
-			try {
-				await this.verifyTitle(source, session, title, token);
-			} catch (error) {
-				// Never undo a newer edit from another client.
-				if (await read() === updated) {
-					if (previous === undefined) { await files.delete(file); }
-					else { await write(previous); }
-				}
-				throw error;
-			}
+			session.label = title;
+			session.customLabel = true;
 			const known = this.knownSessions.get(session.id);
-			if (known) { known.label = title; }
+			if (known) {
+				known.label = title;
+				known.customLabel = true;
+			}
 			return;
 		}
 		throw new Error(vscode.l10n.t('Cannot locate the original Antigravity conversation.'));
-	}
-
-	private async verifyTitle(source: string, session: NativeSession & { attachedSidebar?: boolean }, title: string, token: vscode.CancellationToken): Promise<void> {
-		const { id } = session;
-		// A fresh ACP process re-reads the annotation without interrupting a
-		// conversation already loaded by the shared agent.
-		const client = new JsonLineClient(this.executable, ['acp', '--app_data_dir=' + source], undefined, undefined, this.remoteTarget);
-		const opts = { token, timeoutMs: 12_000 };
-		try {
-			await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, opts);
-			let cursor: string | undefined;
-			do {
-				const page: AcpListResponse = await client.request('session/list', { cursor }, opts);
-				const item = page.sessions?.find(row => row.sessionId === id);
-				if (item?.title === title) { return; }
-				if (!item && !page.nextCursor && !token.isCancellationRequested) {
-					// ACP only lists indexed top-level conversations.
-					if (session.parentId || session.attachedSidebar) { return; }
-					if (!this.remoteTarget) {
-						const index = path.join(os.homedir(), '.gemini', source, 'conversation_summaries.db');
-						const row = await fs.access(index).then(() => readAntigravitySummary(index, id), error => {
-							if (error.code !== 'ENOENT') { throw error; }
-							return undefined;
-						});
-						if (!row || row.parent_conversation_id) { return; }
-					}
-				}
-				if (item || !page.nextCursor || page.nextCursor === cursor) { break; }
-				cursor = page.nextCursor;
-			} while (!token.isCancellationRequested);
-			throw new Error(vscode.l10n.t('Antigravity did not confirm the new conversation name.'));
-		} finally {
-			client.dispose();
-		}
 	}
 
 	private async deleteViaLiveHub(sessionId: string): Promise<'deleted' | 'not_found' | 'unavailable'> {

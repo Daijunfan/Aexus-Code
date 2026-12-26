@@ -331,6 +331,11 @@ export class RemoteAgentInput extends EditorInput {
 				if (e.resource.toString() === sessionResource.toString()) { this._onDidChangeLabel.fire(); }
 			}));
 		}
+		if (sessions.onDidChangeSessionTitle && sessionResource) {
+			this._register(sessions.onDidChangeSessionTitle(resource => {
+				if (resource.toString() === sessionResource.toString()) { this._onDidChangeLabel.fire(); }
+			}));
+		}
 	}
 
 	override dispose(): void {

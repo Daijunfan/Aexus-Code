@@ -64,13 +64,31 @@ function lastSignal(tail: string, engine: 'pi' | 'claude', child?: ClaudeChild):
 	return undefined;
 }
 
+function lastClaudeCustomTitle(tail: string, child?: ClaudeChild): string | undefined {
+	for (const line of tail.split('\n').reverse()) {
+		if (!line.startsWith('{') || !line.includes('"custom-title"')) { continue; }
+		try {
+			const entry = JSON.parse(line) as { type?: unknown; customTitle?: unknown; isSidechain?: unknown; sessionId?: unknown; agentId?: unknown };
+			if (entry.type !== 'custom-title' || typeof entry.customTitle !== 'string') { continue; }
+			if (child ? !entry.isSidechain || entry.sessionId !== child.sessionId || entry.agentId !== child.agentId : entry.isSidechain) { continue; }
+			const title = entry.customTitle.trim();
+			if (title) { return title; }
+		} catch { /* Truncated or malformed JSONL line. */ }
+	}
+	return undefined;
+}
+
 async function transcript(file: string, engine: 'pi' | 'claude', size: number, child?: ClaudeChild) {
 	const handle = await fs.open(file, 'r');
 	try {
 		const start = Math.max(0, size - 128 * 1024);
 		const tail = await readBlock(handle, start, size - start);
-		const signal = lastSignal(start ? tail.slice(tail.indexOf('\n') + 1) : tail, engine, child);
-		if (engine === 'claude' || !signal || signal.state === 'finished') { return { signal }; }
+		const slice = start ? tail.slice(tail.indexOf('\n') + 1) : tail;
+		const signal = lastSignal(slice, engine, child);
+		if (engine === 'claude') {
+			return { signal, customTitle: lastClaudeCustomTitle(slice, child) };
+		}
+		if (!signal || signal.state === 'finished') { return { signal }; }
 		const head = start ? await readBlock(handle, 0, 4096) : tail;
 		return { signal, header: JSON.parse(head.split('\n', 1)[0]) };
 	} finally {
@@ -121,7 +139,8 @@ function databaseSessions(engine: 'kilo' | 'opencode', since: number): LiveSessi
 }
 
 export class OtherLiveSessions {
-	private readonly claudeCache = new Map<string, { size: number; mtime: number; signal?: Signal }>();
+	private readonly claudeCache = new Map<string, { size: number; mtime: number; signal?: Signal; customTitle?: string }>();
+	private readonly claudeTitleSidecarCache = new Map<string, { size: number; mtimeMs: number; title?: string }>();
 	private readonly piChanged = new Set<string>();
 	private readonly piActive = new Map<string, LiveSession>();
 	private piWatcher?: FSWatcher;
@@ -132,6 +151,40 @@ export class OtherLiveSessions {
 		this.piActive.clear();
 		this.piChanged.clear();
 		this.claudeCache.clear();
+		this.claudeTitleSidecarCache.clear();
+	}
+
+	private async readClaudeTitleSidecar(file: string): Promise<{ readonly title?: string; readonly mtimeMs: number } | undefined> {
+		const stat = await fs.stat(file).catch(() => undefined);
+		if (!stat || !stat.isFile()) {
+			this.claudeTitleSidecarCache.delete(file);
+			return undefined;
+		}
+		const cached = this.claudeTitleSidecarCache.get(file);
+		if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+			return { title: cached.title, mtimeMs: stat.mtimeMs };
+		}
+		try {
+			const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as unknown;
+			const raw = typeof parsed === 'string'
+				? parsed
+				: (parsed && typeof parsed === 'object'
+					? ((parsed as { customTitle?: unknown; title?: unknown; name?: unknown }).customTitle
+						?? (parsed as { title?: unknown }).title
+						?? (parsed as { name?: unknown }).name)
+					: undefined);
+			const title = typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
+			this.claudeTitleSidecarCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, title });
+			while (this.claudeTitleSidecarCache.size > 256) {
+				const oldest = this.claudeTitleSidecarCache.keys().next().value;
+				if (oldest === undefined) { break; }
+				this.claudeTitleSidecarCache.delete(oldest);
+			}
+			return { title, mtimeMs: stat.mtimeMs };
+		} catch {
+			this.claudeTitleSidecarCache.delete(file);
+			return undefined;
+		}
 	}
 
 	private async claudeTranscript(file: string, current: Set<string>, since: number, child?: ClaudeChild) {
@@ -140,11 +193,11 @@ export class OtherLiveSessions {
 		current.add(file);
 		let cached = this.claudeCache.get(file);
 		if (cached?.size !== stat.size || cached.mtime !== stat.mtimeMs) {
-			const { signal } = await transcript(file, 'claude', stat.size, child);
-			cached = { size: stat.size, mtime: stat.mtimeMs, signal };
+			const { signal, customTitle } = await transcript(file, 'claude', stat.size, child);
+			cached = { size: stat.size, mtime: stat.mtimeMs, signal, customTitle };
 			this.claudeCache.set(file, cached);
 		}
-		return { signal: cached.signal, created: stat.birthtimeMs };
+		return { signal: cached.signal, customTitle: cached.customTitle, mtimeMs: stat.mtimeMs, created: stat.birthtimeMs };
 	}
 
 	private async claudeChildren(dir: string, sessionId: string, current: Set<string>, since: number): Promise<LiveSession[]> {
@@ -185,14 +238,23 @@ export class OtherLiveSessions {
 				const project = path.join(home, 'projects', encodeClaudeProjectSlug(cwd));
 				const file = path.join(project, id + '.jsonl');
 				sessions.push(...await this.claudeChildren(path.join(project, id, 'subagents'), id, current, since));
-				const signal = (await this.claudeTranscript(file, current, since))?.signal;
+				const transcriptData = await this.claudeTranscript(file, current, since);
+				const signal = transcriptData?.signal;
 				const newTurn = status && statusUpdatedAt > (signal?.updated ?? 0);
 				if (!newTurn && (!signal || signal.state === 'finished')) { continue; }
-				const updated = Math.max(signal?.updated ?? 0, statusUpdatedAt || 0);
+				const sidecar = await this.readClaudeTitleSidecar(path.join(project, id, 'custom-title.json'));
+				const updated = Math.max(signal?.updated ?? 0, statusUpdatedAt || 0, sidecar?.mtimeMs ?? 0);
 				if (updated < since) { continue; }
+				const customTitle = sidecar?.title && (!transcriptData?.customTitle || sidecar.mtimeMs >= transcriptData.mtimeMs)
+					? sidecar.title
+					: (transcriptData?.customTitle || sidecar?.title);
+				const infoName = typeof info.name === 'string' ? info.name.trim() : '';
 				const working = !newTurn && status !== 'waiting' && !info.waitingFor && info.tempo !== 'blocked' && signal?.state === 'working';
 				sessions.push({
-					engine: 'claude', id, cwd, file, label: info.name || `Claude Session ${id.slice(0, 8)}`, model: signal?.model,
+					engine: 'claude', id, cwd, file,
+					label: customTitle || infoName || `Claude Session ${id.slice(0, 8)}`,
+					...(customTitle ? { customLabel: true } : {}),
+					model: signal?.model,
 					created: startedAt || updated, updated, activity: working ? 'running' : 'waiting',
 				});
 			} catch { /* The session may have exited while its registration was being read. */ }
