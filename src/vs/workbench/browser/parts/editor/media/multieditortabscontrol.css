@@ -528,6 +528,17 @@
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions,
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions > .monaco-action-bar {
 	width: 44px;
+	flex-shrink: 0;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-label {
+	min-width: 0;
+}
+
+/* Reserve full two-icon action width in Modern UI / connected tabs so quick-pin never overlaps tab text */
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off),
+.modern-ui-tabs.modern-ui-connected-editor-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container:not(.wrapping) .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):not(.connected-tab-upper-row) {
+	--modern-ui-tab-action-padding: 54px;
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin > .tab-actions .actions-container {

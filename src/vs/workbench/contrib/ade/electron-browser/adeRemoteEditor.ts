@@ -454,6 +454,7 @@ export class RemoteAgentInput extends EditorInput {
 	private _sessionResource: URI | undefined;
 	private _label: string | undefined;
 	private _liveTitle: string | undefined;
+	private _lastEmittedName: string | undefined;
 	get draftCreated(): number { return this.view.object.created; }
 	get currentHandle(): string { return this.view.object.currentHandle; }
 	get effectiveRequest(): URI { return this._boundRequest; }
@@ -484,9 +485,22 @@ export class RemoteAgentInput extends EditorInput {
 		if (this.view.object.currentTitle) {
 			this.handleBrowserTitleChange(this.view.object.currentTitle);
 		}
+		this._lastEmittedName = this.getName();
 		if (this._sessionResource && isGenericSessionTitle(this.getName())) {
 			void this.sessions.refreshSessionTitle?.(this._sessionResource);
 		}
+	}
+
+	private emitLabelIfChanged(): void {
+		if (this.isDisposed()) {
+			return;
+		}
+		const nextName = this.getName();
+		if (nextName === this._lastEmittedName) {
+			return;
+		}
+		this._lastEmittedName = nextName;
+		this._onDidChangeLabel.fire();
 	}
 
 	private attachSessionListeners(): void {
@@ -501,14 +515,14 @@ export class RemoteAgentInput extends EditorInput {
 		if (this.sessions.onDidRenameSession) {
 			store.add(this.sessions.onDidRenameSession(e => {
 				if (e.resource.toString() === targetKey) {
-					this._onDidChangeLabel.fire();
+					this.emitLabelIfChanged();
 				}
 			}));
 		}
 		if (this.sessions.onDidChangeSessionTitle) {
 			store.add(this.sessions.onDidChangeSessionTitle(resource => {
 				if (resource.toString() === targetKey) {
-					this._onDidChangeLabel.fire();
+					this.emitLabelIfChanged();
 				}
 			}));
 		}
@@ -525,7 +539,7 @@ export class RemoteAgentInput extends EditorInput {
 		}
 		if (this._liveTitle !== parsed) {
 			this._liveTitle = parsed;
-			this._onDidChangeLabel.fire();
+			this.emitLabelIfChanged();
 		}
 		if (this._sessionResource) {
 			this.sessions.applyExternalTitleUpdate?.(this._sessionResource, parsed, false);
@@ -565,14 +579,12 @@ export class RemoteAgentInput extends EditorInput {
 			}
 		}
 		if (changed) {
-			this._onDidChangeLabel.fire();
+			this.emitLabelIfChanged();
 		}
 	}
 
 	notifySessionTitleChanged(): void {
-		if (!this.isDisposed()) {
-			this._onDidChangeLabel.fire();
-		}
+		this.emitLabelIfChanged();
 	}
 
 	override dispose(): void {

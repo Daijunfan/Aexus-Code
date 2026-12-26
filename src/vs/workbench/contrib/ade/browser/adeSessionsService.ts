@@ -487,6 +487,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private readonly restoreAttempts = new WeakMap<ChatEditorInput, { readonly retryAt: number; readonly gen: number }>();
 	private readonly missingInfoRetries = new WeakMap<ChatEditorInput, number>();
 	private readonly refreshTitleInFlight = new Map<string, Promise<string | undefined>>();
+	private _syncingTitles = false;
 	private readonly restoreRetryScheduler = this.disposables.add(new RunOnceScheduler(() => {
 		if (!this.disposed) {
 			this.syncTitles();
@@ -783,21 +784,29 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	syncTitles(): void {
-		const active = this.editors.activeEditor;
-		if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)) {
-			this.maybeRestoreNativeEditor(active, active.sessionResource);
+		if (this._syncingTitles) {
+			return;
 		}
-		for (const editor of this.editors.editors) {
-			if (editor instanceof ChatEditorInput && editor.sessionResource) {
-				const title = this.getSessionTitle(editor.sessionResource);
-				if (title) { editor.setTitleOverride(title); }
-			} else if (editor instanceof WebviewInput) {
-				const resource = nativeSessionResource(editor);
-				const title = resource ? this.getSessionTitle(resource) : undefined;
-				if (title) { editor.setTitleOverride(title); }
-			} else if (editor.typeId === 'workbench.input.adeRemote') {
-				(editor as EditorInput & { notifySessionTitleChanged?(): void }).notifySessionTitleChanged?.();
+		this._syncingTitles = true;
+		try {
+			const active = this.editors.activeEditor;
+			if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)) {
+				this.maybeRestoreNativeEditor(active, active.sessionResource);
 			}
+			for (const editor of this.editors.editors) {
+				if (editor instanceof ChatEditorInput && editor.sessionResource) {
+					const title = this.getSessionTitle(editor.sessionResource);
+					if (title) { editor.setTitleOverride(title); }
+				} else if (editor instanceof WebviewInput) {
+					const resource = nativeSessionResource(editor);
+					const title = resource ? this.getSessionTitle(resource) : undefined;
+					if (title) { editor.setTitleOverride(title); }
+				} else if (editor.typeId === 'workbench.input.adeRemote') {
+					(editor as EditorInput & { notifySessionTitleChanged?(): void }).notifySessionTitleChanged?.();
+				}
+			}
+		} finally {
+			this._syncingTitles = false;
 		}
 	}
 

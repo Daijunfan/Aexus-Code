@@ -211,4 +211,42 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(reloaded.searchParams.get('aexusSession'), 'codex');
 		assert.strictEqual(reloaded.searchParams.get('conversation'), 'conv-1');
 	});
+
+	test('notifySessionTitleChanged only fires onDidChangeLabel when getName() actually changes and never recurses', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		let remoteTitle: string | undefined = 'Initial Title';
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			getSessionTitle: () => remoteTitle,
+		});
+
+		const req = URI.parse('aexus-native://aexus+bupt208/home/djf/AtomLife?codex#conv-no-loop');
+		const input = store.add(inst.createInstance(RemoteAgentInput, req, URI.parse('aexus-codex:/conv-no-loop'), undefined, undefined));
+		assert.strictEqual(input.getName(), 'Initial Title');
+
+		let fires = 0;
+		store.add(input.onDidChangeLabel(() => {
+			fires++;
+			// Simulate EditorGroupView.onDidGroupModelChange -> AdeSessionsService.syncTitles -> notifySessionTitleChanged re-entry!
+			input.notifySessionTitleChanged();
+		}));
+
+		// Unchanged title -> 0 events.
+		input.notifySessionTitleChanged();
+		input.notifySessionTitleChanged();
+		assert.strictEqual(fires, 0);
+
+		// Changed title -> exactly 1 event even with re-entrant callback!
+		remoteTitle = 'Renamed Title';
+		input.notifySessionTitleChanged();
+		assert.strictEqual(fires, 1);
+		assert.strictEqual(input.getName(), 'Renamed Title');
+
+		// Repeated calls after rename -> still 0 additional events.
+		input.notifySessionTitleChanged();
+		assert.strictEqual(fires, 1);
+	});
 });
