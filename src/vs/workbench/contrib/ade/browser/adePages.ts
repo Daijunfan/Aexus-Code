@@ -32,6 +32,7 @@ import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../ser
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { adeBi } from '../common/adeLocalization.js';
+import { IAdeInterruptedSessionsService } from './adeInterruptedSessions.js';
 import { AdePageTab } from './adePageTab.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
@@ -59,8 +60,13 @@ function tabKey(editor: EditorInput) {
 	return sessionKey(editor) ?? editor.resource?.toString();
 }
 
-function describeTab({ editor }: Tab, group?: IEditorGroup) {
-	return { title: editor.getName(), uri: tabKey(editor), pinned: Boolean(group?.isSticky?.(editor)) };
+function describeTab({ editor }: Tab, group?: IEditorGroup, interrupted?: IAdeInterruptedSessionsService) {
+	return {
+		title: editor.getName(),
+		uri: tabKey(editor),
+		pinned: Boolean(group?.isSticky?.(editor)),
+		interrupted: Boolean(interrupted?.isEditorInterrupted(editor)),
+	};
 }
 
 function findTab(tabs: Tab[], ref: string): Tab | 'ambiguous' | undefined {
@@ -128,6 +134,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private renamePopover: DisposableStore | undefined;
 	private readonly tabContextSubmenus = this._register(new MutableDisposable<DisposableStore>());
 	private lastContextTabNode: HTMLElement | undefined;
+	private readonly interrupted: IAdeInterruptedSessionsService | undefined;
 
 	constructor(
 		@IEditorGroupsService groups: IEditorGroupsService,
@@ -141,6 +148,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		@IDialogService private readonly dialogs: IDialogService,
 	) {
 		super();
+		this.interrupted = (() => {
+			try { return factory.invokeFunction(acc => acc.get(IAdeInterruptedSessionsService)); } catch { return undefined; }
+		})();
 		this._register(registerEditorTabQuickPinPredicate(editor => Boolean(sessionKey(editor))));
 		// Native OS menus do not deliver secondary clicks on their items.
 		this.menus = this._register(factory.createInstance(ContextMenuService));
@@ -203,6 +213,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (!maximized && this.pages.length > 1) { this.show(); }
 		}));
 		this._register(CommandsRegistry.registerCommand('aexus.pages', (_accessor, verb: string, name?: string, value?: string, rows?: IAdeEngineSession[], cliArgs?: string[]) => this.run(verb, name, value, rows, cliArgs)));
+		if (this.interrupted) {
+			this._register(this.interrupted.onDidChange(() => this.renderSoon.schedule()));
+		}
 		this.registerTabContextMenus();
 		this.updateGroups();
 		if (this.pages.length > 1) { this.show(); }
@@ -913,12 +926,27 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		return this.listPages();
 	}
 
+	private pageInterruptedCount(page: Page): number {
+		if (!this.interrupted) {
+			return 0;
+		}
+		let count = 0;
+		for (const tab of this.listedTabs(page)) {
+			if (this.interrupted.isEditorInterrupted(tab.editor)) {
+				count++;
+			}
+		}
+		return count;
+	}
+
 	private listPages() {
 		return this.pages.map((p, index) => {
-			const tabs = this.listedTabs(p).map(tab => describeTab(tab, this.part.getGroup(tab.id)));
+			const tabs = this.listedTabs(p).map(tab => describeTab(tab, this.part.getGroup(tab.id), this.interrupted));
+			const interruptedCount = tabs.filter(t => t.interrupted).length;
 			return {
 				name: p.name, active: p === this.current,
 				position: index + 1, index, tabCount: tabs.length,
+				interruptedCount,
 				tabs,
 			};
 		});
@@ -1164,7 +1192,6 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		submenuReorderActions: ReadonlyMap<Page, { up: IAction; down: IAction; top: IAction; bottom: IAction }>,
 		footerReorderActions?: { page: Page; up: IAction; down: IAction; top: IAction },
 	): void {
-		if (snapshot.length <= 1) { return; }
 		const win = getWindow(anchor);
 		const doc = win.document;
 		const menuRoot = findElementByClass(doc.body, 'ade-pages-menu');
@@ -1173,6 +1200,23 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 		const itemNodes = Array.from(list.children).filter(el => el.tagName === 'LI').slice(0, snapshot.length) as HTMLElement[];
 		if (itemNodes.length !== snapshot.length) { return; }
+
+		for (let i = 0; i < snapshot.length; i++) {
+			const interruptedCount = this.pageInterruptedCount(snapshot[i]);
+			if (interruptedCount > 0) {
+				const li = itemNodes[i];
+				li.classList.add('ade-page-has-interrupted');
+				const labelEl = findElementByClass(li, 'action-label');
+				if (labelEl) {
+					const badge = $('span.ade-page-interrupted-badge', {
+						'aria-label': adeBi(`${interruptedCount} interrupted session(s)`, `${interruptedCount} 个中断会话`),
+					}, $('span.ade-page-interrupted-dot'), String(interruptedCount));
+					labelEl.appendChild(badge);
+				}
+			}
+		}
+
+		if (snapshot.length <= 1) { return; }
 
 		const rows = snapshot.map((page, i) => ({ page, li: itemNodes[i] }));
 		const clearDropMarks = () => {
@@ -1417,7 +1461,12 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			: findElementByClass(children.find(el => el.classList.contains('title')), 'editor-toolbars');
 		if (!toolbar) { return; }
 		if (this.button.parentElement !== toolbar) { toolbar.prepend(this.button); }
-		const label = adeBi('Pages and editor actions', '主页面和编辑器操作') + ' · ' + this.current.name;
+		const hiddenInterrupted = this.pages.reduce((sum, p) => sum + (p !== this.current ? this.pageInterruptedCount(p) : 0), 0);
+		this.button.classList.toggle('has-interrupted', hiddenInterrupted > 0);
+		const baseLabel = adeBi('Pages and editor actions', '主页面和编辑器操作') + ' · ' + this.current.name;
+		const label = hiddenInterrupted > 0
+			? `${baseLabel} · ${adeBi(`${hiddenInterrupted} interrupted session(s) on other pages`, `其他页面有 ${hiddenInterrupted} 个中断会话`)}`
+			: baseLabel;
 		this.button.title = label;
 		this.button.setAttribute('aria-label', label);
 	}

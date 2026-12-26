@@ -103,10 +103,10 @@ suite('AdePages', () => {
 		const result = await move('Two', '--create');
 		assert.deepStrictEqual(result, {
 			toPage: 'Two', created: true, switched: false, fromPages: [home],
-			moved: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false, fromPage: home }], skipped: [],
+			moved: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false, interrupted: false, fromPage: home }], skipped: [],
 			pages: [
-				{ name: home, active: true, position: 1, index: 0, tabCount: 0, tabs: [] },
-				{ name: 'Two', active: false, position: 2, index: 1, tabCount: 1, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false }] },
+				{ name: home, active: true, position: 1, index: 0, tabCount: 0, interruptedCount: 0, tabs: [] },
+				{ name: 'Two', active: false, position: 2, index: 1, tabCount: 1, interruptedCount: 0, tabs: [{ title: 'Alpha', uri: 'aexus-pi:/Alpha', pinned: false, interrupted: false }] },
 			],
 		});
 		assert.strictEqual(part.activeGroup, main);

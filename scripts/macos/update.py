@@ -138,14 +138,89 @@ def running_app_supports_detached_quit():
         return False
 
 
+OVERRIDABLE_BLOCKER_PREFIXES = (
+    'active-owned-session:',
+    'active-in-app-session:',
+    'active-session:',
+)
+OVERRIDABLE_BLOCKERS = frozenset({
+    'active-session',
+    'active-antigravity-legacy-veto',
+    'chat-in-progress',
+})
+
+
+def is_overridable_blocker(reason):
+    text = str(reason or '')
+    return text in OVERRIDABLE_BLOCKERS or text.startswith(OVERRIDABLE_BLOCKER_PREFIXES)
+
+
+def filter_blockers(reasons, allow_interrupt=False):
+    if not allow_interrupt:
+        return list(reasons)
+    return [r for r in reasons if not is_overridable_blocker(r)]
+
+
+def interrupted_handoff_path():
+    return STATE / 'interrupted-sessions.json'
+
+
+def clear_interrupted_handoff():
+    interrupted_handoff_path().unlink(missing_ok=True)
+
+
+def write_interrupted_handoff(interrupted_sessions, reason='macos-update-allow-interrupt'):
+    deduped = []
+    seen = set()
+    for item in interrupted_sessions or ():
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get('uri') or '').strip()
+        native_id = str(item.get('nativeId') or item.get('id') or '').strip()
+        key = uri or native_id
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append({
+            'uri': uri,
+            'nativeId': native_id,
+            'engine': str(item.get('engine') or 'unknown').lower(),
+            'label': str(item.get('label') or item.get('title') or ''),
+            'host': str(item.get('host') or 'local'),
+            'project': str(item.get('project') or ''),
+            'blocker': str(item.get('blocker') or ''),
+        })
+    if not deduped:
+        clear_interrupted_handoff()
+        return False
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {
+        'version': 1,
+        'createdAt': int(time.time() * 1000),
+        'reason': reason,
+        'sessions': deduped,
+    }
+    target = interrupted_handoff_path()
+    tmp = STATE / f'.interrupted-sessions.{os.getpid()}.{time.time_ns()}.tmp'
+    data = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+    return True
+
+
 def classify_active_sessions(active_sessions, host_commands, allow_detached_antigravity_quit=True):
-    """Split active sessions into (blocking_reasons, surviving_sessions).
+    """Split active sessions into (blocking_reasons, interrupted_sessions, surviving_sessions).
 
     Sessions survive restart without interruption when they run on a remote SSH host,
     inside a detached persistent daemon (e.g. AntigravityHubDaemon under PID 1), or
     in an external CLI/desktop app outside Aexus Code's process tree.
     """
     blocking = set()
+    interrupted = []
     surviving = []
     for session in active_sessions or ():
         if not isinstance(session, dict):
@@ -157,20 +232,34 @@ def classify_active_sessions(active_sessions, host_commands, allow_detached_anti
         if host != 'local':
             surviving.append(session)
             continue
+
+        def record_interrupted(blocker_reason):
+            blocking.add(blocker_reason)
+            interrupted.append({
+                'uri': str(session.get('uri') or ''),
+                'nativeId': str(session.get('nativeId') or session.get('id') or ''),
+                'engine': engine,
+                'label': str(session.get('title') or session.get('label') or ''),
+                'host': host,
+                'project': str(session.get('project') or ''),
+                'blocker': blocker_reason,
+                'external': external,
+            })
+
         if not external:
-            blocking.add(f'active-owned-session:{engine}')
+            record_interrupted(f'active-owned-session:{engine}')
             continue
         pattern = IN_APP_ENGINE_PATTERNS.get(engine)
         if pattern is None:
-            blocking.add(f'active-session:{engine}')
+            record_interrupted(f'active-session:{engine}')
             continue
         if any(pattern.search(cmd) for cmd in host_commands):
-            blocking.add(f'active-in-app-session:{engine}')
+            record_interrupted(f'active-in-app-session:{engine}')
         elif engine == 'antigravity' and not allow_detached_antigravity_quit:
-            blocking.add('active-antigravity-legacy-veto')
+            record_interrupted('active-antigravity-legacy-veto')
         else:
             surviving.append(session)
-    return sorted(blocking), surviving
+    return sorted(blocking), interrupted, surviving
 
 
 def work_blockers():
@@ -217,6 +306,8 @@ def work_blockers():
 def window_blockers(main_pids, windows):
     reasons = set()
     surviving_count = 0
+    interrupted = []
+    seen_interrupted = set()
     host_commands = None
     allow_detached_agy = running_app_supports_detached_quit()
     for w in windows:
@@ -224,9 +315,18 @@ def window_blockers(main_pids, windows):
         if active:
             if host_commands is None:
                 host_commands = workspace_ext_host_commands(main_pids, windows)
-            active_blockers, surviving = classify_active_sessions(active, host_commands, allow_detached_agy)
+            active_blockers, win_interrupted, surviving = classify_active_sessions(active, host_commands, allow_detached_agy)
             reasons.update(active_blockers)
             surviving_count += len(surviving)
+            for item in win_interrupted:
+                dedup_key = item.get('uri') or item.get('nativeId')
+                if dedup_key and dedup_key in seen_interrupted:
+                    continue
+                if dedup_key:
+                    seen_interrupted.add(dedup_key)
+                entry = dict(item)
+                entry['window'] = w
+                interrupted.append(entry)
         try:
             blockers = cli(w, 'window', 'blockers')
         except subprocess.CalledProcessError as error:
@@ -239,25 +339,43 @@ def window_blockers(main_pids, windows):
         else:
             reasons.add('unknown-blocker-state')
     reasons.update(work_blockers())
-    return sorted(reasons), surviving_count
+    return sorted(reasons), surviving_count, interrupted
 
 
-def wait_for_exit():
+def stop_owned_sessions_for_interrupt(interrupted_sessions):
+    for item in interrupted_sessions or ():
+        blocker = str(item.get('blocker') or '')
+        if not (blocker.startswith('active-owned-session:') or blocker == 'active-antigravity-legacy-veto'):
+            continue
+        uri = str(item.get('uri') or '').strip()
+        win = item.get('window')
+        if not uri or not win:
+            continue
+        try:
+            cli(win, 'session', 'stop', uri)
+        except (subprocess.SubprocessError, ValueError, KeyError):
+            pass
+
+
+def wait_for_exit(allow_interrupt=False):
     previous = None
     last_blocked = None
     print('Checking all application windows for host-bound sessions and unsent drafts.', flush=True)
     while True:
         main, windows = processes()
         if not main:
+            clear_interrupted_handoff()
             return None
         blocked = None
         surviving_count = 0
+        interrupted = []
         try:
             pages = snapshot(windows) if windows and len(main) == 1 else None
             if pages:
-                reasons, surviving_count = window_blockers(main, windows)
-                if reasons:
-                    blocked = ', '.join(reasons)
+                reasons, surviving_count, interrupted = window_blockers(main, windows)
+                effective_reasons = filter_blockers(reasons, allow_interrupt=allow_interrupt)
+                if effective_reasons:
+                    blocked = ', '.join(effective_reasons)
                     pages = None
         except (subprocess.SubprocessError, ValueError, KeyError):
             pages = None  # An unavailable extension host is not an idle one.
@@ -268,8 +386,9 @@ def wait_for_exit():
         if pages and previous == (main, windows, pages) and processes() == (main, windows):
             # Final re-check right before requesting quit so a draft or host-bound turn started during the poll interval is never lost.
             try:
-                final_reasons, surviving_count = window_blockers(main, windows)
-                if final_reasons:
+                final_reasons, surviving_count, interrupted = window_blockers(main, windows)
+                effective_final = filter_blockers(final_reasons, allow_interrupt=allow_interrupt)
+                if effective_final:
                     previous = None
                     time.sleep(3)
                     continue
@@ -278,6 +397,13 @@ def wait_for_exit():
                 time.sleep(3)
                 continue
             (STATE / 'pages.json').write_text(json.dumps(pages, ensure_ascii=False, indent=2))
+            wrote_handoff = False
+            if allow_interrupt and interrupted:
+                wrote_handoff = write_interrupted_handoff(interrupted)
+                print(f'Allow-interrupt enabled: recorded {len(interrupted)} interrupted session(s) for red-dot restore.', flush=True)
+                stop_owned_sessions_for_interrupt(interrupted)
+            else:
+                clear_interrupted_handoff()
             if surviving_count:
                 print(f'Safe to restart ({surviving_count} detached/remote session(s) will continue uninterrupted). Requesting normal quit.', flush=True)
             else:
@@ -290,6 +416,8 @@ def wait_for_exit():
                 if not processes()[0]:
                     return pages
                 time.sleep(0.2)
+            if wrote_handoff:
+                clear_interrupted_handoff()
             raise RuntimeError('Quit cancelled or delayed. Application not replaced.')
         previous = (main, windows, pages)
         time.sleep(3)
@@ -303,7 +431,7 @@ def exchange(source):
         raise OSError(code, os.strerror(code))
 
 
-def install(source):
+def install(source, allow_interrupt=False):
     verify(source)
     existing = TARGET.exists()
     if source.name != TARGET.name or source == TARGET or source.is_symlink():
@@ -311,8 +439,9 @@ def install(source):
     if TARGET.is_symlink() or source.stat().st_dev != TARGET.parent.stat().st_dev:
         raise RuntimeError('Installation requires a local bundle on the same volume')
     old = TARGET.stat().st_ino if existing else None
-    pages = wait_for_exit()
+    pages = wait_for_exit(allow_interrupt=allow_interrupt)
     if processes()[0] or (TARGET.stat().st_ino if TARGET.exists() else None) != old:
+        clear_interrupted_handoff()
         raise RuntimeError('Application changed while waiting, stopping update')
     if existing:
         exchange(source)
@@ -327,6 +456,7 @@ def install(source):
                 subprocess.run([helper], check=True)
                 subprocess.run([helper, '--check'], check=True)
     except Exception:
+        clear_interrupted_handoff()
         if existing and not processes()[0]:
             exchange(source)
             if pages:
@@ -355,21 +485,50 @@ def reopen():
     subprocess.run(['/usr/bin/open', '-g', TARGET], check=True)
 
 
+def parse_cli_args(argv):
+    args = list(argv[1:])
+    allow_interrupt = False
+    if '--allow-interrupt' in args:
+        allow_interrupt = True
+        args = [a for a in args if a != '--allow-interrupt']
+    if not args:
+        raise ValueError('Usage: update.py <source_app> [--allow-interrupt] | update.py --apply <node> [--allow-interrupt]')
+    if args[0] == '--apply':
+        if len(args) != 2:
+            raise ValueError('Usage: update.py --apply <node> [--allow-interrupt]')
+        return dict(mode='apply', node=args[1], source=None, allow_interrupt=allow_interrupt)
+    if len(args) != 1:
+        raise ValueError('Usage: update.py <source_app> [--allow-interrupt]')
+    return dict(mode='queue', node=None, source=Path(args[0]).absolute(), allow_interrupt=allow_interrupt)
+
+
+def build_update_plist(label, worker, node, log, allow_interrupt=False):
+    program_args = [sys.executable, '-u', str(worker), '--apply', node]
+    if allow_interrupt:
+        program_args.append('--allow-interrupt')
+    return dict(
+        Label=label, RunAtLoad=True, KeepAlive=False,
+        ProgramArguments=program_args,
+        StandardOutPath=log, StandardErrorPath=log,
+    )
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     pending = STATE / TARGET.name
-    if sys.argv[1] == '--apply':
-        NODE = sys.argv[2]
+    parsed = parse_cli_args(sys.argv)
+    if parsed['mode'] == 'apply':
+        NODE = parsed['node']
         try:
-            install(pending)
+            install(pending, allow_interrupt=parsed['allow_interrupt'])
         except Exception:
             if pending.exists():
                 pending.rename(STATE / f'previous-or-pending-{time.time_ns()}')
             raise
     else:
         NODE = shutil.which('node')
-        source = Path(sys.argv[1]).absolute()
+        source = parsed['source']
         if source.is_symlink() or source.resolve() == TARGET.resolve():
             raise RuntimeError('The installed app cannot be used as the staging bundle')
         lock = (STATE / 'install.lock').open('a')
@@ -377,7 +536,7 @@ if __name__ == '__main__':
         if pending.exists():
             raise RuntimeError(f'An update is already staged. See {STATE / "update.log"}')
         if not processes()[0]:
-            install(source)
+            install(source, allow_interrupt=parsed['allow_interrupt'])
         else:
             if not NODE:
                 raise RuntimeError('Node is required to inspect active sessions')
@@ -390,10 +549,8 @@ if __name__ == '__main__':
             domain = f'gui/{os.getuid()}'
             label = 'local.aexus.code.update'
             job = STATE / 'update.plist'
-            job.write_bytes(plistlib.dumps(dict(
-                Label=label, RunAtLoad=True, KeepAlive=False,
-                ProgramArguments=[sys.executable, '-u', str(worker), '--apply', NODE],
-                StandardOutPath=log, StandardErrorPath=log)))
+            job.write_bytes(plistlib.dumps(build_update_plist(
+                label, worker, NODE, log, allow_interrupt=parsed['allow_interrupt'])))
             subprocess.run(['/bin/launchctl', 'bootout', domain + '/' + label],
                            stderr=subprocess.DEVNULL, check=False)
             try:

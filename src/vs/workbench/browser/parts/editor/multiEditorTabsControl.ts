@@ -20,7 +20,7 @@ import { IInstantiationService } from '../../../../platform/instantiation/common
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
-import { EditorCommandsContextActionRunner, EditorTabsControl, hasEditorTabQuickPin } from './editorTabsControl.js';
+import { EditorCommandsContextActionRunner, EditorTabsControl, fireUserClickEditorTab, hasEditorTabQuickPin, isEditorTabInterrupted, onDidChangeEditorTabBadges } from './editorTabsControl.js';
 import { clearConnectedTabClipping, IConnectedTabBounds, updateConnectedTabClipping } from './connectedTabClipping.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IDisposable, dispose, DisposableStore, combinedDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
@@ -187,6 +187,9 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		// React to decorations changing for our resource labels
 		this._register(this.tabResourceLabels.onDidChangeDecorations(() => this.doHandleDecorationsChange()));
 
+		// React to session tab badge updates (e.g. interrupted-session red dots)
+		this._register(onDidChangeEditorTabBadges(() => this.redrawTabInterruptedBadges()));
+
 		// React to Alt being held/released to swap in the "Close Others" tab action
 		// for the currently hovered tab only (if any).
 		this._register(ModifierKeyEmitter.getInstance().event(e => this.setAltPressed(e.altKey)));
@@ -207,6 +210,15 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 	// redrawTabAction()). Besides the modifier key events this is also re-validated
 	// from mouse events over the tabs because those always carry the actual state,
 	// even when a `keyup` went to another application.
+	private redrawTabInterruptedBadges(): void {
+		if (!this.tabsContainer) {
+			return;
+		}
+		this.forEachTab((editor, _tabIndex, tabContainer) => {
+			tabContainer.classList.toggle('ade-tab-interrupted', isEditorTabInterrupted(editor));
+		});
+	}
+
 	private setAltPressed(isAltPressed: boolean): void {
 		if (this.isAltPressed === isAltPressed) {
 			return;
@@ -1124,6 +1136,7 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 						this.lastSingleSelectSelectedEditor = editor;
 					}
 				} else {
+					fireUserClickEditorTab(editor);
 					// Even if focus is preserved make sure to activate the group.
 					// If a new active editor is selected, keep the current selection on key
 					// down such that drag and drop can operate over the selection. The selection
@@ -1841,6 +1854,9 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 
 		// Selection / active / dirty state
 		this.redrawTabSelectedActiveAndDirty(this.groupsView.activeGroup === this.groupView, editor, tabContainer, tabActionBar);
+
+		// Interrupted session alert dot
+		tabContainer.classList.toggle('ade-tab-interrupted', isEditorTabInterrupted(editor));
 	}
 
 	private redrawTabLabel(editor: EditorInput, tabIndex: number, tabContainer: HTMLElement, tabLabelWidget: IResourceLabel, tabLabel: IEditorInputLabel): void {

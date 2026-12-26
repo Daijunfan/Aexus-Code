@@ -73,14 +73,17 @@ async function main() {
 	}
 	const idx = args.indexOf('--window');
 	const target = idx >= 0 ? args.splice(idx, 2)[1] : process.env.AEXUS_CODE_WINDOW;
-	if (args.length === 3 && args[0] === 'page' && args[1] === 'move' && args[2] === '--help') {
-		args.splice(0, 3, 'help', 'page move');
-	}
+	const helpFlags = ['-h', '--help'];
 	const help = ['-h', '--help', 'help'];
-	const groupHelp = args.length <= 3 && help.includes(args[1]) && !help.includes(args[0]);
+	if (args.length >= 2 && args.length <= 4 && helpFlags.includes(args[args.length - 1]) && !help.includes(args[0])) {
+		args.splice(0, args.length, 'help', ...args.slice(0, -1));
+	}
+	const groupHelp = args.length === 2 && args[1] === 'help' && !help.includes(args[0]);
 	if (!args.length || help.includes(args[0]) || groupHelp) {
-		const filter = args[0] === 'help' && !args[1]?.startsWith('-') ? args[1] : undefined;
-		const topic = (groupHelp ? args[0] : filter ?? '').toLowerCase();
+		const filter = args[0] === 'help'
+			? args.slice(1).filter(token => !token.startsWith('-')).join(' ')
+			: undefined;
+		const topic = (groupHelp ? args[0] : filter ?? '').trim().toLowerCase();
 		const { usage, groups, notes } = require('./ade-api.json');
 		const startsCommand = ([command]) => {
 			const name = command.toLowerCase();

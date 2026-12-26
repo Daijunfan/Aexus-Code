@@ -128,6 +128,11 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 import { AdeNativeSessionBinder } from './adeNativeSessionBinder.js';
 import {
+	AdeInterruptedSessionsContribution,
+	AdeInterruptedSessionsService,
+	IAdeInterruptedSessionsService,
+} from './adeInterruptedSessions.js';
+import {
 	ADE_MEMORY_MAX_CHAT_MODELS_CONFIG_KEY,
 	ADE_MEMORY_MAX_REMOTE_VIEWS_CONFIG_KEY,
 	ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY,
@@ -282,6 +287,7 @@ CommandsRegistry.registerCommand('_aexus.openAntigravityConversation', async (ac
 });
 registerSingleton(IAdeEditorService, AdeEditorService, InstantiationType.Delayed);
 registerSingleton(IAdeSessionsService, AdeSessionsService, InstantiationType.Delayed);
+registerSingleton(IAdeInterruptedSessionsService, AdeInterruptedSessionsService, InstantiationType.Eager);
 registerSingleton(IAdeContextDropService, AdeContextDropService, InstantiationType.Delayed);
 
 class AdeEditorContribution extends Disposable implements IWorkbenchContribution {
@@ -410,6 +416,7 @@ export class AdeAutonomousModeStatusContribution extends Disposable implements I
 }
 
 registerWorkbenchContribution2(AdeCloudHostWorkbenchContribution.ID, AdeCloudHostWorkbenchContribution, WorkbenchPhase.BlockRestore);
+registerWorkbenchContribution2(AdeInterruptedSessionsContribution.ID, AdeInterruptedSessionsContribution, WorkbenchPhase.BlockRestore);
 registerWorkbenchContribution2(AdeEditorContribution.ID, AdeEditorContribution, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeNativeSessionBinder.ID, AdeNativeSessionBinder, WorkbenchPhase.AfterRestored);
 registerWorkbenchContribution2(AdeSessionHibernationService.ID, AdeSessionHibernationService, WorkbenchPhase.AfterRestored);

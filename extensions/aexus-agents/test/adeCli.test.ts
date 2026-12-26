@@ -243,6 +243,16 @@ test('ADE page help and page move --help render the local API catalog', () => {
 	assert.equal(help('help', 'page'), page.join('\n') + '\n');
 	assert.equal(help('page', 'help'), page.join('\n') + '\n');
 	assert.equal(help('page', 'move', '--help'), move.join('\n') + '\n');
+	// Generalized 2-3 word subcommand --help/-h and multi-word help routing
+	assert.match(help('session', 'ack', '--help'), /  session ack URI\|--all  ·  /);
+	assert.match(help('session', 'interrupted', '-h'), /  session interrupted \[PROJECT\]  ·  /);
+	assert.match(help('project', 'tag', 'add', '--help'), /  project tag add PROJECT TAG\.\.\.  ·  /);
+	assert.match(help('tab', 'pin', '--help'), /  tab pin \[REF\]  ·  /);
+	assert.match(help('hosts', 'reorder', '--help'), /  hosts reorder ALIAS\.\.\.  ·  /);
+	const tagHelp = help('help', 'project', 'tag');
+	assert.match(tagHelp, /  project tag list  ·  /);
+	assert.match(tagHelp, /  project tag filter \[TAG\|--clear\]  ·  /);
+	assert.doesNotMatch(tagHelp, /  project pin /);
 });
 
 test('ADE help is local and matches categories, titles and commands', () => {

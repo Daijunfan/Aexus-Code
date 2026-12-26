@@ -144,4 +144,71 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(revived.sessionResource?.toString(), `aexus-codex:/${realId}`);
 		assert.strictEqual(revived.getName(), '构建高级生命实验室');
 	});
+
+	test('_aexus.remoteHostReconnected updates live RemoteAgentView URL on port/token change while preserving query params', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+		});
+
+		const loadedUrls: string[] = [];
+		const disposeEmitter = store.add(new Emitter<void>());
+		const fakeModel = new class extends mock<IBrowserViewModel>() {
+			override url = 'http://127.0.0.1:41234/?tkn=oldtok&aexusViewId=v1&aexusViewPort=51111&folder=%2Fhome%2Fdjf%2FAtomLife&aexusSession=codex&conversation=conv-1';
+			override title = '';
+			override error = undefined;
+			override onDidChangeTitle = Event.None;
+			override onWillDispose = disposeEmitter.event;
+			override async loadURL(nextUrl: string): Promise<void> {
+				loadedUrls.push(nextUrl);
+				this.url = nextUrl;
+			}
+			override dispose(): void { disposeEmitter.fire(); }
+		}();
+
+		inst.stub(IBrowserViewWorkbenchService, {
+			createExternalBrowserView: async () => fakeModel,
+		});
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string) => {
+				if (cmd === '_aexus.acquireRemoteView') {
+					return 'http://127.0.0.1:41234/?tkn=oldtok&aexusViewId=v1&aexusViewPort=51111' as T;
+				}
+				return undefined as T;
+			},
+		});
+
+		const req = URI.parse('aexus-native://aexus+bupt208/home/djf/AtomLife?codex#conv-1');
+		const input = store.add(inst.createInstance(RemoteAgentInput, req, undefined, undefined, undefined));
+		await input.getModel();
+
+		const reconnectCmd = CommandsRegistry.getCommand('_aexus.remoteHostReconnected');
+		assert.ok(reconnectCmd, '_aexus.remoteHostReconnected command must be registered');
+
+		// Same port & same token -> transparent no-op (WebSocket reconnects without page reload).
+		const sameCount = await inst.invokeFunction(accessor => reconnectCmd.handler(accessor, { alias: 'bupt208', port: 41234, token: 'oldtok' }));
+		assert.strictEqual(sameCount, 0);
+		assert.deepStrictEqual(loadedUrls, []);
+
+		// Different alias -> untouched.
+		const otherHostCount = await inst.invokeFunction(accessor => reconnectCmd.handler(accessor, { alias: 'other-host', port: 49999, token: 'newtok' }));
+		assert.strictEqual(otherHostCount, 0);
+		assert.deepStrictEqual(loadedUrls, []);
+
+		// New port + token -> reloads matching view with preserved query params.
+		const updatedCount = await inst.invokeFunction(accessor => reconnectCmd.handler(accessor, { alias: 'BUPT208', port: 45678, token: 'newtok' }));
+		assert.strictEqual(updatedCount, 1);
+		assert.strictEqual(loadedUrls.length, 1);
+		const reloaded = new URL(loadedUrls[0]);
+		assert.strictEqual(reloaded.origin, 'http://127.0.0.1:45678');
+		assert.strictEqual(reloaded.searchParams.get('tkn'), 'newtok');
+		assert.strictEqual(reloaded.searchParams.get('aexusViewId'), 'v1');
+		assert.strictEqual(reloaded.searchParams.get('aexusViewPort'), '51111');
+		assert.strictEqual(reloaded.searchParams.get('folder'), '/home/djf/AtomLife');
+		assert.strictEqual(reloaded.searchParams.get('aexusSession'), 'codex');
+		assert.strictEqual(reloaded.searchParams.get('conversation'), 'conv-1');
+	});
 });

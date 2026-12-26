@@ -15,6 +15,9 @@ const http = require('node:http');
 const fs = require('node:fs');
 
 const IDLE_HOST_TTL_MS = 3 * 60 * 1000;
+const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000];
+const SPAWN_PRESSURE_COOLDOWN_MS = 15000;
+const IS_ALIVE_RECONNECT_WAIT_MS = 5000;
 const cachedWebviewAssets = new Map();
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 
@@ -136,8 +139,8 @@ function probeHttpTunnel(port, timeoutMs = 5000) {
 	return attempt().then(ok => ok ? true : attempt());
 }
 
-async function forward(remote, port) {
-	const local = await freePort();
+async function forward(remote, port, preferredLocalPort = 0) {
+	const local = await freePort(preferredLocalPort);
 	await new Promise((resolve, reject) => {
 		execFile(remote.ssh, ['-S', remote.socket, '-O', 'forward', '-L', `127.0.0.1:${local}:127.0.0.1:${port}`, '--', remote.alias],
 			{ windowsHide: true, timeout: 10000 }, error => error ? reject(error) : resolve());
@@ -413,11 +416,11 @@ async function resolveHostAlias(rawAlias) {
 	return { key: sshAlias.toLowerCase(), sshAlias, target };
 }
 
-function connectInlineOnce(alias, target, ssh, version, portKey, forceRestart) {
+function connectInlineOnce(alias, target, ssh, version, portKey, forceRestart, preferredPortOverride) {
 	const token = randomBytes(32).toString('hex');
 	const socket = '/tmp/aexus-' + randomBytes(12).toString('hex') + '.ctl';
 	const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ExitOnForwardFailure=yes',
-		'-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
+		'-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=6', '-o', 'TCPKeepAlive=yes',
 		'-o', 'ControlMaster=yes', '-o', 'ControlPersist=no', '-S', socket];
 	if (target.effectiveSshConfigPath) { args.push('-F', target.effectiveSshConfigPath); }
 	// Reuse a persistent per-version server-main.js daemon (with upstream auto-shutdown)
@@ -513,7 +516,7 @@ cat >/dev/null`;
 			const resolvedToken = parts[2];
 			if (!remoteSock || !resolvedToken) { return; }
 			void (async () => {
-				const boundPort = await forwardUnixSocket(ssh, socket, target.alias, preferredHostPort(portKey), remoteSock);
+				const boundPort = await forwardUnixSocket(ssh, socket, target.alias, preferredPortOverride || preferredHostPort(portKey), remoteSock);
 				const ok = await probeHttpTunnel(boundPort, 2000);
 				if (!ok) {
 					throw new Error(`Remote server socket ${remoteSock} did not respond over SSH tunnel`);
@@ -531,7 +534,7 @@ cat >/dev/null`;
 	});
 }
 
-async function connect(alias, inline, preResolvedTarget) {
+async function connect(alias, inline, preResolvedTarget, preferredPortOverride) {
 	const resolved = preResolvedTarget?.alias
 		? { key: preResolvedTarget.alias.trim().toLowerCase(), sshAlias: preResolvedTarget.alias.trim(), target: preResolvedTarget }
 		: await resolveHostAlias(alias);
@@ -551,7 +554,7 @@ async function connect(alias, inline, preResolvedTarget) {
 		let lastError;
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
-				return await connectInlineOnce(resolved.sshAlias, target, ssh, version, resolved.key, attempt > 0);
+				return await connectInlineOnce(resolved.sshAlias, target, ssh, version, resolved.key, attempt > 0, preferredPortOverride);
 			} catch (error) {
 				lastError = error;
 				const msg = error instanceof Error ? error.message : String(error);
@@ -610,18 +613,162 @@ cat >/dev/null`;
 	});
 }
 
+function createHostReconnectController({
+	host,
+	connectRemote,
+	shutdown,
+	onHostAbandoned,
+	onPortTokenChanged,
+	reforwardPorts,
+	backoffMs = RECONNECT_BACKOFF_MS,
+	pressureCooldownMs = SPAWN_PRESSURE_COOLDOWN_MS,
+	setTimer = setTimeout,
+	clearTimer = clearTimeout,
+}) {
+	let activeTimer;
+	let cancelSleep;
+	let settleReconnectWait;
+	let rejectNextReady;
+
+	const clearPendingTimer = () => {
+		if (activeTimer !== undefined) {
+			clearTimer(activeTimer);
+			activeTimer = undefined;
+		}
+		if (cancelSleep) {
+			const wake = cancelSleep;
+			cancelSleep = undefined;
+			wake();
+		}
+	};
+
+	const finishCancelled = () => {
+		clearPendingTimer();
+		host.reconnecting = false;
+		host.reconnectPromise = undefined;
+		if (settleReconnectWait) {
+			const done = settleReconnectWait;
+			settleReconnectWait = undefined;
+			done(false);
+		}
+		if (rejectNextReady) {
+			const rej = rejectNextReady;
+			rejectNextReady = undefined;
+			rej(new Error('Remote host reconnect cancelled'));
+		}
+	};
+
+	const sleep = ms => new Promise(resolve => {
+		let settled = false;
+		const finish = () => {
+			if (settled) { return; }
+			settled = true;
+			activeTimer = undefined;
+			cancelSleep = undefined;
+			resolve();
+		};
+		cancelSleep = finish;
+		activeTimer = setTimer(finish, ms);
+		activeTimer?.unref?.();
+	});
+
+	const startReconnect = prevRemote => {
+		if (host.reconnecting || host.disposed || host.dead) { return; }
+		host.reconnecting = true;
+		host.reconnectPromise = new Promise(resolve => { settleReconnectWait = resolve; });
+		let resolveNextReady;
+		const nextReady = new Promise((resolve, reject) => {
+			resolveNextReady = resolve;
+			rejectNextReady = reject;
+		});
+		nextReady.catch(() => {});
+		host.ready = nextReady;
+
+		void (async () => {
+			let attempt = 0;
+			let delayMs = backoffMs[0] ?? 1000;
+			while (!host.disposed && !host.dead && host.users > 0) {
+				await sleep(delayMs);
+				if (host.disposed || host.dead || host.users <= 0) {
+					break;
+				}
+				try {
+					const newRemote = await connectRemote(prevRemote.port);
+					if (host.disposed || host.dead || host.users <= 0) {
+						try { shutdown?.(newRemote); } catch { /* ignore */ }
+						break;
+					}
+					host.currentRemote = newRemote;
+					host.ready = Promise.resolve(newRemote);
+					host.readyResolved = true;
+					host.reconnecting = false;
+					host.reconnectPromise = undefined;
+					const doneWait = settleReconnectWait;
+					settleReconnectWait = undefined;
+					rejectNextReady = undefined;
+					resolveNextReady(newRemote);
+					doneWait?.(true);
+					attach(newRemote);
+					if (reforwardPorts) {
+						void Promise.resolve(reforwardPorts(newRemote)).catch(() => {});
+					}
+					if (newRemote.port !== prevRemote.port || newRemote.token !== prevRemote.token) {
+						onPortTokenChanged?.(newRemote);
+					}
+					return;
+				} catch (error) {
+					attempt++;
+					delayMs = isLocalSpawnPressureError(error)
+						? pressureCooldownMs
+						: backoffMs[Math.min(attempt, backoffMs.length - 1)];
+				}
+			}
+			finishCancelled();
+			if (!host.disposed) {
+				onHostAbandoned?.();
+			}
+		})();
+	};
+
+	const attach = remote => {
+		host.currentRemote = remote;
+		remote.child.once('exit', () => {
+			if (host.currentRemote !== remote) { return; }
+			if (host.disposed || host.dead) { return; }
+			if (host.users <= 0) {
+				onHostAbandoned?.();
+				return;
+			}
+			startReconnect(remote);
+		});
+	};
+
+	return {
+		attach,
+		cancel: finishCancelled,
+	};
+}
+
 exports.activate = function (context) {
 	let connection;
 	const hosts = new Map();
 	const leases = new Map();
 	const disposeHost = host => {
+		host.disposed = true;
 		host.dead = true;
+		host.reconnectController?.cancel();
 		if (host.idleTimer) {
 			clearTimeout(host.idleTimer);
 			host.idleTimer = undefined;
 		}
 		if (hosts.get(host.key) === host) { hosts.delete(host.key); }
-		host.ready.then(remote => shutdownRemote(remote), () => {});
+		if (host.currentRemote) {
+			const remote = host.currentRemote;
+			host.currentRemote = undefined;
+			shutdownRemote(remote);
+		} else {
+			host.ready.then(remote => shutdownRemote(remote), () => {});
+		}
 	};
 	const release = handle => {
 		const lease = leases.get(handle);
@@ -650,6 +797,10 @@ exports.activate = function (context) {
 		}
 		if (--host.users <= 0) {
 			host.users = 0;
+			if (host.reconnecting) {
+				disposeHost(host);
+				return;
+			}
 			if (!host.idleTimer) {
 				// Keep the SSH tunnel and remote server warm across tab close/reopen and
 				// session switches so reopening a remote agent does not cold-start SSH.
@@ -670,6 +821,19 @@ exports.activate = function (context) {
 		const lease = leases.get(handle);
 		if (!lease || lease.host.dead) { return false; }
 		try {
+			if (lease.host.reconnecting && lease.host.reconnectPromise) {
+				let timer;
+				const reconnected = await Promise.race([
+					lease.host.reconnectPromise,
+					new Promise(resolve => {
+						timer = setTimeout(() => resolve(false), IS_ALIVE_RECONNECT_WAIT_MS);
+						timer.unref?.();
+					}),
+				]).finally(() => { if (timer !== undefined) { clearTimeout(timer); } });
+				if (!reconnected || lease.host.dead) { return false; }
+				const assets = await lease.assets;
+				return Boolean(assets.listening);
+			}
 			const [remote, assets] = await Promise.all([lease.host.ready, lease.assets]);
 			if (lease.host.dead || remote.child.exitCode !== null || remote.child.killed || !assets.listening) {
 				return false;
@@ -694,14 +858,55 @@ exports.activate = function (context) {
 			host.idleTimer = undefined;
 		}
 		if (!host) {
-			host = { key, alias: sshAlias, users: 0, dead: false, ports: new Map(), idleTimer: undefined, ready: connect(sshAlias, true, target) };
+			host = {
+				key,
+				alias: sshAlias,
+				users: 0,
+				dead: false,
+				disposed: false,
+				reconnecting: false,
+				reconnectPromise: undefined,
+				currentRemote: undefined,
+				reconnectController: undefined,
+				ports: new Map(),
+				idleTimer: undefined,
+				ready: connect(sshAlias, true, target),
+			};
 			hosts.set(key, host);
 			const forget = () => {
 				host.dead = true;
 				if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = undefined; }
 				if (hosts.get(key) === host) { hosts.delete(key); }
 			};
-			host.ready.then(remote => remote.child.once('exit', forget), forget);
+			const controller = createHostReconnectController({
+				host,
+				connectRemote: preferredPort => connect(sshAlias, true, target, preferredPort),
+				shutdown: shutdownRemote,
+				onHostAbandoned: forget,
+				onPortTokenChanged: newRemote => {
+					void Promise.resolve(vscode.commands.executeCommand('_aexus.remoteHostReconnected', {
+						alias: host.alias,
+						port: newRemote.port,
+						token: newRemote.token,
+					})).catch(() => {});
+				},
+				reforwardPorts: async newRemote => {
+					for (const [remotePort, entry] of [...host.ports.entries()]) {
+						if (!entry.refs || entry.refs.size === 0 || host.dead || host.disposed) { continue; }
+						const prevLocalPort = await entry.promise.catch(() => 0);
+						entry.promise = forward(newRemote, remotePort, prevLocalPort);
+						entry.promise.catch(() => {});
+					}
+				},
+			});
+			host.reconnectController = controller;
+			host.ready.then(remote => {
+				if (host.disposed || host.dead) {
+					shutdownRemote(remote);
+					return;
+				}
+				controller.attach(remote);
+			}, forget);
 		}
 		return host;
 	};
@@ -728,7 +933,7 @@ exports.activate = function (context) {
 		if (!alias || !handle || leases.has(handle)) { throw new Error('Invalid remote editor'); }
 		let host = await ensureHost(alias);
 		let reusedExisting = host.readyResolved === true;
-		if (reusedExisting) {
+		if (reusedExisting && !host.reconnecting) {
 			const existingRemote = await host.ready.catch(() => undefined);
 			const processDead = !existingRemote || existingRemote.child.exitCode !== null || existingRemote.child.killed;
 			if (processDead || (host.users === 0 && !await probeHttpTunnel(existingRemote.port, 5000))) {
@@ -766,3 +971,4 @@ exports.activate = function (context) {
 };
 
 exports._normalizeSessionMetaPayload = normalizeSessionMetaPayload;
+exports._createHostReconnectController = createHostReconnectController;

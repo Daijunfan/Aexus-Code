@@ -117,6 +117,16 @@ test('renderCoordinatorPrompt renders window-bound coordinator instructions and 
 		'page list',
 		'page new [--background] [NAME]',
 		'page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch]',
+		'page copy',
+		'page reorder',
+		'page order',
+		'project tag list/add/remove/clear/create/delete/filter',
+		'hosts',
+		'session rename',
+		'session interrupted',
+		'session ack',
+		'tab list/pin/unpin/focus/close',
+		'hibernate [run|status]',
 		'ok',
 	]) {
 		assert.ok(rendered.includes(cmd), `Expected coordinator prompt to include "${cmd}"`);
@@ -140,6 +150,18 @@ test('secretary prompt contract remains compatible', () => {
 		'page list',
 		'page new [--background] [NAME]',
 		'page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch|--background]',
+		'page copy',
+		'page order',
+		'project tag list/add/remove/clear/create/delete/filter',
+		'hosts',
+		'session interrupted [PROJECT]',
+		'session ack URI|--all',
+		'tab list [PAGE]',
+		'tab pin [REF]',
+		'tab unpin [REF]',
+		'tab focus REF',
+		'tab close [REF] [--force]',
+		'hibernate [run|status]',
 		'--from',
 		'--create',
 	]) {
@@ -182,6 +204,20 @@ test('ade-api.json documents updated session topology commands and notes', async
 	assert.ok(byCommand.has('project bottom'));
 	assert.ok(byCommand.has('project move'));
 	assert.ok(byCommand.has('project reorder'));
+	assert.ok(byCommand.has('session interrupted'));
+	assert.ok(byCommand.has('session ack'));
+	assert.ok(byCommand.has('tab list'));
+	assert.ok(byCommand.has('tab pin'));
+	assert.ok(byCommand.has('tab unpin'));
+	assert.ok(byCommand.has('tab focus'));
+	assert.ok(byCommand.has('tab close'));
+	assert.ok(byCommand.has('hibernate'));
+	assert.ok(byCommand.has('window blockers'));
+	assert.ok(byCommand.has('project tag add'));
+	assert.ok(byCommand.has('hosts reorder'));
+	assert.ok(byCommand.has('page copy'));
+	assert.ok(byCommand.has('page reorder'));
+	assert.ok(byCommand.has('page order'));
 	assert.deepEqual(byCommand.get('page new'), [
 		'page new',
 		'[--background] [NAME]',
@@ -202,6 +238,9 @@ test('ade-api.json documents updated session topology commands and notes', async
 	assert.ok(notesText.includes('--create'));
 	assert.ok(notesText.includes('--from PAGE'));
 	assert.ok(notesText.includes('warm live views'));
+	assert.ok(notesText.includes('tab pin/unpin'));
+	assert.ok(notesText.includes('session interrupted'));
+	assert.ok(notesText.includes('hibernate'));
 });
 
 test('secretaryDocs.ts wires coordinatorPrompt into initial and refresh payloads', async () => {

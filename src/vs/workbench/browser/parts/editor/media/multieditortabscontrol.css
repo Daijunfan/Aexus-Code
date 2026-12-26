@@ -555,6 +555,28 @@
 	color: var(--vscode-textLink-foreground);
 }
 
+/* Interrupted session alert dot (left of tab label, never collides with dirty/pin/close actions) */
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.ade-tab-interrupted > .tab-label {
+	display: flex;
+	align-items: center;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.ade-tab-interrupted > .tab-label::before {
+	content: '';
+	display: inline-block;
+	flex-shrink: 0;
+	width: 7px;
+	height: 7px;
+	margin-right: 6px;
+	border-radius: 50%;
+	background: #ef4444;
+	box-shadow: 0 0 0 1.5px var(--vscode-tab-inactiveBackground, var(--vscode-editorGroupHeader-tabsBackground, transparent));
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.active.ade-tab-interrupted > .tab-label::before {
+	box-shadow: 0 0 0 1.5px var(--vscode-tab-activeBackground, var(--vscode-editor-background, transparent));
+}
+
 /* Tab Actions: Off */
 
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.close-action-off {

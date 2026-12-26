@@ -10,6 +10,7 @@ import { $, Dimension, getWindow, isMouseEvent, setVisibility } from '../../../.
 import { StandardMouseEvent } from '../../../../base/browser/mouseEvent.js';
 import { ActionsOrientation, IActionViewItem, prepareActions } from '../../../../base/browser/ui/actionbar/actionbar.js';
 import { IAction, ActionRunner } from '../../../../base/common/actions.js';
+import { Emitter, Event as BaseEvent } from '../../../../base/common/event.js';
 import { ResolvedKeybinding } from '../../../../base/common/keybindings.js';
 import { DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 import { createActionViewItem } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
@@ -53,9 +54,24 @@ import { EditorTransferTarget, getGroupTransferVeto, IEditorTransferVeto, transf
 
 export type EditorTabContextMenuHook = (editor: EditorInput, group: IEditorGroup, tabNode: HTMLElement, contextKeyService: IContextKeyService) => void;
 export type EditorTabQuickPinPredicate = (editor: EditorInput) => boolean;
+export type EditorTabInterruptedPredicate = (editor: EditorInput) => boolean;
 
 const editorTabContextMenuHooks = new Set<EditorTabContextMenuHook>();
 const editorTabQuickPinPredicates = new Set<EditorTabQuickPinPredicate>();
+const editorTabInterruptedPredicates = new Set<EditorTabInterruptedPredicate>();
+const editorTabBadgesChangedEmitter = new Emitter<void>();
+const userClickEditorTabEmitter = new Emitter<EditorInput>();
+
+export const onDidChangeEditorTabBadges: BaseEvent<void> = editorTabBadgesChangedEmitter.event;
+export const onDidUserClickEditorTab: BaseEvent<EditorInput> = userClickEditorTabEmitter.event;
+
+export function fireEditorTabBadgesChanged(): void {
+	editorTabBadgesChangedEmitter.fire();
+}
+
+export function fireUserClickEditorTab(editor: EditorInput): void {
+	userClickEditorTabEmitter.fire(editor);
+}
 
 export function registerEditorTabContextMenuHook(hook: EditorTabContextMenuHook): IDisposable {
 	editorTabContextMenuHooks.add(hook);
@@ -67,8 +83,22 @@ export function registerEditorTabQuickPinPredicate(predicate: EditorTabQuickPinP
 	return { dispose: () => { editorTabQuickPinPredicates.delete(predicate); } };
 }
 
+export function registerEditorTabInterruptedPredicate(predicate: EditorTabInterruptedPredicate): IDisposable {
+	editorTabInterruptedPredicates.add(predicate);
+	return { dispose: () => { editorTabInterruptedPredicates.delete(predicate); } };
+}
+
 export function hasEditorTabQuickPin(editor: EditorInput): boolean {
 	for (const predicate of editorTabQuickPinPredicates) {
+		if (predicate(editor)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function isEditorTabInterrupted(editor: EditorInput): boolean {
+	for (const predicate of editorTabInterruptedPredicates) {
 		if (predicate(editor)) {
 			return true;
 		}

@@ -9,10 +9,12 @@
 				["windows", "", "列出可用的工作台窗口"],
 				["status", "", "查看当前窗口、项目和活动页面"],
 				["engines", "[PROJECT]", "查看项目可用的引擎"],
-				["hosts", "", "按当前显示顺序（含 1-based position）列出已配置的云主机"],
+				["hosts", "", "按当前显示顺序（含 1-based position）列出已配置的云主机（兼容单数别名 host）"],
 				["hosts reorder", "ALIAS...", "按给定顺序一次性重排云主机（未列出的主机保持原相对顺序跟在后面）"],
 				["hosts top", "ALIAS", "将指定云主机移到列表第 1 位"],
-				["hosts bottom", "ALIAS", "将指定云主机移到列表末尾"]
+				["hosts bottom", "ALIAS", "将指定云主机移到列表末尾"],
+				["window blockers", "", "查看当前阻止重启或更新的阻塞项（脏编辑器、输入草稿、运行中任务等）"],
+				["hibernate", "[run|status]", "休眠非活动标签页释放内存（别名 session hibernate），加 status 仅查看休眠状态"]
 			]
 		},
 		{
@@ -58,6 +60,8 @@
 				["session active", "[PROJECT]", "查询运行中和有待办的会话"],
 				["session waiting", "[PROJECT]", "查询等待中的会话"],
 				["session suspended", "[PROJECT]", "查询等待中的会话，兼容旧名称"],
+				["session interrupted", "[PROJECT]", "列出重启后被中断且尚未确认的会话"],
+				["session ack", "URI|--all", "确认单个或全部已中断会话，清除标签页与页面菜单上的红点提示"],
 				["session workers", "PARENT_URI", "查询原生子任务"]
 			]
 		},
@@ -126,6 +130,17 @@
 		},
 		{
 			"category": "页面与分类",
+			"title": "标签页",
+			"commands": [
+				["tab list", "[PAGE]", "列出当前或指定页面的全部编辑器与会话标签（含置顶 pinned 与中断 interrupted 状态）"],
+				["tab pin", "[REF]", "固定/锁定顶部编辑器标签（默认当前活动标签，防误关；不同于 session pin / project pin）"],
+				["tab unpin", "[REF]", "取消固定顶部编辑器标签（默认当前活动标签）"],
+				["tab focus", "REF", "切换到指定编辑器或会话标签"],
+				["tab close", "[REF] [--force]", "关闭指定或当前标签（固定标签默认受保护，加 --force 强制关闭）"]
+			]
+		},
+		{
+			"category": "页面与分类",
 			"title": "会话分类",
 			"commands": [
 				["category open", "NAME [--background]", "将分类会话集中到主页面，支持后台打开"],
@@ -181,7 +196,7 @@
 			"category": "编辑与终端",
 			"title": "编辑器",
 			"commands": [
-				["editor list", "", "列出已打开的标签"],
+				["editor list", "", "列出已打开的文本文件编辑器（全部页面与会话标签请用 tab list）"],
 				["editor open", "PATH [LINE]", "打开文件并定位到行"],
 				["editor read", "[PATH]", "读取文档内容"],
 				["editor create", "PATH", "创建文件"],
@@ -265,6 +280,8 @@
 		"Add --nested to omit ungrouped sessions.",
 		"page new --background [NAME] creates a page in the background without switching pages or stealing focus.",
 		"page move TARGET_PAGE [URI_OR_REF...] [--from PAGE ...] [--create] [--switch] [--background] (or --to TARGET_PAGE) batch-moves sessions across pages. Use --create to auto-create missing TARGET_PAGE and --from PAGE (repeatable) to filter or move all tabs from source page(s). Multi-arg/batch moves run in background by default (pass --switch to reveal TARGET_PAGE), deduplicating target tabs and preserving warm live views, drafts, and running turns for near-instant opening.",
+		"Three distinct pin scopes (do NOT confuse): project pin/unpin locks projects at the top of the left sidebar; session pin/unpin pins sessions in the right sidebar; tab pin/unpin sticky-locks top editor tabs (tab close respects sticky unless --force). editor list lists open text documents; tab list lists all editor & session tabs with pinned/interrupted state.",
+		"Additional namespaces: project tag list|add|remove|clear|create|delete|filter manages project tags; hosts (alias host) [list|reorder|top|bottom] manages cloud host order; page copy/reorder/order duplicates or reorders main pages; session interrupted [PROJECT] & session ack URI|--all inspect and clear post-restart interrupted red dots; hibernate [run|status] (alias session hibernate) hibernates inactive tabs.",
 		"With no relay message the last assistant reply is forwarded. Commands return JSON."
 	]
 }

@@ -55,6 +55,12 @@ export interface IRemoteTabSessionMetaPayload {
 	readonly custom?: boolean;
 }
 
+export interface IRemoteHostReconnectedPayload {
+	readonly alias?: string;
+	readonly port?: number;
+	readonly token?: string;
+}
+
 /**
  * Extracts a clean session title from an embedded remote workbench's `page-title-updated`
  * string (e.g. `"● 构建高级生命实验室 — AtomLife [SSH: bupt208] — Aexus Code"` -> `"构建高级生命实验室"`).
@@ -91,6 +97,8 @@ export function parseRemoteBrowserTabTitle(rawTitle: string | undefined, folderP
 	return candidate;
 }
 
+const liveRemoteViews = new Set<RemoteAgentView>();
+
 // Mode switches recreate editor inputs. Share the live page and SSH lease
 // between references to the same tab, including its inactive working set.
 class RemoteAgentView extends Disposable {
@@ -98,6 +106,7 @@ class RemoteAgentView extends Disposable {
 	private handle = generateUuid();
 	private model?: Promise<IBrowserViewModel>;
 	private resolvedModel?: IBrowserViewModel;
+	private loadedUrl?: string;
 	private connected = false;
 	private lastAliveCheckAt = 0;
 	private consecutiveLivenessFailures = 0;
@@ -115,10 +124,59 @@ class RemoteAgentView extends Disposable {
 	) {
 		super();
 		this.effectiveRequest = request;
+		liveRemoteViews.add(this);
+		this._register(toDisposable(() => liveRemoteViews.delete(this)));
+	}
+
+	get hostAlias(): string {
+		return this.request.authority.slice('aexus+'.length);
 	}
 
 	get currentHandle(): string {
 		return this.handle;
+	}
+
+	async handleHostReconnected(port: number, token?: string): Promise<boolean> {
+		const model = this.resolvedModel;
+		if (!this.connected || !model || this._store.isDisposed) {
+			return false;
+		}
+		const rawCurrent = (model.url || this.loadedUrl || '').trim();
+		if (!rawCurrent) {
+			return false;
+		}
+		let parsed: URL;
+		try {
+			parsed = new URL(rawCurrent);
+		} catch {
+			return false;
+		}
+		if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
+			return false;
+		}
+		const nextOrigin = `http://127.0.0.1:${port}`;
+		const nextToken = typeof token === 'string' && token.trim() ? token.trim() : undefined;
+		const currentToken = parsed.searchParams.get('tkn') ?? undefined;
+		const originChanged = parsed.origin !== nextOrigin;
+		const tokenChanged = nextToken !== undefined && currentToken !== nextToken;
+		if (!originChanged && !tokenChanged) {
+			return false;
+		}
+		const nextUrl = new URL(parsed.href);
+		nextUrl.protocol = 'http:';
+		nextUrl.hostname = '127.0.0.1';
+		nextUrl.port = String(port);
+		if (nextToken !== undefined) {
+			nextUrl.searchParams.set('tkn', nextToken);
+		}
+		if (this.effectiveRequest.fragment && !nextUrl.searchParams.get('conversation')) {
+			nextUrl.searchParams.set('conversation', this.effectiveRequest.fragment);
+		}
+		this.loadedUrl = nextUrl.href;
+		this.consecutiveLivenessFailures = 0;
+		this.lastAliveCheckAt = Date.now();
+		await model.loadURL(nextUrl.href);
+		return true;
 	}
 
 	get currentTitle(): string | undefined {
@@ -232,6 +290,7 @@ class RemoteAgentView extends Disposable {
 		this.activeOwner?.releaseSharedModel();
 		this.connected = false;
 		this.resolvedModel = undefined;
+		this.loadedUrl = undefined;
 		this.lastAliveCheckAt = 0;
 		this.consecutiveLivenessFailures = 0;
 		this.aliveCheckInFlight = undefined;
@@ -314,6 +373,7 @@ class RemoteAgentView extends Disposable {
 		url.searchParams.set('aexusSession', req.query);
 		if (req.fragment) { url.searchParams.set('conversation', req.fragment); }
 		if (this._store.isDisposed || handle !== this.handle) { throw new Error('Closed remote session'); }
+		this.loadedUrl = url.href;
 		const created = await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
 			session: { scope: BrowserViewStorageScope.Workspace, affinity: 'aexus-remote-agent' },
 			backgroundThrottling: false,
@@ -1056,6 +1116,34 @@ CommandsRegistry.registerCommand('_aexus.updateRemoteTabSession', (_accessor, pa
 		return true;
 	}
 	return false;
+});
+
+CommandsRegistry.registerCommand('_aexus.remoteHostReconnected', async (_accessor, payload?: IRemoteHostReconnectedPayload) => {
+	if (!payload || typeof payload.alias !== 'string' || !payload.alias.trim()) {
+		return 0;
+	}
+	const port = typeof payload.port === 'number' && Number.isInteger(payload.port) && payload.port > 0 && payload.port <= 65535
+		? payload.port
+		: undefined;
+	if (port === undefined) {
+		return 0;
+	}
+	const aliasLower = payload.alias.trim().toLowerCase();
+	const token = typeof payload.token === 'string' && payload.token.trim() ? payload.token.trim() : undefined;
+	let reloaded = 0;
+	const tasks: Promise<void>[] = [];
+	for (const view of [...liveRemoteViews]) {
+		if (view.hostAlias.toLowerCase() !== aliasLower) {
+			continue;
+		}
+		tasks.push(
+			view.handleHostReconnected(port, token)
+				.then(didReload => { if (didReload) { reloaded++; } })
+				.catch(() => { /* ignore transient reload failure */ }),
+		);
+	}
+	await Promise.all(tasks);
+	return reloaded;
 });
 
 CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (

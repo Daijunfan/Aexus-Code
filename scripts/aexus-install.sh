@@ -4,6 +4,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+UPDATE_ARGS=()
+for arg in "$@"; do
+	case "$arg" in
+		--allow-interrupt)
+			UPDATE_ARGS+=("--allow-interrupt")
+			;;
+		*)
+			echo "Error: Unknown argument '$arg'. Usage: $0 [--allow-interrupt]" >&2
+			exit 1
+			;;
+	esac
+done
+
 ARCH_RAW="${AEXUS_ARCH:-$(uname -m)}"
 case "$ARCH_RAW" in
 	arm64|aarch64) ARCH="arm64" ;;
@@ -88,7 +101,7 @@ else
 	codesign --force --deep --sign - "$source_app"
 fi
 
-python3 scripts/macos/update.py "$source_app"
+python3 scripts/macos/update.py "$source_app" "${UPDATE_ARGS[@]}"
 
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 for duplicate_app in "$source_app" "$PWD/.build/electron/Aexus Code.app"; do

@@ -1,4 +1,5 @@
 .monaco-workbench .part.editor .editor-group-container .ade-page-switch {
+	position: relative;
 	display: inline-flex;
 	flex-shrink: 0;
 	align-items: center;
@@ -171,4 +172,40 @@
 
 .ade-pages-menu .ade-page-menu-row.ade-page-drop-after::after {
 	bottom: -1px;
+}
+
+.monaco-workbench .part.editor .editor-group-container .ade-page-switch.has-interrupted::after {
+	content: '';
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: #ef4444;
+	box-shadow: 0 0 0 1.5px var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background, transparent));
+	pointer-events: none;
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-has-interrupted .ade-page-interrupted-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin-left: 8px;
+	padding: 0 5px;
+	height: 16px;
+	border-radius: 8px;
+	font-size: 10px;
+	font-weight: 600;
+	line-height: 16px;
+	color: #ef4444;
+	background: rgba(239, 68, 68, 0.14);
+}
+
+.ade-pages-menu .ade-page-menu-row.ade-page-has-interrupted .ade-page-interrupted-dot {
+	display: inline-block;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: #ef4444;
 }

@@ -16,6 +16,7 @@ import { IInstantiationService } from '../../../../platform/instantiation/common
 import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import type { EditorInput } from '../../../common/editor/editorInput.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { VIEW_ID } from '../../files/common/files.js';
@@ -32,7 +33,10 @@ import { AdeProjectTagColor, IAdeProjectTagsService, isValidProjectTagColor } fr
 import { AdeSessionSelection, AdeSessionTree, type SessionNode, type SessionPlacement } from './adeSessionTree.js';
 import { AdeSessionCategories, type AdeSessionTier, filterName, tierDisplayTitle } from './adeSessionCategories.js';
 import type { AdeActiveSessionsViewPane, AdeSessionFilterTab } from './adeActiveSessionsView.js';
-import { IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor } from './adeSessionsService.js';
+import { IAdeInterruptedSessionsService } from './adeInterruptedSessions.js';
+import { AdePageTab } from './adePageTab.js';
+import { ADE_HIBERNATE_INACTIVE_TABS_COMMAND_ID } from './adeSessionHibernation.js';
+import { IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
 async function sessionInventory(sessions: IAdeSessionsService, active?: readonly IAdeEngineSession[]) {
 	if (!active) {
@@ -49,17 +53,18 @@ function editorResource(editor: EditorInput | undefined): string | undefined {
 	return (editor instanceof ChatEditorInput ? editor.sessionResource : nativeSessionResource(editor) ?? editor?.resource)?.toString();
 }
 
-function describe(s: IAdeEngineSession) {
+function describe(s: IAdeEngineSession, interrupted?: IAdeInterruptedSessionsService) {
 	return { uri: s.resource.toString(), nativeId: s.nativeId, provisional: !!s.provisional,
 		status: s.running ? 'running' : 'idle',
+		interrupted: Boolean(interrupted?.isSessionInterrupted(s.resource, s.nativeId)),
 		parentUri: s.parentResource?.toString(), parentId: s.parentId, taskId: s.taskId,
 		model: s.model, agentName: s.agentName, external: !!s.externalTurn,
 		wakeAt: s.wakeAt, reason: s.wakeAt ? 'scheduledWake' : s.nativePending ? 'nativePending' : s.running ? 'progress' : s.waiting ? 'awaitingProgress' : undefined,
 		host: s.projectUri.scheme === 'file' ? 'local' : s.projectUri.authority, project: s.projectUri.toString(), engine: s.engineId.slice(6), title: s.label, titlePending: !!s.titlePending, running: !!s.running, suspended: !!s.waiting, updated: s.updated };
 }
 
-function describePosition(node: SessionNode, depth?: number) {
-	return { ...describe(node.session), visualParent: node.parent?.key ?? null, depth, collapsed: node.collapsed, childCount: node.children.length };
+function describePosition(node: SessionNode, depth?: number, interrupted?: IAdeInterruptedSessionsService) {
+	return { ...describe(node.session, interrupted), visualParent: node.parent?.key ?? null, depth, collapsed: node.collapsed, childCount: node.children.length };
 }
 
 function required(value: string | undefined, name: string): string {
@@ -145,6 +150,40 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 	const projectTags = (() => {
 		try { return accessor.get(IAdeProjectTagsService); } catch { return undefined; }
 	})();
+	const interrupted = (() => {
+		try { return accessor.get(IAdeInterruptedSessionsService); } catch { return undefined; }
+	})();
+	const groupsService = (() => {
+		try { return accessor.get(IEditorGroupsService); } catch { return undefined; }
+	})();
+	const describeSession = (s: IAdeEngineSession) => describe(s, interrupted);
+	const describePos = (node: SessionNode, depth?: number) => describePosition(node, depth, interrupted);
+	const runHibernate = async (action?: string) => {
+		if (action === 'status') {
+			const allGroups = groupsService?.groups ?? [];
+			let totalTabs = 0;
+			let hibernatedTabs = 0;
+			for (const g of allGroups) {
+				for (const ed of g.editors) {
+					totalTabs++;
+					if (ed instanceof AdePageTab || ed.typeId === 'workbench.input.adePageTab') {
+						hibernatedTabs++;
+					}
+				}
+			}
+			return {
+				totalTabs,
+				hibernatedTabs,
+				liveTabs: totalTabs - hibernatedTabs,
+				interruptedCount: interrupted?.getInterruptedSessions().length ?? 0,
+			};
+		}
+		if (action && action !== 'run') {
+			throw new Error('Expected hibernate [run|status]');
+		}
+		const hibernatedCount = (await commands.executeCommand<number>(ADE_HIBERNATE_INACTIVE_TABS_COMMAND_ID)) ?? 0;
+		return { hibernatedCount };
+	};
 	const describeProjects = () => orderedProjectEntries().map((p, idx) => ({
 		position: idx + 1,
 		index: idx,
@@ -178,7 +217,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 		const page = historyPage(limit, offset);
 		const history = await commands.executeCommand<{ messages: { role: string; text: string }[] }>('aexus.agentEngines.history', entry.resource, page.count, page.offset);
 		if (!history) { throw new Error('Session history unavailable.'); }
-		return group === 'secretary' && verb === 'history' ? history : { ...describe(entry), ...history };
+		return group === 'secretary' && verb === 'history' ? history : { ...describeSession(entry), ...history };
 	};
 	const right = async (focus = true) => {
 		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, focus);
@@ -222,6 +261,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				projects: projectList.length,
 				main: editorResource(editors.activeEditor),
 				right: pane?.currentSession?.toString(),
+				interruptedCount: interrupted?.getInterruptedSessions().length ?? 0,
 				selectedProject: selectedInfo ? {
 					name: selectedInfo.name,
 					uri: selectedInfo.uri,
@@ -245,6 +285,94 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			if (verb === 'ade') { pane.showSessions(); } else { pane.showProject(); }
 			return 'ide';
 		}
+		case 'hibernate':
+			return runHibernate(verb);
+		case 'tab': {
+			const allGroups = groupsService?.groups ?? [];
+			const visibleGroups = allGroups.filter(isGroupOnCurrentPage);
+			const describeOpenTab = (g: IEditorGroup, ed: EditorInput, idx: number) => ({
+				title: ed.getName(),
+				uri: sessionKey(ed) ?? ed.resource?.toString(),
+				pinned: Boolean(g.isSticky?.(ed)),
+				active: g.activeEditor === ed && g === groupsService?.activeGroup,
+				interrupted: Boolean(interrupted?.isEditorInterrupted(ed)),
+				groupId: g.id,
+				index: idx,
+			});
+			const resolveTab = (ref?: string): { readonly group: IEditorGroup; readonly editor: EditorInput } => {
+				if (!ref) {
+					const activeGroup = groupsService?.activeGroup ?? visibleGroups[0];
+					const activeEditor = activeGroup?.activeEditor ?? editors.activeEditor;
+					if (!activeGroup || !activeEditor) {
+						throw new Error('No active tab');
+					}
+					return { group: activeGroup, editor: activeEditor };
+				}
+				const searchIn = (list: readonly IEditorGroup[]) => {
+					const exactKey: { group: IEditorGroup; editor: EditorInput }[] = [];
+					const exactRes: { group: IEditorGroup; editor: EditorInput }[] = [];
+					const byName: { group: IEditorGroup; editor: EditorInput }[] = [];
+					for (const g of list) {
+						for (const ed of g.editors) {
+							if (sessionKey(ed) === ref) { exactKey.push({ group: g, editor: ed }); }
+							else if (ed.resource?.toString() === ref) { exactRes.push({ group: g, editor: ed }); }
+							else if (ed.getName() === ref) { byName.push({ group: g, editor: ed }); }
+						}
+					}
+					const hits = exactKey.length ? exactKey : exactRes.length ? exactRes : byName;
+					if (hits.length > 1) { throw new Error('Ambiguous tab reference. Use the full tab URI from tab list.'); }
+					return hits[0];
+				};
+				const found = searchIn(visibleGroups) ?? searchIn(allGroups);
+				if (!found) { throw new Error(`Unknown tab: ${ref}`); }
+				return found;
+			};
+			if (!verb || verb === 'list') {
+				if (first && first !== '--all') {
+					const pages = await commands.executeCommand<Array<{ name: string; tabs: unknown[] }>>('aexus.pages', 'list').catch(() => undefined);
+					const matchedPage = pages?.find(p => p.name === first);
+					if (!matchedPage) { throw new Error(`Unknown page: ${first}`); }
+					return matchedPage.tabs;
+				}
+				const targetGroups = first === '--all' ? allGroups : visibleGroups;
+				return targetGroups.flatMap(g => g.editors.map((ed, idx) => describeOpenTab(g, ed, idx)));
+			}
+			if (verb === 'pin' || verb === 'unpin') {
+				const { group: targetGroup, editor } = resolveTab(first);
+				if (verb === 'pin') {
+					targetGroup.stickEditor(editor);
+				} else {
+					targetGroup.unstickEditor(editor);
+				}
+				return describeOpenTab(targetGroup, editor, targetGroup.getIndexOfEditor(editor));
+			}
+			if (verb === 'focus') {
+				const { group: targetGroup, editor } = resolveTab(required(first, 'tab URI or title'));
+				await targetGroup.openEditor(editor, { pinned: true });
+				return describeOpenTab(targetGroup, editor, targetGroup.getIndexOfEditor(editor));
+			}
+			if (verb === 'close') {
+				const rawArgs = args.slice(2);
+				const force = rawArgs.includes('--force');
+				const ref = rawArgs.find(a => a !== '--force');
+				const { group: targetGroup, editor } = resolveTab(ref);
+				if (targetGroup.isSticky?.(editor) && !force) {
+					throw new Error('Tab is pinned (sticky). Pass --force or run tab unpin first.');
+				}
+				if (force && targetGroup.isSticky?.(editor)) {
+					targetGroup.unstickEditor(editor);
+				}
+				const closedInfo = {
+					title: editor.getName(),
+					uri: sessionKey(editor) ?? editor.resource?.toString(),
+					closed: true,
+				};
+				await targetGroup.closeEditor(editor);
+				return closedInfo;
+			}
+			throw new Error('Expected tab list|pin|unpin|focus|close');
+		}
+		case 'host':
 		case 'hosts': {
 			const backend = accessor.get(IAdeCloudHostBackendService);
 			const formatHosts = (list: readonly { readonly alias: string; readonly name: string; readonly os: string }[]) =>
@@ -709,11 +837,51 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			const entry = verb === 'send' && selected ? selected
 				: await (await right(false)).openSecretary(engine, verb === 'new', verb === 'resume' ? first : undefined, false);
 			if (!entry) { throw new Error('Secretary unavailable'); }
-			return message ? send(chat, entry.resource, message, wait) : describe(entry);
+			return message ? send(chat, entry.resource, message, wait) : describeSession(entry);
 		}
 		case 'session': {
 			const storage = accessor.get(IStorageService);
 			const identity = accessor.get(IUriIdentityService);
+			if (verb === 'hibernate') {
+				return runHibernate(first);
+			}
+			if (verb === 'ack') {
+				const ref = required(first, 'session URI or --all');
+				if (ref === '--all') {
+					const acknowledged = interrupted?.acknowledgeAll() ?? 0;
+					return { acknowledged, remaining: interrupted?.getInterruptedSessions().length ?? 0 };
+				}
+				const acknowledged = interrupted?.acknowledge(ref) ?? false;
+				return { uri: ref, acknowledged, remaining: interrupted?.getInterruptedSessions().length ?? 0 };
+			}
+			if (verb === 'interrupted') {
+				const rawEntries = interrupted?.getInterruptedSessions() ?? [];
+				const pages = await commands.executeCommand<Array<{ name: string; tabs: Array<{ uri?: string }> }>>('aexus.pages', 'list').catch(() => undefined);
+				const pageByUri = new Map<string, string>();
+				for (const p of pages ?? []) {
+					for (const t of p.tabs) {
+						if (t.uri) { pageByUri.set(t.uri, p.name); }
+					}
+				}
+				const openUris = new Set(editors.editors.map(e => editorResource(e)).filter((u): u is string => Boolean(u)));
+				let rows = rawEntries.map(entry => ({
+					uri: entry.key,
+					nativeId: entry.nativeId,
+					engine: entry.engineId?.replace(/^aexus-/, ''),
+					label: entry.label,
+					host: entry.host,
+					project: entry.projectUri,
+					page: pageByUri.get(entry.key) ?? null,
+					openInTab: openUris.has(entry.key) || pageByUri.has(entry.key),
+					detectedAt: entry.detectedAt,
+					source: entry.source,
+				}));
+				if (first) {
+					const target = project(first).uri;
+					rows = rows.filter(r => r.project ? identity.extUri.isEqual(URI.parse(r.project), target) : false);
+				}
+				return rows;
+			}
 			if (verb === 'refresh' || verb === 'importable') {
 				const uri = first && project(first).uri;
 				if (!uri || uri.scheme === 'file') { await sessions.fastLocalScan?.(); }
@@ -734,25 +902,25 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				const active = [...running, ...waiting];
 				if (verb === 'info') {
 					const match = active.find(s => s.resource.toString() === first);
-					if (match) { return describe(match); }
+					if (match) { return describeSession(match); }
 					const workers = active.filter(s => s.parentId && s.nativeId === first);
-					if (workers.length === 1) { return describe(workers[0]); }
+					if (workers.length === 1) { return describeSession(workers[0]); }
 				} else if (verb === 'workers') {
 					const owner = required(first, 'parent URI or native ID');
-					return active.filter(s => s.parentResource?.toString() === owner || s.parentId === owner).map(describe);
+					return active.filter(s => s.parentResource?.toString() === owner || s.parentId === owner).map(describeSession);
 				} else {
 					let rows = verb === 'active' ? active : verb === 'running' ? running : waiting;
 					if (verb === 'all' || verb === 'idle') {
 						rows = (await sessionInventory(sessions, active)).filter(s => verb === 'all' || !s.running);
 					}
 					rows = [...rows].sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
-					if (!first) { return rows.map(describe); }
+					if (!first) { return rows.map(describeSession); }
 					const matches = rows.filter(s => s.projectUri.toString() === first || s.projectUri.fsPath === first
 						|| s.projectUri.path.split('/').pop() === first);
 					if (new Set(matches.map(s => s.projectUri.toString())).size > 1) { throw new Error('Use a full project URI.'); }
-					if (matches.length) { return matches.map(describe); }
+					if (matches.length) { return matches.map(describeSession); }
 					const target = project(first).uri;
-					return rows.filter(s => identity.extUri.isEqual(s.projectUri, target)).map(describe);
+					return rows.filter(s => identity.extUri.isEqual(s.projectUri, target)).map(describeSession);
 				}
 			}
 			const deliver = async (target: IAdeEngineSession, message: string) => {
@@ -763,10 +931,10 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 				return send(chat, target.resource, message, wait);
 			};
 			const all = await sessions.catalog();
-			if (verb === 'inactive') { return all.filter(s => !s.running && !s.waiting).map(describe); }
+			if (verb === 'inactive') { return all.filter(s => !s.running && !s.waiting).map(describeSession); }
 			if (verb === 'list' || verb === 'refresh') {
 				const target = first ? project(first).uri : undefined;
-				return all.filter(s => !target || identity.extUri.isEqual(s.projectUri, target)).map(describe);
+				return all.filter(s => !target || identity.extUri.isEqual(s.projectUri, target)).map(describeSession);
 			}
 			const find = (id: string, catalog: readonly IAdeEngineSession[] = all) => {
 				const entry = catalog.find(s => s.resource.toString() === id);
@@ -790,7 +958,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 			if (verb === 'importable') {
 				const target = first ? project(first).uri : undefined;
 				const visible = new Set(selected());
-				return all.filter(s => !visible.has(s) && (!target || identity.extUri.isEqual(s.projectUri, target))).map(describe);
+				return all.filter(s => !visible.has(s) && (!target || identity.extUri.isEqual(s.projectUri, target))).map(describeSession);
 			}
 			if (verb === 'attach' && sessions.attach) {
 				const { uri } = project(required(first, 'project'));
@@ -872,7 +1040,7 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 					}
 				}
 				for (const session of removed.values()) { selection.remove(session.resource, true); }
-				return !tree && targets.length === 1 ? describe(targets[0]) : [...removed.values()].map(describe);
+				return !tree && targets.length === 1 ? describeSession(targets[0]) : [...removed.values()].map(describeSession);
 			}
 			const entry = find(first);
 			const key = entry.resource.toString();
@@ -892,20 +1060,20 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 					const tree = new AdeSessionTree(nodes, storage, identity);
 					tree.move(key, destination?.resource.toString(), placement);
 					await include(entry, destination);
-					return describePosition(tree.get(key));
+					return describePos(tree.get(key));
 				}
 				case 'expand':
 				case 'collapse': {
 					const tree = new AdeSessionTree(selected(), storage, identity);
 					tree.setCollapsed(key, verb === 'collapse');
-					return describePosition(tree.get(key));
+					return describePos(tree.get(key));
 				}
 				case 'import':
 					if (second && !identity.extUri.isEqual(project(second).uri, entry.projectUri)) {
 						throw new Error('This session belongs to a different project.');
 					}
 					await include(entry);
-					return describe(entry);
+					return describeSession(entry);
 				case 'pin':
 				case 'unpin':
 					(await right()).setPinned(key, verb === 'pin');
@@ -918,21 +1086,21 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 					if (editorResource(editors.activeEditor) !== key && !editors.editors.some(editor => editorResource(editor) === key)) {
 						throw new Error(`No editor opened for session ${key}.`);
 					}
-					return describe(entry);
+					return describeSession(entry);
 				case 'quota': return commands.executeCommand('aexus.agentEngines.planQuota', entry.resource, second === '--refresh');
-				case 'info': return describe(entry);
+				case 'info': return describeSession(entry);
 				case 'context':
 				case 'history': return sessionContext(entry, second, third);
 				case 'share-id': {
 					const destination = find(second);
 					if (entry === destination) { throw new Error('Choose two different sessions'); }
-					const reference = JSON.stringify({ uri: key, nativeId: entry.nativeId, engine: entry.engineId, host: describe(entry).host });
+					const reference = JSON.stringify({ uri: key, nativeId: entry.nativeId, engine: entry.engineId, host: describeSession(entry).host });
 					return deliver(destination, [third, reference].filter(Boolean).join('\n'));
 				}
 				case 'rename': {
 					const label = required(second, 'title').trim();
 					const result = await sessions.rename(entry, label);
-					return describe({ ...entry, label, titlePending: result === 'pending' });
+					return describeSession({ ...entry, label, titlePending: result === 'pending' });
 				}
 				case 'queue': return commands.executeCommand('aexus.agentEngines.codexQueue', entry.resource);
 				case 'enqueue': return commands.executeCommand('aexus.agentEngines.codexQueue', entry.resource, required(second, 'message'));
