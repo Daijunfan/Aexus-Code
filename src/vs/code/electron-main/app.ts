@@ -1608,7 +1608,6 @@ export class CodeApplication extends Disposable {
 
 		const exploreMainService = new ExploreMainService(accessor.get(IBrowserViewMainService), this.logService);
 		mainProcessElectronServer.registerChannel(EXPLORE_CHANNEL_NAME, ProxyChannel.fromService(exploreMainService, disposables));
-		Event.once(this.lifecycleMainService.onWillShutdown)(e => e.join(EXPLORE_CHANNEL_NAME, exploreMainService.shutdown().finally(() => exploreMainService.dispose())));
 
 		this.secretaryQuickWindowMainService = this._register(new SecretaryQuickWindowMainService(
 			accessor.get(IWindowsMainService),

@@ -17,7 +17,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewKeyDownEvent } from '../../../../platform/browserView/common/browserView.js';
-import { IExploreMainService, IExploreStatus } from '../../../../platform/explore/common/explore.js';
+import { EXPLORE_STORAGE, IExploreMainService } from '../../../../platform/explore/common/explore.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
@@ -46,12 +46,12 @@ export class ExploreViewHost extends Disposable {
 	private origin?: string;
 	private active = false;
 	private ready = false;
-	private targetOrigin?: string;
+	private readonly retryTimer = this._register(new RunOnceScheduler(() => this.connect(), 3000));
 	private loading = false;
-	private statusVersion = 0;
+	private attempts = 0;
 
 	constructor(
-		private readonly tunnel: IExploreMainService,
+		private readonly website: IExploreMainService,
 		@IInstantiationService instantiation: IInstantiationService,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
@@ -77,7 +77,8 @@ export class ExploreViewHost extends Disposable {
 		this.host.onContainerCreated(this.container);
 		this._register(addDisposableListener(this.retry, EventType.CLICK, () => {
 			this.container.focus();
-			void this.connect(true);
+			this.attempts = 0;
+			void this.connect();
 		}));
 		// Focus can still be on a titlebar tab or the inline retry UI.
 		const titlebar = layoutService.getContainer(mainWindow, Parts.TITLEBAR_PART);
@@ -103,8 +104,6 @@ export class ExploreViewHost extends Disposable {
 			}
 		}));
 		this._register(themes.onDidColorThemeChange(() => this.sync()));
-		this._register(tunnel.onDidChangeStatus(status => this.updateStatus(status)));
-		void this.connect(false);
 	}
 
 	private get closing(): boolean { return this._store.isDisposed || this.lifecycle.willShutdown; }
@@ -133,10 +132,11 @@ export class ExploreViewHost extends Disposable {
 		this.container.style.display = active ? '' : 'none';
 		if (active) {
 			this.hibernateTimer.cancel();
-			if (!this.model && !this.loading) {
-				void this.connect(false);
+			if (!this.ready) {
+				void this.connect();
 			}
 		} else {
+			this.retryTimer.cancel();
 			this.hibernateTimer.schedule();
 		}
 		this.updateVisibility();
@@ -152,16 +152,14 @@ export class ExploreViewHost extends Disposable {
 			return;
 		}
 		this.hibernateTimer.cancel();
-		this.statusVersion++;
+		this.attempts = 0;
 		this.origin = undefined;
-		this.targetOrigin = undefined;
 		this.ready = false;
 		this.host.setModel(undefined);
 		this.modelDisposables.clear();
 		this.model = undefined;
 		this.status.hidden = false;
 		this.retry.disabled = false;
-		void this.tunnel.shutdown().catch(() => undefined);
 	}
 
 	private updateVisibility(): void {
@@ -191,7 +189,7 @@ export class ExploreViewHost extends Disposable {
 
 	private sync(): void {
 		if (this.model && this.origin) {
-			void this.tunnel.syncExploreView(this.model.id, {
+			void this.website.syncExploreView(this.model.id, {
 				theme: this.theme,
 				visible: this.active && this.model.visible,
 				zoomFactor: getZoomFactor(mainWindow),
@@ -199,98 +197,60 @@ export class ExploreViewHost extends Disposable {
 		}
 	}
 
-	private async connect(retry: boolean): Promise<void> {
-		if (this.retry.disabled || this.closing) {
-			return;
-		}
-		this.updateStatus({ state: 'connecting' });
-		const version = this.statusVersion;
-		try {
-			const status = await (retry ? this.tunnel.reconnect() : this.tunnel.ensureStarted());
-			// The same transition can arrive via both the event and the IPC response.
-			if (version === this.statusVersion) {
-				this.updateStatus(status);
-			}
-		} catch (error) {
-			if (version === this.statusVersion) {
-				this.updateStatus({ state: 'error', error: toErrorMessage(error) });
-			}
-		}
-	}
-
-	private updateStatus(status: IExploreStatus): void {
-		if (this.closing) {
-			return;
-		}
-		if (status.state !== 'connecting') {
-			this.statusVersion++;
-		}
-		if (status.state === 'ready' && status.url) {
-			this.targetOrigin = new URL(status.url).origin;
-			void this.showPage();
-			return;
-		}
-
-		// A tunnel outage hides the page but does not invalidate a successful navigation.
-		this.targetOrigin = undefined;
+	private failed(error: string): void {
+		this.ready = false;
 		this.status.hidden = false;
-		this.retry.disabled = status.state === 'connecting';
-		this.message.textContent = status.state === 'connecting' ? localize('connectingExplore', "Connecting to Explore…")
-			: status.state === 'reconnecting' ? localize('reconnectingExplore', "Reconnecting to Explore…")
-			: status.error || localize('exploreUnavailable', "Explore is unavailable.");
+		this.retry.disabled = false;
+		this.message.textContent = localize('exploreUnavailable', "Could not open Explore. Check the website connection. {0}", error);
 		this.updateVisibility();
+		if (this.active && this.attempts < 5) {
+			this.retryTimer.schedule(1000 * ++this.attempts);
+		}
 	}
 
-	private async showPage(): Promise<void> {
-		if (this.loading) {
+	private async connect(): Promise<void> {
+		if (this.loading || !this.active || this.closing) {
 			return;
 		}
+		this.retryTimer.cancel();
 		this.loading = true;
 		this.retry.disabled = true;
+		this.message.textContent = localize('connectingExplore', "Connecting to Explore…");
 		try {
-			let model = this.model;
-			if (!model) {
-				model = await this.browser.createExternalBrowserView('about:blank', undefined, undefined, {
-					session: { scope: BrowserViewStorageScope.Ephemeral }, backgroundThrottling: false,
+			const page = new URL(await this.website.getURL());
+			if (this.closing || !this.active) {
+				return;
+			}
+			page.searchParams.set('embed', '1');
+			page.searchParams.set('theme', this.theme);
+			if (!this.model) {
+				const model = await this.browser.createExternalBrowserView('about:blank', undefined, undefined, {
+					session: { scope: BrowserViewStorageScope.Workspace, affinity: EXPLORE_STORAGE },
+					backgroundThrottling: false,
 				});
-				if (this.closing) {
+				if (this.closing || !this.active) {
 					model.dispose();
 					return;
 				}
 				this.attach(model);
 			}
-
-			// Serialize navigation if the tunnel changes ports during an outstanding load.
-			while (this.targetOrigin && !this.closing && (!this.ready || this.origin !== this.targetOrigin)) {
-				const targetOrigin = this.targetOrigin;
-				this.origin = undefined;
-				this.ready = false;
-				this.updateVisibility();
-				const auth = await this.tunnel.authenticateExploreView(model.id);
-				if (this.closing || !this.targetOrigin) {
-					return;
-				}
-				if (auth.state !== 'ready') {
-					this.updateStatus(auth);
-					return;
-				}
-				if (this.targetOrigin !== targetOrigin) {
-					continue;
-				}
-				this.origin = targetOrigin;
-				await model.loadURL(`${this.origin}/?embed=1&theme=${this.theme}`);
-				this.ready = !!this.origin;
+			const model = this.model!;
+			this.origin = page.origin;
+			await model.loadURL(page.href);
+			if (this.closing || this.model !== model) {
+				return;
 			}
-			if (this.targetOrigin && !this.closing) {
-				this.status.hidden = true;
-				this.updateVisibility();
-			}
+			this.ready = true;
+			this.status.hidden = true;
+			this.attempts = 0;
+			this.updateVisibility();
 		} catch (error) {
-			if (this.targetOrigin) {
-				this.updateStatus({ state: 'error', error: toErrorMessage(error) });
+			if (!this.closing) {
+				this.failed(toErrorMessage(error));
 			}
 		} finally {
 			this.loading = false;
+			this.retry.disabled = false;
 		}
 	}
 
@@ -315,10 +275,8 @@ export class ExploreViewHost extends Disposable {
 		this.modelDisposables.add(model.onDidChangeVisibility(() => this.sync()));
 		this.modelDisposables.add(model.onDidNavigate(() => this.sync()));
 		this.modelDisposables.add(model.onDidChangeLoadingState(({ loading, error }) => {
-			if (error) {
-				this.origin = undefined;
-				this.ready = false;
-				this.updateStatus({ state: 'error', error: error.errorDescription });
+			if (error && !this.loading) {
+				this.failed(error.errorDescription);
 			} else if (!loading) {
 				this.sync();
 			}

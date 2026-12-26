@@ -23,6 +23,7 @@ import { ICopilotHomeService } from '../../../../../platform/environment/common/
 import { TestCopilotHomeService } from '../../../../../platform/environment/test/common/testCopilotHomeService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { IBrowserViewNetworkResolver, IBrowserViewWorkbenchService } from '../../common/browserView.js';
+import { BrowserEditorInput } from '../../common/browserEditorInput.js';
 import { IBrowserZoomService } from '../../common/browserZoomService.js';
 import { BrowserViewWorkbenchService } from '../../electron-browser/browserViewWorkbenchService.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
@@ -31,7 +32,15 @@ import { ACTIVE_GROUP, PreferredGroup, SIDE_GROUP } from '../../../../services/e
 import { IUnattendedRestartService } from '../../../../services/lifecycle/common/unattendedRestart.js';
 
 suite('BrowserViewWorkbenchService', () => {
-	const store = ensureNoDisposablesAreLeakedInTestSuite();
+	let store: DisposableStore;
+	teardown(async () => {
+		store.dispose();
+		// Parked tabs release event listeners on the microtask after eviction.
+		BrowserEditorInput.hotPool.clear();
+		await Promise.resolve();
+	});
+	const suiteStore = ensureNoDisposablesAreLeakedInTestSuite();
+	setup(() => { store = suiteStore.add(new DisposableStore()); });
 
 	/** Statuses of connected hosts that can, or cannot, proxy browsers. */
 	function hostStatuses(proxySupported: Record<string, boolean>): Pick<IBrowserViewNetworkResolver, 'getNetworkStatus' | 'onDidChangeNetworkStatus'> {
@@ -331,7 +340,7 @@ suite('BrowserViewWorkbenchService', () => {
 		events.fire([{ type: 'created', windowId: 1, data: { info: serialized } }, [screenshot]]);
 		const page = store.add(service.getKnownBrowserViews().get('page')!);
 		await check();
-		page.dispose();
+		page.dispose(true);
 		await check();
 
 		const canvas = await service.createExternalBrowserView('https://example.test/canvas', 'canvas');
@@ -342,6 +351,17 @@ suite('BrowserViewWorkbenchService', () => {
 		restored.dispose();
 		await Promise.resolve();
 		assert.deepStrictEqual(results, [[], ['browser.livePage'], [], ['browser.livePage'], []]);
+	});
+
+	test('keeps explicit local workspace partitions for embedded sites', async () => {
+		const { service, creationOptions } = createService();
+		const session = { scope: BrowserViewStorageScope.Workspace, affinity: 'private-site' } as const;
+		const model = await service.createExternalBrowserView('https://example.test/', undefined, undefined, { session });
+		try {
+			assert.deepStrictEqual(creationOptions.at(-1)?.session, session);
+		} finally {
+			model.dispose();
+		}
 	});
 
 	test('cleans event lifetimes when embedded canvas models are repeatedly disposed', async () => {
@@ -382,8 +402,8 @@ suite('BrowserViewWorkbenchService', () => {
 		const [remoteModel, , fallbackModel] = await Promise.all([remote.resolve(), workspaceless.resolve(), fallback.resolve(), local.resolve()]);
 		const automationHold = await service.acquireNetwork({ authority: 'legacy' });
 		const networkProxies = windowConfigurations.at(-1)?.networkProxies;
-		remote.dispose();
-		workspaceless.dispose();
+		remote.dispose(true);
+		workspaceless.dispose(true);
 		automationHold.dispose();
 		await Promise.resolve();
 
@@ -572,7 +592,7 @@ suite('BrowserViewWorkbenchService', () => {
 		// Pages created on the network outside the workbench (e.g. by Playwright) need the proxy even without open tabs.
 		const agentNetwork = service.resolveNetwork({ type: 'agent', sessionId: 'chat' });
 		const hold = await service.acquireNetwork(agentNetwork!);
-		input.dispose();
+		input.dispose(true);
 		await Promise.resolve();
 		const callsWhileHeld = [...proxyCalls];
 		hold.dispose();

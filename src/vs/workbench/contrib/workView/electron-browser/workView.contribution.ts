@@ -77,8 +77,8 @@ export class WorkViewService extends Disposable implements IWorkViewService {
 			this.host = this._register(scoped.createInstance(WorkViewHost, bot));
 		}
 		if (explore && !this.exploreHost) {
-			const tunnel = ProxyChannel.toService<IExploreMainService>(this.mainProcessService.getChannel(EXPLORE_CHANNEL_NAME));
-			this.exploreHost = this._register(this.instantiation.createInstance(ExploreViewHost, tunnel));
+			const exploreService = ProxyChannel.toService<IExploreMainService>(this.mainProcessService.getChannel(EXPLORE_CHANNEL_NAME));
+			this.exploreHost = this._register(this.instantiation.createInstance(ExploreViewHost, exploreService));
 		}
 		this.view = view;
 		this.contextKeys.bufferChangeEvents(() => {

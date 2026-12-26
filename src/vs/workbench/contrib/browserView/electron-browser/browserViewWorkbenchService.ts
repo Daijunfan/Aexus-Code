@@ -657,7 +657,8 @@ export class BrowserViewWorkbenchService extends Disposable implements IBrowserV
 				scope = BrowserViewStorageScope.Ephemeral;
 			}
 		}
-		if (scope === BrowserViewStorageScope.Workspace) {
+		// An explicitly partitioned local embed must not share storage with regular workspace tabs.
+		if (scope === BrowserViewStorageScope.Workspace && requestedNetwork) {
 			if (!network || network.authority === this.environmentService.remoteAuthority) {
 				affinity = undefined;
 			} else if (affinity === undefined) {
