@@ -9,6 +9,7 @@ import plistlib
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -412,10 +413,28 @@ def wait_for_exit(allow_interrupt=False):
                 cli(windows[0], 'command', 'run', 'workbench.action.quit')
             except (subprocess.SubprocessError, ValueError, KeyError):
                 pass  # The extension host may close its socket during quit.
-            for _ in range(150):
-                if not processes()[0]:
-                    return pages
-                time.sleep(0.2)
+            if allow_interrupt:
+                for _ in range(30):
+                    if not processes()[0]:
+                        return pages
+                    time.sleep(0.2)
+                remaining = processes()[0]
+                if remaining:
+                    print(f'Normal quit prevented under --allow-interrupt; sending SIGTERM to main PID(s): {sorted(remaining)}', flush=True)
+                    for pid in sorted(remaining):
+                        try:
+                            os.kill(int(pid), signal.SIGTERM)
+                        except (ProcessLookupError, ValueError):
+                            pass
+                    for _ in range(75):
+                        if not processes()[0]:
+                            return pages
+                        time.sleep(0.2)
+            else:
+                for _ in range(150):
+                    if not processes()[0]:
+                        return pages
+                    time.sleep(0.2)
             if wrote_handoff:
                 clear_interrupted_handoff()
             raise RuntimeError('Quit cancelled or delayed. Application not replaced.')

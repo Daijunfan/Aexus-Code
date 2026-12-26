@@ -245,6 +245,49 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
             handoff_data = json.loads((state_dir / 'interrupted-sessions.json').read_text(encoding='utf-8'))
             self.assertEqual([s['uri'] for s in handoff_data['sessions']], ['aexus-codex:/c1', 'aexus-claude:/owned1'])
 
+    def test_wait_for_exit_allow_interrupt_falls_back_to_sigterm_when_quit_vetoed(self):
+        import signal
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o700)
+            sample_pages = [{'pages': [{'name': 'Main', 'active': True, 'sessions': ['aexus-codex:/c1']}], 'selected': 'aexus-codex:/c1'}]
+            sample_interrupted = [{
+                'uri': 'aexus-codex:/c1',
+                'nativeId': 'c1',
+                'engine': 'codex',
+                'label': 'In-App Codex',
+                'host': 'local',
+                'project': 'file:///p1',
+                'blocker': 'active-in-app-session:codex',
+                'external': True,
+                'window': '100',
+            }]
+            killed = []
+            sigterm_sent = [False]
+
+            def fake_processes():
+                if sigterm_sent[0]:
+                    return set(), []
+                return {'10878'}, ['100']
+
+            def fake_kill(pid, sig):
+                killed.append((pid, sig))
+                if sig == signal.SIGTERM:
+                    sigterm_sent[0] = True
+
+            with mock.patch.object(update, 'STATE', state_dir), \
+                 mock.patch.object(update, 'processes', side_effect=fake_processes), \
+                 mock.patch.object(update, 'snapshot', return_value=sample_pages), \
+                 mock.patch.object(update, 'window_blockers', return_value=(['active-in-app-session:codex'], 0, sample_interrupted)), \
+                 mock.patch.object(update, 'cli', return_value=None), \
+                 mock.patch.object(update.os, 'kill', side_effect=fake_kill), \
+                 mock.patch.object(update.time, 'sleep', return_value=None):
+                result = update.wait_for_exit(allow_interrupt=True)
+
+            self.assertEqual(result, sample_pages)
+            self.assertEqual(killed, [(10878, signal.SIGTERM)])
+            self.assertTrue((state_dir / 'interrupted-sessions.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
