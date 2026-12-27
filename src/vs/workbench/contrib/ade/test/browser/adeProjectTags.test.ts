@@ -10,6 +10,7 @@ import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { CommandsRegistry } from '../../../../../platform/commands/common/commands.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+import { IContextMenuService } from '../../../../../platform/contextview/browser/contextView.js';
 import { IStorageService } from '../../../../../platform/storage/common/storage.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
@@ -21,7 +22,9 @@ import {
 	createProjectTagFilterBanner,
 	IAdeProjectTagsService,
 	openProjectTagPickerPopover,
+	promptCreateProjectTag,
 	renderProjectTagsStrip,
+	showProjectTagFilterMenu,
 } from '../../browser/adeProjectTags.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { Event } from '../../../../../base/common/event.js';
@@ -210,5 +213,98 @@ suite('AdeProjectTags', () => {
 		assert.strictEqual(bannerHandle.banner.getElementsByTagName('svg').length, 1);
 		const iconWrap = bannerHandle.banner.getElementsByClassName('ade-tag-svg-icon')[0] as HTMLElement;
 		assert.strictEqual(iconWrap.dataset.tagIcon, 'bolt');
+	});
+
+	test('mounts popovers inside .monaco-workbench in manual top-layer mode and keeps picker open across multi-select clicks', () => {
+		const { store, service } = createService();
+		const alpha = URI.file('/popover/Alpha');
+		const doc = mainWindow.document;
+
+		const workbench = doc.createElement('div');
+		workbench.className = 'monaco-workbench';
+		const anchor = doc.createElement('button');
+		workbench.appendChild(anchor);
+		doc.body.appendChild(workbench);
+		store.add({ dispose: () => workbench.remove() });
+
+		// 1. Tag picker mounts inside .monaco-workbench with popover="manual" (inherits --vscode-* vars & top layer).
+		const pickerHandle = store.add(openProjectTagPickerPopover(anchor, [alpha], service));
+		const picker = workbench.getElementsByClassName('ade-tag-picker-popover')[0] as HTMLElement | undefined;
+		assert.ok(picker, 'Tag picker popover should mount inside .monaco-workbench');
+		assert.strictEqual(picker.parentElement, workbench);
+		assert.strictEqual(picker.getAttribute('popover'), 'manual');
+
+		const findCard = (tagId: string) =>
+			Array.from(picker.getElementsByClassName('ade-tag-picker-card')).find(
+				c => c.getAttribute('data-tag-id') === tagId
+			) as HTMLButtonElement;
+
+		// Multi-select: clicking 3 tags in a row toggles all 3 IN PLACE without detaching cards or closing the popover.
+		const starCard = findCard('star');
+		const urgentCard = findCard('urgent');
+		const coreCard = findCard('core');
+		assert.ok(starCard && urgentCard && coreCard);
+
+		for (const [card, tagId] of [[starCard, 'star'], [urgentCard, 'urgent'], [coreCard, 'core']] as const) {
+			card.dispatchEvent(new mainWindow.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+			card.click();
+			assert.strictEqual(picker.isConnected, true, `Picker must remain open after toggling ${tagId}`);
+			assert.strictEqual(card.isConnected, true, `Card for ${tagId} must update in place without detaching`);
+			assert.strictEqual(card.classList.contains('is-active'), true);
+			assert.strictEqual(card.getAttribute('aria-pressed'), 'true');
+			assert.strictEqual(service.hasTag(alpha, tagId), true);
+		}
+		assert.deepStrictEqual(service.getTagIdsForProject(alpha), ['star', 'urgent', 'core']);
+
+		// Toggling a tag off and clicking Clear Tags both keep the picker open.
+		urgentCard.click();
+		assert.strictEqual(picker.isConnected, true);
+		assert.strictEqual(urgentCard.classList.contains('is-active'), false);
+		assert.deepStrictEqual(service.getTagIdsForProject(alpha), ['star', 'core']);
+
+		const footerBtns = Array.from(picker.getElementsByClassName('ade-tag-picker-footer-btn')) as HTMLButtonElement[];
+		const clearBtn = footerBtns[0];
+		const doneBtn = footerBtns[1];
+		clearBtn.click();
+		assert.strictEqual(picker.isConnected, true, 'Clear Tags must keep picker open');
+		assert.deepStrictEqual(service.getTagIdsForProject(alpha), []);
+
+		// Pressing Escape while inline creator is open closes only the creator, keeping picker open.
+		const newBtn = picker.getElementsByClassName('ade-tag-picker-new-btn')[0] as HTMLButtonElement;
+		newBtn.click();
+		const creatorHost = picker.getElementsByClassName('ade-tag-picker-creator')[0] as HTMLElement;
+		assert.strictEqual(creatorHost.hidden, false);
+		doc.dispatchEvent(new mainWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		assert.strictEqual(creatorHost.hidden, true);
+		assert.strictEqual(picker.isConnected, true);
+
+		// Clicking Done closes the picker cleanly.
+		doneBtn.click();
+		assert.strictEqual(picker.isConnected, false);
+		pickerHandle.dispose();
+
+		// 2. Outside mousedown closes picker; Escape closes standalone create & filter popovers, all mounted in .monaco-workbench.
+		const picker2Handle = store.add(openProjectTagPickerPopover(anchor, [alpha], service));
+		const picker2 = workbench.getElementsByClassName('ade-tag-picker-popover')[0] as HTMLElement;
+		assert.strictEqual(picker2.parentElement, workbench);
+		workbench.dispatchEvent(new mainWindow.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+		assert.strictEqual(picker2.isConnected, false, 'Outside mousedown must close picker');
+		picker2Handle.dispose();
+
+		promptCreateProjectTag(anchor, service, [alpha]);
+		const createPopover = workbench.getElementsByClassName('ade-tag-create-popover')[0] as HTMLElement | undefined;
+		assert.ok(createPopover, 'Create tag popover should mount inside .monaco-workbench');
+		assert.strictEqual(createPopover.parentElement, workbench);
+		assert.strictEqual(createPopover.getAttribute('popover'), 'manual');
+		doc.dispatchEvent(new mainWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		assert.strictEqual(createPopover.isConnected, false);
+
+		showProjectTagFilterMenu(anchor, {} as IContextMenuService, service, [alpha]);
+		const filterPopover = workbench.getElementsByClassName('ade-tag-filter-popover')[0] as HTMLElement | undefined;
+		assert.ok(filterPopover, 'Filter tag popover should mount inside .monaco-workbench');
+		assert.strictEqual(filterPopover.parentElement, workbench);
+		assert.strictEqual(filterPopover.getAttribute('popover'), 'manual');
+		workbench.dispatchEvent(new mainWindow.MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+		assert.strictEqual(filterPopover.isConnected, false);
 	});
 });

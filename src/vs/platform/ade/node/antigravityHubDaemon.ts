@@ -952,8 +952,15 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (this._current && isProcessAlive(this._current.pid) && await probeLoopbackHttp(this._current.port, 800)) {
 			const authOk = await probeHubHasValidAuth(this._current.port, 2000, this._csrfToken);
 			if (authOk === false) {
-				this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) is unauthenticated; restarting to reload credentials.`);
-				await this._terminateStaleHub(this._current.pid);
+				const hasRunning = await probeHubHasRunningConversations(this._current.port, this._csrfToken);
+				if (hasRunning === false) {
+					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) is unauthenticated and idle; restarting to reload credentials.`);
+					await this._terminateStaleHub(this._current.pid);
+				} else {
+					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
+					this._ensureWatchdog();
+					return this._current;
+				}
 			} else {
 				let sidecarsEnabled = this._current.sidecarsEnabled;
 				const isLegacyBackend = this._current.backend !== 'language_server';
@@ -999,8 +1006,16 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			if (persisted) {
 				const authOk = await probeHubHasValidAuth(persisted.port, 2500, persisted.csrfToken);
 				if (authOk === false) {
-					this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) is unauthenticated; restarting fresh hub to pick up current login.`);
-					await this._terminateStaleHub(persisted.pid);
+					const hasRunning = await probeHubHasRunningConversations(persisted.port, persisted.csrfToken);
+					if (hasRunning === false) {
+						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) is unauthenticated and idle; restarting fresh hub to pick up current login.`);
+						await this._terminateStaleHub(persisted.pid);
+					} else {
+						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
+						const publicState = this._toPublicState(persisted);
+						this._recordActiveState(publicState, persisted.csrfToken);
+						return publicState;
+					}
 				} else {
 					let sidecarsEnabled = persisted.sidecarsEnabled;
 					const isLegacyBackend = persisted.backend !== 'language_server';

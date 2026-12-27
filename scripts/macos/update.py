@@ -218,8 +218,13 @@ def running_app_supports_detached_quit():
 def running_app_supports_detached_work():
     """Return True if the currently installed app spawns Work (aexus-bot) as a detached daemon."""
     main_js = TARGET / 'Contents/Resources/app/out/main.js'
+    main_impl_js = TARGET / 'Contents/Resources/app/out/mainImpl.js'
     wb_js = TARGET / 'Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js'
-    for candidate, marker in ((main_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'), (wb_js, b'persistentWorkDaemon')):
+    for candidate, marker in (
+        (main_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'),
+        (main_impl_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'),
+        (wb_js, b'persistentWorkDaemon'),
+    ):
         try:
             if marker in candidate.read_bytes():
                 return True
@@ -302,16 +307,17 @@ def write_interrupted_handoff(interrupted_sessions, reason='macos-update-allow-i
     return True
 
 
-def classify_active_sessions(active_sessions, host_commands, allow_detached_antigravity_quit=True):
+def classify_active_sessions(active_sessions, host_commands, allow_detached_antigravity_quit=True, codex_daemon_alive=False):
     """Split active sessions into (blocking_reasons, interrupted_sessions, surviving_sessions).
 
     Sessions survive restart without interruption when they run on a remote SSH host,
-    inside a detached persistent daemon (e.g. AntigravityHubDaemon under PID 1), or
-    in an external CLI/desktop app outside Aexus Code's process tree.
+    inside a detached persistent daemon (e.g. AntigravityHubDaemon or CodexAppServerDaemon
+    under PID 1), or in an external CLI/desktop app outside Aexus Code's process tree.
     """
     blocking = set()
     interrupted = []
     surviving = []
+    has_in_app_codex = any(IN_APP_ENGINE_PATTERNS['codex'].search(cmd) for cmd in host_commands)
     for session in active_sessions or ():
         if not isinstance(session, dict):
             blocking.add('active-session')
@@ -336,6 +342,11 @@ def classify_active_sessions(active_sessions, host_commands, allow_detached_anti
                 'external': external,
             })
 
+        # Detached persistent codexAppServerDaemon serves both openai.chatgpt and aexus-agents
+        # Codex turns across app restarts when no legacy host-bound codex process is running.
+        if engine == 'codex' and codex_daemon_alive and not has_in_app_codex:
+            surviving.append(session)
+            continue
         if not external:
             record_interrupted(f'active-owned-session:{engine}')
             continue
@@ -409,12 +420,15 @@ def window_blockers(main_pids, windows):
     seen_interrupted = set()
     host_commands = None
     allow_detached_agy = running_app_supports_detached_quit()
+    has_detached_codex = bool(codex_daemon_pid())
     for w in windows:
         active = cli(w, 'session', 'active')
         if active:
             if host_commands is None:
                 host_commands = workspace_ext_host_commands(main_pids, windows)
-            active_blockers, win_interrupted, surviving = classify_active_sessions(active, host_commands, allow_detached_agy)
+            active_blockers, win_interrupted, surviving = classify_active_sessions(
+                active, host_commands, allow_detached_agy, codex_daemon_alive=has_detached_codex
+            )
             reasons.update(active_blockers)
             surviving_count += len(surviving)
             for item in win_interrupted:

@@ -700,6 +700,73 @@ function disposeActiveTagPopover(): void {
 	}
 }
 
+function resolvePopoverHost(anchor: ProjectTagPopoverAnchor, doc: Document): HTMLElement | undefined {
+	if (isHTMLElement(anchor)) {
+		const closest = anchor.closest('.monaco-workbench');
+		if (isHTMLElement(closest)) {
+			return closest;
+		}
+	}
+	if (isHTMLElement(doc.activeElement)) {
+		const activeWorkbench = doc.activeElement.closest('.monaco-workbench');
+		if (isHTMLElement(activeWorkbench)) {
+			return activeWorkbench;
+		}
+	}
+	if (doc.body) {
+		for (const child of Array.from(doc.body.children)) {
+			if (isHTMLElement(child) && child.classList.contains('monaco-workbench')) {
+				return child;
+			}
+		}
+		return doc.body;
+	}
+	return undefined;
+}
+
+function mountTopLayerPopover(
+	host: HTMLElement,
+	popover: HTMLElement,
+	store: DisposableStore,
+): void {
+	popover.setAttribute('popover', 'manual');
+	host.appendChild(popover);
+	try {
+		(popover as HTMLElement & { showPopover?: () => void }).showPopover?.();
+	} catch {
+		// Fall back to fixed positioning in environments without Popover API support.
+	}
+	store.add({
+		dispose: () => {
+			try {
+				(popover as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+			} catch {
+				// Ignore if already hidden or detached.
+			}
+			popover.remove();
+		}
+	});
+}
+
+function isEventInsidePopover(e: MouseEvent, popover: HTMLElement): boolean {
+	if (typeof e.composedPath === 'function' && e.composedPath().includes(popover)) {
+		return true;
+	}
+	const target = e.target;
+	return Boolean(target && typeof (target as Node).nodeType === 'number' && popover.contains(target as Node));
+}
+
+function reclampTagPopover(popover: HTMLElement, win: Window): void {
+	const rect = popover.getBoundingClientRect();
+	if (!rect.width || !rect.height) {
+		return;
+	}
+	const maxLeft = Math.max(8, win.innerWidth - rect.width - 8);
+	const maxTop = Math.max(8, win.innerHeight - rect.height - 8);
+	popover.style.left = `${Math.max(8, Math.min(Math.round(rect.left), maxLeft))}px`;
+	popover.style.top = `${Math.max(8, Math.min(Math.round(rect.top), maxTop))}px`;
+}
+
 function positionTagPopover(
 	popover: HTMLElement,
 	anchor: ProjectTagPopoverAnchor,
@@ -884,14 +951,16 @@ export function openProjectTagPickerPopover(
 	const win = isHTMLElement(anchor) ? getWindow(anchor) : mainWindow;
 	const doc = win.document;
 	const store = new DisposableStore();
-	if (!doc.body) { return store; }
+	const host = resolvePopoverHost(anchor, doc);
+	if (!host) { return store; }
 
 	activeTagPopover = store;
 
-	const popover = append(doc.body, $('.ade-tag-picker-popover', {
+	const popover = $('.ade-tag-picker-popover', {
 		role: 'dialog',
 		'aria-label': adeBi('Project Tags', '项目标签'),
-	}));
+	});
+	mountTopLayerPopover(host, popover, store);
 	positionTagPopover(popover, anchor, win, 272, 320);
 
 	const header = append(popover, $('.ade-tag-picker-header'));
@@ -920,43 +989,65 @@ export function openProjectTagPickerPopover(
 		store.dispose();
 	};
 
+	interface IPickerCardEntry {
+		readonly card: HTMLButtonElement;
+		readonly checkEl: HTMLElement;
+	}
+	let renderedTagSignature = '';
+	const cardEntries = new Map<string, IPickerCardEntry>();
+
 	const renderGrid = () => {
-		clearNode(grid);
 		const allTags = tagsService.getAllTags();
 		const hasAnyTag = uris.some(uri => tagsService.getTagIdsForProject(uri).length > 0);
 		clearBtn.disabled = !hasAnyTag;
 
-		for (const tag of allTags) {
-			const isActive = uris.length > 0 && uris.every(uri => tagsService.hasTag(uri, tag.id));
-			const card = append(grid, $(`button.ade-tag-picker-card.ade-tag-color-${tag.color}${isActive ? '.is-active' : ''}`, {
-				type: 'button',
-				'aria-pressed': String(isActive),
-				'data-tag-id': tag.id,
-				title: tag.label,
-			})) as HTMLButtonElement;
-			const badge = append(card, $(`span.ade-tag-picker-icon-badge.ade-tag-color-${tag.color}`));
-			badge.appendChild(createProjectTagIconElement(tag.icon, tag.color, 16, doc));
-			append(card, $('span.ade-tag-picker-card-label', {}, tag.label));
-			if (isActive) {
-				append(card, $('span.ade-tag-picker-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
-			}
-			if (!tag.builtin) {
-				const delBtn = append(card, $('span.ade-tag-picker-delete.codicon.codicon-close', {
-					role: 'button',
-					title: adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
-					'aria-label': adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
-				}));
-				delBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
-				delBtn.onclick = e => {
+		const nextSignature = allTags
+			.map(t => `${t.id}\0${t.label}\0${t.color}\0${t.icon}\0${t.builtin ? '1' : '0'}`)
+			.join('\n');
+		if (nextSignature !== renderedTagSignature) {
+			renderedTagSignature = nextSignature;
+			cardEntries.clear();
+			clearNode(grid);
+			for (const tag of allTags) {
+				const card = append(grid, $(`button.ade-tag-picker-card.ade-tag-color-${tag.color}`, {
+					type: 'button',
+					'aria-pressed': 'false',
+					'data-tag-id': tag.id,
+					title: tag.label,
+				})) as HTMLButtonElement;
+				const badge = append(card, $(`span.ade-tag-picker-icon-badge.ade-tag-color-${tag.color}`));
+				badge.appendChild(createProjectTagIconElement(tag.icon, tag.color, 16, doc));
+				append(card, $('span.ade-tag-picker-card-label', {}, tag.label));
+				const checkEl = append(card, $('span.ade-tag-picker-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
+				checkEl.hidden = true;
+				if (!tag.builtin) {
+					const delBtn = append(card, $('span.ade-tag-picker-delete.codicon.codicon-close', {
+						role: 'button',
+						title: adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+						'aria-label': adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+					}));
+					delBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+					delBtn.onclick = e => {
+						EventHelper.stop(e, true);
+						tagsService.deleteCustomTag(tag.id);
+					};
+				}
+				card.onmousedown = e => e.preventDefault();
+				card.onclick = e => {
 					EventHelper.stop(e, true);
-					tagsService.deleteCustomTag(tag.id);
+					tagsService.toggleTag(uris, tag.id);
 				};
+				cardEntries.set(tag.id, { card, checkEl });
 			}
-			card.onmousedown = e => e.preventDefault();
-			card.onclick = e => {
-				EventHelper.stop(e, true);
-				tagsService.toggleTag(uris, tag.id);
-			};
+		}
+
+		for (const tag of allTags) {
+			const entry = cardEntries.get(tag.id);
+			if (!entry) { continue; }
+			const isActive = uris.length > 0 && uris.every(uri => tagsService.hasTag(uri, tag.id));
+			entry.card.classList.toggle('is-active', isActive);
+			entry.card.setAttribute('aria-pressed', String(isActive));
+			entry.checkEl.hidden = !isActive;
 		}
 	};
 
@@ -978,6 +1069,7 @@ export function openProjectTagPickerPopover(
 			});
 			win.requestAnimationFrame(() => {
 				if (!closed && input.isConnected) {
+					reclampTagPopover(popover, win);
 					input.focus({ preventScroll: true });
 				}
 			});
@@ -998,6 +1090,11 @@ export function openProjectTagPickerPopover(
 	};
 
 	renderGrid();
+	win.requestAnimationFrame(() => {
+		if (!closed && popover.isConnected) {
+			reclampTagPopover(popover, win);
+		}
+	});
 	store.add(tagsService.onDidChangeTags(renderGrid));
 	store.add(addDisposableListener(doc, EventType.KEY_DOWN, e => {
 		if (!closed && e.key === 'Escape') {
@@ -1010,13 +1107,10 @@ export function openProjectTagPickerPopover(
 		}
 	}, true));
 	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
-		const target = e.target;
-		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
-		if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+		if (!closed && !isEventInsidePopover(e, popover)) {
 			close();
 		}
 	}, true));
-	store.add({ dispose: () => popover.remove() });
 	return store;
 }
 
@@ -1028,15 +1122,17 @@ export function promptCreateProjectTag(
 	disposeActiveTagPopover();
 	const win = isHTMLElement(anchor) ? getWindow(anchor) : mainWindow;
 	const doc = win.document;
-	if (!doc.body) { return; }
+	const host = resolvePopoverHost(anchor, doc);
+	if (!host) { return; }
 
 	const store = new DisposableStore();
 	activeTagPopover = store;
 
-	const popover = append(doc.body, $('.ade-tag-create-popover', {
+	const popover = $('.ade-tag-create-popover', {
 		role: 'dialog',
 		'aria-label': adeBi('New project tag', '新建项目标签'),
-	}));
+	});
+	mountTopLayerPopover(host, popover, store);
 	positionTagPopover(popover, anchor, win, 256, 220);
 
 	append(popover, $('label.ade-tag-create-title', {}, adeBi('New project tag', '新建项目标签')));
@@ -1057,17 +1153,21 @@ export function promptCreateProjectTag(
 		onCancel: () => close(),
 	});
 
-	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
-		const target = e.target;
-		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
-		if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+	store.add(addDisposableListener(doc, EventType.KEY_DOWN, e => {
+		if (!closed && e.key === 'Escape') {
+			EventHelper.stop(e, true);
 			close();
 		}
 	}, true));
-	store.add({ dispose: () => popover.remove() });
+	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
+		if (!closed && !isEventInsidePopover(e, popover)) {
+			close();
+		}
+	}, true));
 
 	win.requestAnimationFrame(() => {
 		if (closed || !input.isConnected) { return; }
+		reclampTagPopover(popover, win);
 		input.focus({ preventScroll: true });
 	});
 }
@@ -1117,15 +1217,17 @@ export function showProjectTagFilterMenu(
 	disposeActiveTagPopover();
 	const win = getWindow(anchor);
 	const doc = win.document;
-	if (!doc.body) { return; }
+	const host = resolvePopoverHost(anchor, doc);
+	if (!host) { return; }
 
 	const store = new DisposableStore();
 	activeTagPopover = store;
 
-	const popover = append(doc.body, $('.ade-tag-filter-popover', {
+	const popover = $('.ade-tag-filter-popover', {
 		role: 'dialog',
 		'aria-label': adeBi('Filter projects by tag', '按标签筛选项目'),
-	}));
+	});
+	mountTopLayerPopover(host, popover, store);
 	positionTagPopover(popover, anchor, win, 232, 320);
 
 	let closed = false;
@@ -1212,13 +1314,15 @@ export function showProjectTagFilterMenu(
 		}
 	}, true));
 	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
-		const target = e.target;
-		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
-		if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+		if (!closed && !isEventInsidePopover(e, popover)) {
 			close();
 		}
 	}, true));
-	store.add({ dispose: () => popover.remove() });
+	win.requestAnimationFrame(() => {
+		if (!closed && popover.isConnected) {
+			reclampTagPopover(popover, win);
+		}
+	});
 }
 
 export interface IProjectTagFilterBannerHandle extends IDisposable {

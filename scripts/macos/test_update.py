@@ -357,6 +357,58 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
             ('999', ('session', 'open', 'aexus-antigravity:/a1', 'main')),
         ])
 
+    def test_running_app_supports_detached_work_checks_main_impl_js(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / 'Aexus Code.app'
+            out_dir = app_dir / 'Contents/Resources/app/out'
+            out_dir.mkdir(parents=True)
+            (out_dir / 'mainImpl.js').write_bytes(b'const flag = "AEXUS_DISABLE_PERSISTENT_WORK_DAEMON";')
+            with mock.patch.object(update, 'TARGET', app_dir):
+                self.assertTrue(update.running_app_supports_detached_work())
+
+    def test_classify_active_sessions_treats_detached_codex_as_surviving_but_keeps_host_bound_engines_blocked(self):
+        active = [
+            {
+                'uri': 'aexus-codex:/owned-codex',
+                'nativeId': '019c-owned',
+                'engine': 'codex',
+                'title': 'Secretary Codex Turn',
+                'host': 'local',
+                'external': False,
+            },
+            {
+                'uri': 'aexus-codex:/custom-codex',
+                'nativeId': '019c-custom',
+                'engine': 'codex',
+                'title': 'CustomEditor Codex Turn',
+                'host': 'local',
+                'external': True,
+            },
+            {
+                'uri': 'aexus-claude:/local-claude',
+                'nativeId': 'cl-1',
+                'engine': 'claude',
+                'title': 'Local Claude Turn',
+                'host': 'local',
+                'external': False,
+            },
+        ]
+        # Detached codex daemon alive and NO legacy in-app codex in host_commands -> both codex sessions survive, claude still blocks
+        blocking, interrupted, surviving = update.classify_active_sessions(
+            active, [], allow_detached_antigravity_quit=True, codex_daemon_alive=True
+        )
+        self.assertEqual(blocking, ['active-owned-session:claude'])
+        self.assertEqual([s['uri'] for s in interrupted], ['aexus-claude:/local-claude'])
+        self.assertEqual([s['uri'] for s in surviving], ['aexus-codex:/owned-codex', 'aexus-codex:/custom-codex'])
+
+        # If a legacy in-app codex process IS present in host_commands, codex still blocks safely
+        blocking2, interrupted2, surviving2 = update.classify_active_sessions(
+            active[:2], ['/usr/local/bin/codex app-server'], allow_detached_antigravity_quit=True, codex_daemon_alive=True
+        )
+        self.assertEqual(blocking2, ['active-in-app-session:codex', 'active-owned-session:codex'])
+        self.assertEqual(len(interrupted2), 2)
+        self.assertEqual(surviving2, [])
+
 
 if __name__ == '__main__':
     unittest.main()

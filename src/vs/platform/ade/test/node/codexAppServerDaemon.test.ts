@@ -34,23 +34,40 @@ if (args.includes('--help')) {
 }
 const listenIdx = args.indexOf('--listen');
 const sock = args[listenIdx + 1].replace(/^unix:\\/\\//, '');
+const envDumpPath = require('path').join(require('path').dirname(sock), 'env-dump.json');
+fs.writeFileSync(envDumpPath, JSON.stringify({
+	RUST_LOG: process.env.RUST_LOG,
+	CODEX_INTERNAL_ORIGINATOR_OVERRIDE: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE,
+}));
 const server = net.createServer(conn => conn.end());
 server.listen(sock);
 process.on('SIGTERM', () => { server.close(() => process.exit(0)); });
 `;
 		await fs.writeFile(fakeBin1, scriptBody, { mode: 0o755 });
 		await fs.writeFile(fakeBin2, scriptBody, { mode: 0o755 });
+		await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+		// Pre-populate oversized daemon.log to verify rotation before spawn
+		await fs.writeFile(path.join(stateDir, 'daemon.log'), 'X'.repeat(2048), { mode: 0o600 });
 
 		let pid1 = 0;
 		let pid2 = 0;
 		try {
 			const service = CodexAppServerDaemonService.createWithOptions(new NullLogService(), {
 				stateDir,
+				maxLogBytes: 1024,
 				resolveBinary: async () => fakeBin1,
 			});
-			const state1 = await service.ensureRunning({ ...process.env, CODEX_HOME: path.join(tmpRoot, 'codex-home') });
+			const cleanEnv: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: path.join(tmpRoot, 'codex-home') };
+			delete cleanEnv.RUST_LOG;
+			delete cleanEnv.CODEX_INTERNAL_ORIGINATOR_OVERRIDE;
+			const state1 = await service.ensureRunning(cleanEnv);
 			assert.ok(state1);
 			pid1 = state1.pid;
+			const dumpedEnv = JSON.parse(await fs.readFile(path.join(stateDir, 'env-dump.json'), 'utf8')) as Record<string, string>;
+			assert.strictEqual(dumpedEnv.RUST_LOG, 'warn');
+			assert.strictEqual(dumpedEnv.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, 'codex_vscode');
+			assert.strictEqual((await fs.stat(path.join(stateDir, 'daemon.log.1'))).size, 2048);
+			assert.ok((await fs.stat(path.join(stateDir, 'daemon.log'))).size < 1024);
 			assert.strictEqual(state1.version, 1);
 			assert.strictEqual(state1.binaryPath, fakeBin1);
 			assert.strictEqual(state1.socketPath, path.join(stateDir, 'app-server.sock'));

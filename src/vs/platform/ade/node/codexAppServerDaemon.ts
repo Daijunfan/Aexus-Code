@@ -34,6 +34,7 @@ export interface ICodexAppServerDaemonService {
 
 const STARTUP_TIMEOUT_MS = 10_000;
 const PROBE_TIMEOUT_MS = 1_500;
+const MAX_DAEMON_LOG_BYTES = 10 * 1024 * 1024;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const STRIP_CHILD_ENV_KEYS = [
@@ -350,6 +351,7 @@ export async function probeCodexDaemonActiveThreads(socketPath: string, tokenFil
 
 export interface ICodexAppServerDaemonOptions {
 	readonly stateDir?: string;
+	readonly maxLogBytes?: number;
 	readonly resolveBinary?: (env: NodeJS.ProcessEnv) => Promise<string | undefined>;
 	readonly checkCapabilities?: (binaryPath: string) => Promise<boolean>;
 	readonly probeSocket?: (socketPath: string) => Promise<boolean>;
@@ -360,6 +362,7 @@ export class CodexAppServerDaemonService implements ICodexAppServerDaemonService
 	declare readonly _serviceBrand: undefined;
 
 	private stateDir: string;
+	private maxLogBytes: number;
 	private resolveBinaryFn: (env: NodeJS.ProcessEnv) => Promise<string | undefined>;
 	private checkCapabilitiesFn: (binaryPath: string) => Promise<boolean>;
 	private probeSocketFn: (socketPath: string) => Promise<boolean>;
@@ -373,6 +376,7 @@ export class CodexAppServerDaemonService implements ICodexAppServerDaemonService
 	) {
 		this.stateDir = process.env['AEXUS_CODEX_DAEMON_STATE_DIR']
 			|| path.join(os.homedir(), '.local', 'state', 'aexus-code', 'codex-daemon');
+		this.maxLogBytes = MAX_DAEMON_LOG_BYTES;
 		this.resolveBinaryFn = resolveCodexBinary;
 		this.checkCapabilitiesFn = supportsCodexWsUnixDaemon;
 		this.probeSocketFn = probeUnixSocket;
@@ -382,6 +386,7 @@ export class CodexAppServerDaemonService implements ICodexAppServerDaemonService
 	static createWithOptions(logService: ILogService, options: ICodexAppServerDaemonOptions): CodexAppServerDaemonService {
 		const service = new CodexAppServerDaemonService(logService);
 		if (options.stateDir) { service.stateDir = options.stateDir; }
+		if (options.maxLogBytes !== undefined) { service.maxLogBytes = options.maxLogBytes; }
 		if (options.resolveBinary) { service.resolveBinaryFn = options.resolveBinary; }
 		if (options.checkCapabilities) { service.checkCapabilitiesFn = options.checkCapabilities; }
 		if (options.probeSocket) { service.probeSocketFn = options.probeSocket; }
@@ -520,9 +525,19 @@ export class CodexAppServerDaemonService implements ICodexAppServerDaemonService
 		for (const key of STRIP_CHILD_ENV_KEYS) {
 			delete childEnv[key];
 		}
+		childEnv.RUST_LOG ??= 'warn';
+		childEnv.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ??= 'codex_vscode';
 		const binDir = path.dirname(binaryPath);
 		childEnv.PATH = childEnv.PATH ? `${binDir}${path.delimiter}${childEnv.PATH}` : binDir;
 
+		try {
+			const logStat = await fs.stat(this.logFilePath);
+			if (logStat.size > this.maxLogBytes) {
+				await fs.rename(this.logFilePath, `${this.logFilePath}.1`);
+			}
+		} catch {
+			// Log file may not exist yet.
+		}
 		const logHandle = await fs.open(this.logFilePath, 'a', 0o600);
 		let pid: number | undefined;
 		try {

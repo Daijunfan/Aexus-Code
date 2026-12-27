@@ -613,4 +613,89 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 			await fs.rm(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	test('keeps active or indeterminate persisted hub alive when auth probe returns false', async () => {
+		if (isWindows) {
+			return;
+		}
+		const http = await import('http');
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-agy-auth-guard-'));
+		const csrf = 'auth-guard-csrf';
+		let trajectoryMode: 'running' | 'error' = 'running';
+		let hubServer: http.Server | undefined;
+		let hubPid: number | undefined;
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			hubServer = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200);
+					res.end('<html>ok</html>');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+					// Simulate transient unauthenticated response (authOk === false)
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ userStatus: {} }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+					if (trajectoryMode === 'error') {
+						res.writeHead(500);
+						res.end('transient error');
+						return;
+					}
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ trajectorySummaries: { c1: { status: 'CASCADE_RUN_STATUS_RUNNING' } } }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => hubServer!.listen(0, '127.0.0.1', resolve));
+			const port = (hubServer.address() as { port: number }).port;
+
+			const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			hubPid = child.pid;
+			assert.ok(hubPid);
+
+			await fs.writeFile(path.join(tmpDir, 'antigravity-hub.json'), JSON.stringify({
+				pid: hubPid,
+				port,
+				serverUrl: `http://127.0.0.1:${port}`,
+				bootstrapToken: 'tok-guard-1',
+				binaryPath: '/usr/local/bin/language_server',
+				startedAt: Date.now(),
+				backend: 'language_server',
+				sidecarsEnabled: true,
+				csrfToken: csrf,
+			}), { mode: 0o600 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir);
+
+			// 1. Persisted hub with running conversation must NOT be killed on auth blip
+			trajectoryMode = 'running';
+			const keptRunning = await service.ensureRunning({});
+			assert.ok(keptRunning);
+			assert.strictEqual(keptRunning.pid, hubPid);
+			assert.strictEqual(isProcessAlive(hubPid), true);
+
+			// 2. Cached hub with indeterminate trajectory probe (500 -> undefined) must NOT be killed either
+			trajectoryMode = 'error';
+			const keptIndeterminate = await service.ensureRunning({});
+			assert.ok(keptIndeterminate);
+			assert.strictEqual(keptIndeterminate.pid, hubPid);
+			assert.strictEqual(isProcessAlive(hubPid), true);
+		} finally {
+			service?.dispose();
+			if (hubPid) {
+				try { process.kill(hubPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (hubServer) {
+				hubServer.closeAllConnections();
+				await new Promise<void>(resolve => hubServer!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
 });
