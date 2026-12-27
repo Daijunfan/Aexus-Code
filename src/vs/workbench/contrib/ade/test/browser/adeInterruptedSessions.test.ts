@@ -26,6 +26,7 @@ import { IProjectNavigationService } from '../../../files/browser/projectNavigat
 import { IAdeProjectsService } from '../../common/ade.js';
 import '../../browser/adeControl.js';
 import {
+	ADE_INTERRUPTED_SESSIONS_KEY,
 	ADE_RUNNING_SESSIONS_SNAPSHOT_KEY,
 	AdeInterruptedSessionsService,
 	IAdeInterruptedSessionsService,
@@ -306,5 +307,63 @@ suite('AdeInterruptedSessionsService & Secretary CLI parity', () => {
 		// singular host alias
 		const hosts = await exec(['host', 'list']) as Array<{ alias: string; position: number }>;
 		assert.deepStrictEqual(hosts.map(h => h.alias), ['bupt208']);
+	});
+
+	test('persists interrupted sessions and running snapshots in StorageScope.PROFILE and migrates legacy WORKSPACE keys once', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const storage = inst.get(IStorageService);
+
+		const legacyUri = 'aexus-codex:/legacy-workspace-session';
+		const profileUri = 'aexus-codex:/profile-snapshot-session';
+		storage.store(ADE_INTERRUPTED_SESSIONS_KEY, [{
+			key: legacyUri,
+			nativeId: 'legacy-workspace-session',
+			engineId: 'aexus-codex',
+			label: 'Legacy-WS',
+			detectedAt: Date.now(),
+			source: 'snapshot',
+		}], StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		storage.store(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, {
+			updatedAt: Date.now(),
+			sessions: [{
+				key: profileUri,
+				nativeId: 'profile-snapshot-session',
+				engineId: 'aexus-codex',
+				label: 'Profile-Snap',
+			}],
+		}, StorageScope.PROFILE, StorageTarget.MACHINE);
+
+		inst.stub(IPathService, { userHome: (async () => URI.file('/Users/tester')) as unknown as IPathService['userHome'] });
+		inst.stub(IFileService, { readFile: async () => { throw new Error('ENOENT'); } } as unknown as IFileService);
+		const onWillShutdown = store.add(new Emitter<unknown>());
+		inst.stub(ILifecycleService, { onWillShutdown: onWillShutdown.event as unknown as ILifecycleService['onWillShutdown'] });
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			getLiveStatus: async () => ({ runningResources: [], runningSessions: [], waitingResources: [], waitingSessions: [] }),
+			isSessionRunning: () => false,
+		} as unknown as IAdeSessionsService);
+		inst.stub(IEditorGroupsService, { groups: [], activeGroup: undefined, whenRestored: Promise.resolve() } as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			activeEditor: undefined,
+			activeEditorPane: undefined,
+			editors: [],
+			onDidActiveEditorChange: Event.None,
+			onDidEditorsChange: Event.None as unknown as IEditorService['onDidEditorsChange'],
+		});
+
+		const service = store.add(inst.createInstance(AdeInterruptedSessionsService));
+		await service.waitForBootReadyForTest();
+
+		// Legacy WORKSPACE keys were migrated and removed; PROFILE scope now owns both keys.
+		assert.strictEqual(storage.get(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.WORKSPACE), undefined);
+		assert.strictEqual(storage.get(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.PROFILE), undefined);
+		const persistedProfile = storage.getObject<Array<{ key: string }>>(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.PROFILE, []);
+		assert.deepStrictEqual(persistedProfile.map(e => e.key).sort(), [legacyUri, profileUri]);
+
+		// Shutdown writes running snapshot into StorageScope.PROFILE (not WORKSPACE).
+		onWillShutdown.fire({});
+		assert.ok(storage.get(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.PROFILE));
+		assert.strictEqual(storage.get(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.WORKSPACE), undefined);
 	});
 });

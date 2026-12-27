@@ -9,7 +9,7 @@ import { promises as fs } from 'fs';
 import type { Server } from 'http';
 import { tmpdir } from 'os';
 import sinon from 'sinon';
-import { Emitter } from '../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { basename, join } from '../../../../base/common/path.js';
 import { ProxyChannel } from '../../../../base/parts/ipc/common/ipc.js';
@@ -18,6 +18,7 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/c
 import { BrowserViewPresentation, BrowserViewStorageScope } from '../../../browserView/common/browserView.js';
 import type { BrowserView } from '../../../browserView/electron-main/browserView.js';
 import type { IBrowserViewMainService } from '../../../browserView/electron-main/browserViewMainService.js';
+import type { IConfigurationService } from '../../../configuration/common/configuration.js';
 import type { IEnvironmentMainService } from '../../../environment/electron-main/environmentMainService.js';
 import { ILifecycleMainService, ShutdownEvent, ShutdownReason } from '../../../lifecycle/electron-main/lifecycleMainService.js';
 import { NullLogService } from '../../../log/common/log.js';
@@ -37,15 +38,17 @@ suite('AexusBotMainService', () => {
 	setup(async () => {
 		root = await fs.mkdtemp(join(tmpdir(), 'aexus-bot-service-'));
 		appRoot = root;
-		savedEnv = Object.fromEntries(['AEXUS_BOT_HOME', 'AEXUS_BOT_EMBEDDED_DIR', 'AEXUS_ADE_TOKEN', 'ade_control_socket', 'AEXUS_WORK_BUILD_API_GRANTED'].map(key => [key, process.env[key]]));
+		savedEnv = Object.fromEntries(['AEXUS_BOT_HOME', 'AEXUS_BOT_EMBEDDED_DIR', 'AEXUS_ADE_TOKEN', 'ade_control_socket', 'AEXUS_WORK_BUILD_API_GRANTED', 'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'].map(key => [key, process.env[key]]));
 		process.env.AEXUS_BOT_HOME = root;
 		process.env.AEXUS_BOT_EMBEDDED_DIR = root;
+		process.env.AEXUS_DISABLE_PERSISTENT_WORK_DAEMON = '1';
 		lifecycle = disposables.add(new Emitter<ShutdownEvent>());
 		service = disposables.add(new AexusBotMainService(
 			upcastPartial<IBrowserViewMainService>({ tryGetBrowserView: id => id === 'work' ? view : undefined }),
 			upcastPartial<IEnvironmentMainService>({ get appRoot() { return appRoot; }, isBuilt: true }),
 			upcastPartial<ILifecycleMainService>({ onWillShutdown: lifecycle.event }),
-			new NullLogService()
+			new NullLogService(),
+			upcastPartial<IConfigurationService>({ getValue: () => undefined }),
 		));
 	});
 
@@ -340,5 +343,106 @@ suite('AexusBotMainService', () => {
 			assert.ok(blocked, url);
 		}
 		contents.emit('destroyed');
+	});
+
+	test('persistent mode spawns detached in home cwd, survives QUIT shutdown, reattaches, and syncs preferences.json theme', async function () {
+		if (process.platform === 'win32') {
+			this.skip();
+		}
+		this.timeout(8000);
+		delete process.env.AEXUS_DISABLE_PERSISTENT_WORK_DAEMON;
+		await fs.writeFile(join(root, 'control.token'), 'test-token\n');
+		await daemon(`
+			const fs = require('fs');
+			const http = require('http');
+			const path = require('path');
+			const home = process.env.AEXUS_BOT_HOME;
+			let busy = true;
+			const server = http.createServer(async (req, res) => {
+				if (req.url === '/api/health') { res.writeHead(200).end(JSON.stringify({ ok: true, data: { service: 'aexus-bot' } })); return; }
+				if (req.url === '/api/login') {
+					res.setHeader('Set-Cookie', 'aexus_bot_session=logged-in; HttpOnly; SameSite=Strict; Path=/');
+					res.end('{}');
+					return;
+				}
+				if (req.url === '/api/bootstrap') { res.writeHead(200).end('{}'); return; }
+				if (req.url === '/api/rpc' && req.method === 'POST') {
+					const chunks = [];
+					for await (const c of req) chunks.push(c);
+					const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+					if (body.cmd === 'session.list') {
+						res.end(JSON.stringify({ ok: true, data: busy ? [{ id: 's1', busy: true }] : [] }));
+						busy = false;
+						return;
+					}
+					if (body.cmd === 'bot.list') {
+						res.end(JSON.stringify({ ok: true, data: [{ bot: { liveState: 'idle' } }] }));
+						return;
+					}
+				}
+				res.writeHead(404).end();
+			});
+			server.listen(0, '127.0.0.1', () => {
+				fs.writeFileSync(path.join(home, 'meta.json'), JSON.stringify({ cwd: process.cwd(), hasIpc: Boolean(process.send), pid: process.pid }));
+				fs.writeFileSync(path.join(home, 'web-runtime.json'), JSON.stringify({ pid: process.pid, port: server.address().port }));
+			});
+			process.on('SIGTERM', () => process.exit(0));
+		`);
+
+		let spawnedPid = 0;
+		try {
+			const status = await service.ensureStarted();
+			assert.strictEqual(status.state, 'ready');
+			const meta = JSON.parse(await fs.readFile(join(root, 'meta.json'), 'utf8')) as { cwd: string; hasIpc: boolean; pid: number };
+			spawnedPid = meta.pid;
+			assert.strictEqual(await fs.realpath(meta.cwd), await fs.realpath(root));
+			assert.strictEqual(meta.hasIpc, false);
+
+			// Busy RPC check prevents hibernating an active Work daemon; once idle, hibernation succeeds only if called when idle
+			assert.strictEqual(await service.hibernateIfIdle(), false);
+
+			// Preferences.json watcher emits theme changes while a view is attached
+			const themePromise = Event.toPromise(service.onDidRequestTheme);
+			const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+			const session = Object.assign(new EventEmitter(), {
+				cookies: { async get() { return []; }, async set() { } },
+				webRequest: { onCompleted() { } }
+			});
+			view = {
+				presentation: BrowserViewPresentation.Unlisted,
+				getWebContentsView: () => ({ webContents: contents }),
+				session: { storageScope: BrowserViewStorageScope.Ephemeral, electronSession: session, permissions: { set() { } } }
+			} as unknown as BrowserView;
+			assert.strictEqual((await service.authenticateWorkView('work')).state, 'ready');
+			await fs.writeFile(join(root, 'preferences.json'), JSON.stringify({ shellTheme: 'dark' }));
+			const observedTheme = await themePromise;
+			assert.strictEqual(observedTheme, 'dark');
+
+			// onWillShutdown detaches cleanly WITHOUT killing the detached daemon
+			let joined: Promise<void> | undefined;
+			lifecycle.fire({ reason: ShutdownReason.QUIT, join(id, promise) { assert.strictEqual(id, 'aexusBot'); joined = promise; } });
+			assert.ok(joined);
+			await joined;
+			// Daemon PID must STILL be alive after QUIT
+			process.kill(spawnedPid, 0);
+
+			// A fresh service instance reattaches to the surviving detached daemon transparently
+			const lifecycle2 = disposables.add(new Emitter<ShutdownEvent>());
+			const service2 = disposables.add(new AexusBotMainService(
+				upcastPartial<IBrowserViewMainService>({ tryGetBrowserView: () => undefined }),
+				upcastPartial<IEnvironmentMainService>({ get appRoot() { return appRoot; }, isBuilt: true }),
+				upcastPartial<ILifecycleMainService>({ onWillShutdown: lifecycle2.event }),
+				new NullLogService(),
+				upcastPartial<IConfigurationService>({ getValue: () => undefined }),
+			));
+			const reattached = await service2.ensureStarted();
+			assert.strictEqual(reattached.state, 'ready');
+			assert.strictEqual(reattached.port, status.port);
+			await service2.detach();
+		} finally {
+			if (spawnedPid > 1) {
+				try { process.kill(spawnedPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+		}
 	});
 });

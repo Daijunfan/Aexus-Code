@@ -27,6 +27,7 @@ import { ExtensionHostExitCode, IExtHostReadyMessage, IExtHostReduceGraceTimeMes
 import { IDisposable } from '../../../base/common/lifecycle.js';
 import '../common/extHost.common.services.js';
 import './extHost.node.services.js';
+import { installExtHostCodexBridge } from './extHostCodexBridge.js';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 
@@ -90,6 +91,8 @@ const args = minimist(process.argv.slice(2), {
 		return originalLoad.apply(this, arguments);
 	};
 })();
+
+installExtHostCodexBridge();
 
 // custom process.exit logic...
 const nativeExit: IExitFn = process.exit.bind(process);

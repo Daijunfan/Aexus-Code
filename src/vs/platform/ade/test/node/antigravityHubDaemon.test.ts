@@ -481,4 +481,136 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 		assert.strictEqual(matchesWebRequestUrlPattern('https://*.vsassets.io/*', 'http://localhost:62961/app.js'), false);
 		assert.strictEqual(matchesWebRequestUrlPattern('https://marketplace.visualstudio.com/*', 'https://marketplace.visualstudio.com/_apis/public/gallery'), true);
 	});
+
+	test('adopts healthy sidecar-enabled peer hub and skips legacy sidecar-less peer without killing it', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-peer-adopt-test-'));
+		const daemonDir = path.join(tmpDir, 'daemon');
+		await fs.mkdir(daemonDir, { recursive: true });
+
+		const legacyCsrf = 'legacy-peer-csrf';
+		const sidecarCsrf = 'sidecar-peer-csrf';
+		let legacyServer: http.Server | undefined;
+		let sidecarServer: http.Server | undefined;
+		let legacyPid: number | undefined;
+		let sidecarPid: number | undefined;
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			const http = await import('http');
+			legacyServer = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end('<html>legacy</html>');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: { enabled: false } } }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => legacyServer!.listen(0, '127.0.0.1', resolve));
+			const legacyPort = (legacyServer.address() as { port: number }).port;
+
+			sidecarServer = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end('<html>sidecar</html>');
+					return;
+				}
+				if (req.headers['x-codeium-csrf-token'] !== sidecarCsrf) {
+					res.writeHead(403);
+					res.end('forbidden');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: { enabled: true } } }));
+					return;
+				}
+				if (req.url === '/auth/mint') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ bootstrapToken: 'adopted-peer-token-1' }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => sidecarServer!.listen(0, '127.0.0.1', resolve));
+			const sidecarPort = (sidecarServer.address() as { port: number }).port;
+
+			const legacyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			legacyPid = legacyChild.pid;
+			const sidecarChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			sidecarPid = sidecarChild.pid;
+			assert.ok(legacyPid && sidecarPid);
+
+			// Create a fake language_server binary that fails if spawned (proves peer adoption prevented spawning!).
+			const fakeLsPath = path.join(tmpDir, 'should_not_spawn_ls');
+			await fs.writeFile(fakeLsPath, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+
+			// Write sidecar peer first, then legacy peer with newer mtime so legacy peer is scanned first and skipped safely.
+			await fs.writeFile(path.join(daemonDir, `hub_${sidecarPort}.json`), JSON.stringify({
+				pid: sidecarPid,
+				httpPort: sidecarPort,
+				csrfToken: sidecarCsrf,
+			}), { mode: 0o600 });
+			await new Promise(resolve => setTimeout(resolve, 25));
+			await fs.writeFile(path.join(daemonDir, `hub_${legacyPort}.json`), JSON.stringify({
+				pid: legacyPid,
+				httpPort: legacyPort,
+				csrfToken: legacyCsrf,
+			}), { mode: 0o600 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir, daemonDir);
+			const env = { ...process.env, AEXUS_ANTIGRAVITY_LS_PATH: fakeLsPath };
+
+			const adopted = await service.ensureRunning(env);
+			assert.ok(adopted, 'Should adopt healthy sidecar-enabled peer hub');
+			assert.strictEqual(adopted.pid, sidecarPid);
+			assert.strictEqual(adopted.port, sidecarPort);
+			assert.strictEqual(adopted.sidecarsEnabled, true);
+			assert.strictEqual(adopted.backend, 'language_server');
+			assert.strictEqual(adopted.bootstrapToken, 'adopted-peer-token-1');
+
+			// Legacy standalone agy peer must remain alive and untouched.
+			assert.strictEqual(isProcessAlive(legacyPid), true, 'Legacy peer hub must never be killed');
+
+			// Adopted state must be persisted to antigravity-hub.json for future restarts.
+			const persisted = JSON.parse(await fs.readFile(path.join(tmpDir, 'antigravity-hub.json'), 'utf8')) as { pid: number; port: number; csrfToken?: string };
+			assert.strictEqual(persisted.pid, sidecarPid);
+			assert.strictEqual(persisted.port, sidecarPort);
+			assert.strictEqual(persisted.csrfToken, sidecarCsrf);
+		} finally {
+			service?.dispose();
+			if (legacyPid) {
+				try { process.kill(legacyPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (sidecarPid) {
+				try { process.kill(sidecarPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (legacyServer) {
+				await new Promise<void>(resolve => legacyServer!.close(() => resolve()));
+			}
+			if (sidecarServer) {
+				await new Promise<void>(resolve => sidecarServer!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

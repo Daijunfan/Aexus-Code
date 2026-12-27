@@ -15,7 +15,10 @@ import { WindowUtilityProcess } from '../../utilityProcess/electron-main/utility
 import { IWindowsMainService } from '../../windows/electron-main/windows.js';
 import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
+import { resolve } from '../../../base/common/path.js';
+import { Promises as NodePromises } from '../../../base/node/pfs.js';
 import { IAntigravityHubDaemonService } from '../../ade/node/antigravityHubDaemon.js';
+import { CodexAppServerDaemonService, ICodexAppServerDaemonService } from '../../ade/node/codexAppServerDaemon.js';
 
 export class ExtensionHostStarter extends Disposable implements IDisposable, IExtensionHostStarter {
 
@@ -25,6 +28,8 @@ export class ExtensionHostStarter extends Disposable implements IDisposable, IEx
 
 	private readonly _extHosts = new Map<string, WindowUtilityProcess>();
 	private _shutdown = false;
+
+	private readonly _codexAppServerDaemonService: ICodexAppServerDaemonService;
 
 	constructor(
 		@ILogService private readonly _logService: ILogService,
@@ -36,6 +41,7 @@ export class ExtensionHostStarter extends Disposable implements IDisposable, IEx
 		@IAntigravityHubDaemonService private readonly _antigravityHubDaemonService: IAntigravityHubDaemonService,
 	) {
 		super();
+		this._codexAppServerDaemonService = new CodexAppServerDaemonService(this._logService);
 
 		// On shutdown: gracefully await extension host shutdowns
 		this._register(this._lifecycleMainService.onWillShutdown(e => {
@@ -121,12 +127,39 @@ export class ExtensionHostStarter extends Disposable implements IDisposable, IEx
 			!this._environmentMainService.extensionTestsLocationURI &&
 			process.env['AEXUS_DISABLE_PERSISTENT_AGY_HUB'] !== '1' &&
 			this._configurationService.getValue<boolean>('aexus.ade.persistentAntigravityHub') !== false &&
-			!env['ANTIGRAVITY_SERVER_URL']?.trim() &&
+			!env.ANTIGRAVITY_SERVER_URL?.trim() &&
 			!this._configurationService.getValue<string>('antigravity.serverUrl')?.trim()
 		) {
 			const hub = await this._antigravityHubDaemonService.ensureRunning(env);
 			if (hub) {
 				env = { ...env, ANTIGRAVITY_SERVER_URL: hub.serverUrl };
+			}
+		}
+		if (
+			process.platform !== 'win32' &&
+			!this._environmentMainService.extensionTestsLocationURI &&
+			process.env['AEXUS_DISABLE_PERSISTENT_CODEX_DAEMON'] !== '1' &&
+			this._configurationService.getValue<boolean>('aexus.ade.persistentCodexDaemon') !== false &&
+			!env.AEXUS_CODEX_DAEMON_SOCK?.trim() &&
+			!this._configurationService.getValue<string>('chatgpt.cliExecutable')?.trim()
+		) {
+			const proxyRel = 'extensions/aexus-agents/bin/codex-proxy.cjs';
+			const appDir = this._environmentMainService.appRoot.replace(/\.asar$/i, '');
+			const unpackedProxy = resolve(appDir + '.asar.unpacked', proxyRel);
+			const directProxy = resolve(appDir, proxyRel);
+			const proxyScript = this._environmentMainService.isBuilt && await NodePromises.exists(unpackedProxy)
+				? unpackedProxy
+				: (await NodePromises.exists(directProxy) ? directProxy : undefined);
+			if (proxyScript) {
+				const daemon = await this._codexAppServerDaemonService.ensureRunning(env).catch(() => undefined);
+				if (daemon) {
+					env = {
+						...env,
+						AEXUS_CODEX_DAEMON_SOCK: daemon.socketPath,
+						AEXUS_CODEX_DAEMON_TOKEN_FILE: daemon.tokenFile,
+						AEXUS_CODEX_PROXY_SCRIPT: proxyScript,
+					};
+				}
 			}
 		}
 		if (this._shutdown) {

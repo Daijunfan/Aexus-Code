@@ -547,16 +547,39 @@ export class CodexRuntime implements EngineRuntime {
 			const persistentKey = scopeKey !== SHARED_PURE_SCOPE_KEY
 				? `${buildRemotePersistentPrefix('codex', effectiveOwnerId || scopeKey)}-${randomUUID().slice(0, 8)}`
 				: undefined;
-			const client = new JsonLineClient(
-				this.executable,
-				['app-server'],
-				effectiveCwd,
-				childEnv,
-				this.remoteTarget,
-				this.remoteTarget && this.remoteTarget.os !== 'windows' && persistentKey
-					? { persistentSessionId: persistentKey }
-					: undefined,
-			);
+			const localDaemonSock = !this.remoteTarget && process.platform !== 'win32'
+				? process.env.AEXUS_CODEX_DAEMON_SOCK?.trim()
+				: undefined;
+			const localDaemonTokenFile = !this.remoteTarget && process.platform !== 'win32'
+				? process.env.AEXUS_CODEX_DAEMON_TOKEN_FILE?.trim()
+				: undefined;
+			const localProxyScript = localDaemonSock && localDaemonTokenFile
+				? (process.env.AEXUS_CODEX_PROXY_SCRIPT?.trim() || path.resolve(__dirname, '../bin/codex-proxy.cjs'))
+				: undefined;
+			const useLocalProxy = Boolean(localProxyScript && await fs.access(localProxyScript).then(() => true, () => false));
+			const client = useLocalProxy && localProxyScript && localDaemonSock && localDaemonTokenFile
+				? new JsonLineClient(
+					process.execPath,
+					[localProxyScript, 'app-server'],
+					effectiveCwd,
+					{
+						...childEnv,
+						ELECTRON_RUN_AS_NODE: '1',
+						AEXUS_CODEX_REAL_BIN: this.executable,
+						AEXUS_CODEX_DAEMON_SOCK: localDaemonSock,
+						AEXUS_CODEX_DAEMON_TOKEN_FILE: localDaemonTokenFile,
+					},
+				)
+				: new JsonLineClient(
+					this.executable,
+					['app-server'],
+					effectiveCwd,
+					childEnv,
+					this.remoteTarget,
+					this.remoteTarget && this.remoteTarget.os !== 'windows' && persistentKey
+						? { persistentSessionId: persistentKey }
+						: undefined,
+				);
 			if (this.clientSlots.get(scopeKey) !== slot) {
 				client.dispose();
 				throw new Error('Codex client slot was evicted during spawn.');

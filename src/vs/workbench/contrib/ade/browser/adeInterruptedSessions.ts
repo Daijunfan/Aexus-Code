@@ -325,57 +325,74 @@ export class AdeInterruptedSessionsService extends Disposable implements IAdeInt
 	}
 
 	private loadPersistedInterrupted(): void {
-		const saved = this.storage.getObject<IAdeInterruptedSessionEntry[]>(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.WORKSPACE, []);
-		if (!Array.isArray(saved)) {
-			return;
-		}
-		for (const raw of saved) {
-			if (!raw || typeof raw.key !== 'string' || !raw.key.trim()) {
-				continue;
+		const profileSaved = this.storage.getObject<IAdeInterruptedSessionEntry[]>(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.PROFILE, []);
+		const workspaceLegacy = this.storage.getObject<IAdeInterruptedSessionEntry[]>(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.WORKSPACE, []);
+		const addEntries = (list: unknown) => {
+			if (!Array.isArray(list)) {
+				return;
 			}
-			const key = raw.key.trim();
-			this.entries.set(key, {
-				key,
-				nativeId: raw.nativeId?.trim() || extractNativeIdFromSessionKey(key),
-				engineId: normalizeEngineId(raw.engineId),
-				label: raw.label?.trim() || undefined,
-				host: raw.host?.trim() || undefined,
-				projectUri: raw.projectUri?.trim() || undefined,
-				detectedAt: typeof raw.detectedAt === 'number' ? raw.detectedAt : Date.now(),
-				source: raw.source === 'update-handoff' ? 'update-handoff' : 'snapshot',
-			});
+			for (const raw of list) {
+				if (!raw || typeof raw.key !== 'string' || !raw.key.trim()) {
+					continue;
+				}
+				const key = raw.key.trim();
+				if (this.entries.has(key)) {
+					continue;
+				}
+				this.entries.set(key, {
+					key,
+					nativeId: raw.nativeId?.trim() || extractNativeIdFromSessionKey(key),
+					engineId: normalizeEngineId(raw.engineId),
+					label: raw.label?.trim() || undefined,
+					host: raw.host?.trim() || undefined,
+					projectUri: raw.projectUri?.trim() || undefined,
+					detectedAt: typeof raw.detectedAt === 'number' ? raw.detectedAt : Date.now(),
+					source: raw.source === 'update-handoff' ? 'update-handoff' : 'snapshot',
+				});
+			}
+		};
+		addEntries(profileSaved);
+		addEntries(workspaceLegacy);
+		if (Array.isArray(workspaceLegacy) && workspaceLegacy.length > 0) {
+			this.storage.remove(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.WORKSPACE);
+			this.storage.store(ADE_INTERRUPTED_SESSIONS_KEY, [...this.entries.values()], StorageScope.PROFILE, StorageTarget.MACHINE);
 		}
 	}
 
 	private promotePreviousRunningSnapshot(): boolean {
-		const snapshot = this.storage.getObject<IRunningSnapshotPayload>(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.WORKSPACE);
-		// Always clear the previous run's snapshot after reading so a later restart won't re-promote it.
+		const profileSnapshot = this.storage.getObject<IRunningSnapshotPayload>(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.PROFILE);
+		const workspaceLegacySnapshot = this.storage.getObject<IRunningSnapshotPayload>(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.WORKSPACE);
+		// Always clear previous run snapshots from both scopes after reading so a later restart won't re-promote them.
+		this.storage.remove(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.PROFILE);
 		this.storage.remove(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, StorageScope.WORKSPACE);
-		if (!snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0) {
-			return false;
-		}
+
 		const now = Date.now();
-		if (typeof snapshot.updatedAt === 'number' && now - snapshot.updatedAt > SNAPSHOT_TTL_MS) {
-			return false;
-		}
 		let changed = false;
-		for (const item of snapshot.sessions) {
-			if (!item || typeof item.key !== 'string' || !item.key.trim()) {
+		for (const snapshot of [profileSnapshot, workspaceLegacySnapshot]) {
+			if (!snapshot || !Array.isArray(snapshot.sessions) || snapshot.sessions.length === 0) {
 				continue;
 			}
-			const key = item.key.trim();
-			if (!this.entries.has(key)) {
-				this.entries.set(key, {
-					key,
-					nativeId: item.nativeId?.trim() || extractNativeIdFromSessionKey(key),
-					engineId: normalizeEngineId(item.engineId),
-					label: item.label?.trim() || undefined,
-					host: item.host?.trim() || undefined,
-					projectUri: item.projectUri?.trim() || undefined,
-					detectedAt: now,
-					source: 'snapshot',
-				});
-				changed = true;
+			if (typeof snapshot.updatedAt === 'number' && now - snapshot.updatedAt > SNAPSHOT_TTL_MS) {
+				continue;
+			}
+			for (const item of snapshot.sessions) {
+				if (!item || typeof item.key !== 'string' || !item.key.trim()) {
+					continue;
+				}
+				const key = item.key.trim();
+				if (!this.entries.has(key)) {
+					this.entries.set(key, {
+						key,
+						nativeId: item.nativeId?.trim() || extractNativeIdFromSessionKey(key),
+						engineId: normalizeEngineId(item.engineId),
+						label: item.label?.trim() || undefined,
+						host: item.host?.trim() || undefined,
+						projectUri: item.projectUri?.trim() || undefined,
+						detectedAt: now,
+						source: 'snapshot',
+					});
+					changed = true;
+				}
 			}
 		}
 		return changed;
@@ -513,7 +530,7 @@ export class AdeInterruptedSessionsService extends Disposable implements IAdeInt
 			updatedAt: Date.now(),
 			sessions,
 		};
-		this.storage.store(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, payload, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		this.storage.store(ADE_RUNNING_SESSIONS_SNAPSHOT_KEY, payload, StorageScope.PROFILE, StorageTarget.MACHINE);
 	}
 
 	private persistAndNotify(): void {
@@ -522,9 +539,9 @@ export class AdeInterruptedSessionsService extends Disposable implements IAdeInt
 		}
 		const list = [...this.entries.values()];
 		if (list.length > 0) {
-			this.storage.store(ADE_INTERRUPTED_SESSIONS_KEY, list, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+			this.storage.store(ADE_INTERRUPTED_SESSIONS_KEY, list, StorageScope.PROFILE, StorageTarget.MACHINE);
 		} else {
-			this.storage.remove(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.WORKSPACE);
+			this.storage.remove(ADE_INTERRUPTED_SESSIONS_KEY, StorageScope.PROFILE);
 		}
 		this._onDidChange.fire();
 		fireEditorTabBadgesChanged();

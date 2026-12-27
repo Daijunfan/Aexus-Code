@@ -8,7 +8,7 @@ import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { toErrorMessage } from '../../../../base/common/errorMessage.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isNative } from '../../../../base/common/platform.js';
-import { dirname, joinPath, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
+import { removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import Severity from '../../../../base/common/severity.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -19,9 +19,16 @@ import { FileOperationResult, FileSystemProviderCapabilities, IFileService, toFi
 import { ServiceIdentifier, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService, WorkbenchState } from '../../../../platform/workspace/common/workspace.js';
+import {
+	ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY,
+	rememberPrimaryProjectsWorkspaceIfManaged,
+	resolveStableProjectsWorkspaceTarget,
+} from '../../../browser/actions/workspaceCommands.js';
 import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
+import { IHostService } from '../../../services/host/browser/host.js';
 import { IWorkingCopyFileService } from '../../../services/workingCopy/common/workingCopyFileService.js';
 import { IWorkspaceEditingService } from '../../../services/workspaces/common/workspaceEditing.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
@@ -109,6 +116,8 @@ export interface IReconcileIdeWorkspaceOptions {
 	readonly environmentService: IWorkbenchEnvironmentService | undefined;
 	readonly fileService: IFileService | undefined;
 	readonly uriIdentity: IUriIdentityService;
+	readonly storageService?: IStorageService;
+	readonly hostService?: IHostService;
 }
 
 const workspaceReconcileSequencers = new WeakMap<IAdeProjectsService, Sequencer>();
@@ -118,7 +127,7 @@ const workspaceReconcileSequencers = new WeakMap<IAdeProjectsService, Sequencer>
  * Serialized per projects service instance so concurrent ADE/IDE mutations never race.
  */
 export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWorkspaceOptions): Promise<void> {
-	const { projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity } = options;
+	const { projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity, storageService, hostService } = options;
 	if (!contextService || !workspaceEditing) {
 		return;
 	}
@@ -132,6 +141,13 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 	return sequencer.queue(async () => {
 		const workspace = contextService.getWorkspace();
 		const currentFolders = workspace.folders;
+		const workbenchState = typeof contextService.getWorkbenchState === 'function'
+			? contextService.getWorkbenchState()
+			: (workspace.configuration ? WorkbenchState.WORKSPACE : currentFolders.length ? WorkbenchState.FOLDER : WorkbenchState.EMPTY);
+
+		if (workbenchState === WorkbenchState.WORKSPACE) {
+			rememberPrimaryProjectsWorkspaceIfManaged(workspace.configuration, environmentService, storageService, uriIdentity);
+		}
 		const catalog = projects.projects;
 		const desiredUris = new Map<string, { uri: URI; name: string }>();
 		const orderedDesired: { uri: URI; name: string }[] = [];
@@ -170,10 +186,6 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 			return;
 		}
 
-		const workbenchState = typeof contextService.getWorkbenchState === 'function'
-			? contextService.getWorkbenchState()
-			: (workspace.configuration ? WorkbenchState.WORKSPACE : currentFolders.length ? WorkbenchState.FOLDER : WorkbenchState.EMPTY);
-
 		if (workbenchState !== WorkbenchState.WORKSPACE && environmentService?.extensionTestsLocationURI) {
 			return;
 		}
@@ -189,8 +201,26 @@ export async function reconcileIdeWorkspaceWithCatalog(options: IReconcileIdeWor
 					&& !environmentService.extensionTestsLocationURI
 					&& typeof workspaceEditing.createAndEnterWorkspace === 'function'
 				) {
-					const projectWorkspace = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects', workspace.id, 'projects.code-workspace');
-					await workspaceEditing.createAndEnterWorkspace(orderedDesired, projectWorkspace);
+					const target = await resolveStableProjectsWorkspaceTarget({
+						workspaceId: workspace.id,
+						workbenchState,
+						environmentService,
+						uriIdentityService: uriIdentity,
+						storageService,
+						fileService,
+						hostService,
+					});
+					if (target.openExistingInWindow && hostService) {
+						if (target.isPrimary && storageService) {
+							storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, target.workspaceUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+						}
+						await hostService.openWindow([{ workspaceUri: target.workspaceUri }], { forceReuseWindow: true });
+						return;
+					}
+					await workspaceEditing.createAndEnterWorkspace(orderedDesired, target.workspaceUri);
+					if (target.isPrimary && storageService) {
+						storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, target.workspaceUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+					}
 					return;
 				}
 			}
@@ -219,9 +249,11 @@ export async function syncRemoveProjectsFromIdeWorkspace(
 	uriIdentity: IUriIdentityService,
 	projects?: IAdeProjectsService,
 	fileService?: IFileService,
+	storageService?: IStorageService,
+	hostService?: IHostService,
 ): Promise<void> {
 	if (projects) {
-		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity });
+		await reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity, storageService, hostService });
 		return;
 	}
 	if (!workspaceEditing || !contextService) {
@@ -248,8 +280,19 @@ export async function syncRemoveProjectsFromIdeWorkspace(
 		const remaining = workspace.folders
 			.filter(folder => !inWorkspace.some(target => uriIdentity.extUri.isEqual(folder.uri, target)))
 			.map(folder => ({ uri: folder.uri, name: folder.name }));
-		const projectWorkspace = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects', workspace.id, 'projects.code-workspace');
-		await workspaceEditing.createAndEnterWorkspace(remaining, projectWorkspace).catch(() => { });
+		const target = await resolveStableProjectsWorkspaceTarget({
+			workspaceId: workspace.id,
+			workbenchState,
+			environmentService,
+			uriIdentityService: uriIdentity,
+			storageService,
+			fileService,
+			hostService,
+		});
+		await workspaceEditing.createAndEnterWorkspace(remaining, target.workspaceUri).catch(() => { });
+		if (target.isPrimary && storageService) {
+			storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, target.workspaceUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+		}
 		return;
 	}
 	await workspaceEditing.removeFolders(inWorkspace, true).catch(() => { });
@@ -269,6 +312,8 @@ export async function removeProjectsSynchronized(
 	const workspaceEditing = tryGetService(accessor, IWorkspaceEditingService);
 	const environmentService = tryGetService(accessor, IWorkbenchEnvironmentService);
 	const fileService = tryGetService(accessor, IFileService);
+	const storageService = tryGetService(accessor, IStorageService);
+	const hostService = tryGetService(accessor, IHostService);
 
 	const targets = await resolveTargetProjectUris(
 		rawTargets,
@@ -318,7 +363,7 @@ export async function removeProjectsSynchronized(
 	}
 
 	if (actuallyRemoved.length > 0) {
-		await syncRemoveProjectsFromIdeWorkspace(actuallyRemoved, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
+		await syncRemoveProjectsFromIdeWorkspace(actuallyRemoved, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService, storageService, hostService);
 	}
 
 	return actuallyRemoved;
@@ -406,6 +451,8 @@ export async function deleteProjectsWithModePrompt(
 	const workspaceEditing = tryGetService(accessor, IWorkspaceEditingService);
 	const environmentService = tryGetService(accessor, IWorkbenchEnvironmentService);
 	const workingCopyFileService = tryGetService(accessor, IWorkingCopyFileService);
+	const storageService = tryGetService(accessor, IStorageService);
+	const hostService = tryGetService(accessor, IHostService);
 
 	const targets = await resolveTargetProjectUris(
 		rawTargets,
@@ -549,6 +596,16 @@ export async function deleteProjectsWithModePrompt(
 	}
 
 	if (sourceMode === 'ide' && removedUris.length > 0) {
-		await syncRemoveProjectsFromIdeWorkspace(removedUris, contextService, workspaceEditing, environmentService, uriIdentity, projects, fileService);
+		await syncRemoveProjectsFromIdeWorkspace(
+			removedUris,
+			contextService,
+			workspaceEditing,
+			environmentService,
+			uriIdentity,
+			projects,
+			fileService,
+			storageService,
+			hostService,
+		);
 	}
 }

@@ -4,14 +4,15 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { localize, localize2 } from '../../../nls.js';
-import { hasWorkspaceFileExtension, IWorkspaceContextService, WorkbenchState } from '../../../platform/workspace/common/workspace.js';
+import { hasWorkspaceFileExtension, isWorkspaceIdentifier, IWorkspaceContextService, WorkbenchState } from '../../../platform/workspace/common/workspace.js';
 import { IWorkspaceEditingService } from '../../services/workspaces/common/workspaceEditing.js';
-import { dirname, joinPath } from '../../../base/common/resources.js';
+import { basename, dirname, joinPath } from '../../../base/common/resources.js';
+import { VSBuffer } from '../../../base/common/buffer.js';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { mnemonicButtonLabel } from '../../../base/common/labels.js';
 import { CommandsRegistry, ICommandService } from '../../../platform/commands/common/commands.js';
-import { FileKind } from '../../../platform/files/common/files.js';
-import { ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
+import { FileKind, IFileService } from '../../../platform/files/common/files.js';
+import { ServiceIdentifier, ServicesAccessor } from '../../../platform/instantiation/common/instantiation.js';
 import { ILabelService } from '../../../platform/label/common/label.js';
 import { IQuickInputService, IPickOptions, IQuickPickItem } from '../../../platform/quickinput/common/quickInput.js';
 import { getIconClasses } from '../../../editor/common/services/getIconClasses.js';
@@ -26,8 +27,10 @@ import { IPathService } from '../../services/path/common/pathService.js';
 import { ILocalizedString } from '../../../platform/action/common/action.js';
 import { distinct } from '../../../base/common/arrays.js';
 import { isNative } from '../../../base/common/platform.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkbenchEnvironmentService } from '../../services/environment/common/environmentService.js';
+import { IHostService } from '../../services/host/browser/host.js';
 
 export const ADD_ROOT_FOLDER_COMMAND_ID = 'addRootFolder';
 export const ADD_ROOT_FOLDER_LABEL: ILocalizedString = localize2('addProjects', 'Add Projects...');
@@ -35,6 +38,186 @@ export const ADD_ROOT_FOLDER_LABEL: ILocalizedString = localize2('addProjects', 
 export const SET_ROOT_FOLDER_COMMAND_ID = 'setRootFolder';
 
 export const PICK_WORKSPACE_FOLDER_COMMAND_ID = '_workbench.pickWorkspaceFolder';
+
+export const ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY = 'aexus.primaryProjectsWorkspaceUri.v1';
+
+export interface IResolveStableProjectsWorkspaceOptions {
+	readonly workspaceId: string;
+	readonly workbenchState: WorkbenchState;
+	readonly environmentService: IWorkbenchEnvironmentService;
+	readonly uriIdentityService: IUriIdentityService;
+	readonly storageService?: IStorageService;
+	readonly fileService?: IFileService;
+	readonly hostService?: IHostService;
+}
+
+export interface IStableProjectsWorkspaceTarget {
+	readonly workspaceUri: URI;
+	readonly openExistingInWindow: boolean;
+	readonly isPrimary: boolean;
+}
+
+function tryGetOptionalService<T>(accessor: ServicesAccessor, identifier: ServiceIdentifier<T>): T | undefined {
+	try {
+		return accessor.get(identifier);
+	} catch {
+		return undefined;
+	}
+}
+
+export function isManagedProjectsWorkspaceUri(
+	uri: URI | null | undefined,
+	environmentService: IWorkbenchEnvironmentService | undefined,
+	uriIdentityService: IUriIdentityService,
+): boolean {
+	if (!uri || !environmentService?.untitledWorkspacesHome) {
+		return false;
+	}
+	const projectsRoot = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects');
+	return uriIdentityService.extUri.isEqualOrParent(uri, projectsRoot) && basename(uri) === 'projects.code-workspace';
+}
+
+export function rememberPrimaryProjectsWorkspaceIfManaged(
+	workspaceConfig: URI | null | undefined,
+	environmentService: IWorkbenchEnvironmentService | undefined,
+	storageService: IStorageService | undefined,
+	uriIdentityService: IUriIdentityService,
+): void {
+	if (!storageService || !workspaceConfig || !isManagedProjectsWorkspaceUri(workspaceConfig, environmentService, uriIdentityService)) {
+		return;
+	}
+	const existing = storageService.get(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, StorageScope.PROFILE)?.trim();
+	if (!existing) {
+		storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, workspaceConfig.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+	}
+}
+
+export async function resolveStableProjectsWorkspaceTarget(
+	options: IResolveStableProjectsWorkspaceOptions,
+): Promise<IStableProjectsWorkspaceTarget> {
+	const {
+		workspaceId,
+		workbenchState,
+		environmentService,
+		uriIdentityService,
+		storageService,
+		fileService,
+		hostService,
+	} = options;
+	const projectsRoot = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects');
+	const defaultPrimaryUri = joinPath(projectsRoot, 'default', 'projects.code-workspace');
+	const fallbackUri = joinPath(projectsRoot, workspaceId, 'projects.code-workspace');
+
+	let primaryUri = defaultPrimaryUri;
+	const storedRaw = storageService?.get(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, StorageScope.PROFILE)?.trim();
+	if (storedRaw) {
+		try {
+			const parsed = URI.parse(storedRaw);
+			if (parsed.scheme && parsed.path) {
+				primaryUri = parsed;
+			}
+		} catch {
+			// Fall back to deterministic default workspace URI if stored value is malformed.
+		}
+	}
+
+	if (hostService) {
+		const windows = await hostService.getWindows({ includeAuxiliaryWindows: false }).catch(() => undefined);
+		const alreadyOpenElsewhere = Boolean(windows?.some(win =>
+			win.workspace
+			&& isWorkspaceIdentifier(win.workspace)
+			&& uriIdentityService.extUri.isEqual(win.workspace.configPath, primaryUri)
+		));
+		if (alreadyOpenElsewhere) {
+			return {
+				workspaceUri: fallbackUri,
+				openExistingInWindow: false,
+				isPrimary: false,
+			};
+		}
+	}
+
+	const existsOnDisk = workbenchState === WorkbenchState.EMPTY && fileService
+		? await fileService.exists(primaryUri).catch(() => false)
+		: false;
+
+	return {
+		workspaceUri: primaryUri,
+		openExistingInWindow: existsOnDisk && Boolean(hostService),
+		isPrimary: true,
+	};
+}
+
+interface IRawWorkspaceFileFolder {
+	path?: string;
+	uri?: string;
+	name?: string;
+}
+
+async function mergeFoldersIntoExistingWorkspaceFile(
+	workspaceUri: URI,
+	foldersToAdd: readonly { uri: URI; name?: string }[],
+	fileService: IFileService,
+	uriIdentityService: IUriIdentityService,
+): Promise<boolean> {
+	let parsed: { folders?: IRawWorkspaceFileFolder[]; [key: string]: unknown };
+	try {
+		const raw = (await fileService.readFile(workspaceUri)).value.toString();
+		const candidate = JSON.parse(raw) as unknown;
+		if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+			return false;
+		}
+		parsed = candidate as { folders?: IRawWorkspaceFileFolder[]; [key: string]: unknown };
+		if (parsed.folders !== undefined && !Array.isArray(parsed.folders)) {
+			return false;
+		}
+	} catch {
+		return false;
+	}
+
+	const existingFolders: IRawWorkspaceFileFolder[] = Array.isArray(parsed.folders) ? [...parsed.folders] : [];
+	const existingKeys = new Set<string>();
+	const workspaceDir = dirname(workspaceUri);
+	for (const entry of existingFolders) {
+		if (typeof entry?.uri === 'string' && entry.uri) {
+			try {
+				existingKeys.add(uriIdentityService.extUri.getComparisonKey(URI.parse(entry.uri)));
+			} catch { /* ignore malformed entry */ }
+		} else if (typeof entry?.path === 'string' && entry.path) {
+			const resolved = entry.path.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(entry.path)
+				? URI.file(entry.path)
+				: joinPath(workspaceDir, entry.path);
+			existingKeys.add(uriIdentityService.extUri.getComparisonKey(resolved));
+		}
+	}
+
+	let changed = false;
+	for (const folder of foldersToAdd) {
+		const key = uriIdentityService.extUri.getComparisonKey(folder.uri);
+		if (existingKeys.has(key)) {
+			continue;
+		}
+		existingKeys.add(key);
+		const rawEntry: IRawWorkspaceFileFolder = folder.uri.scheme === Schemas.file
+			? { path: folder.uri.fsPath }
+			: { uri: folder.uri.toString() };
+		if (folder.name) {
+			rawEntry.name = folder.name;
+		}
+		existingFolders.push(rawEntry);
+		changed = true;
+	}
+
+	if (changed) {
+		try {
+			const nextPayload = JSON.stringify({ ...parsed, folders: existingFolders }, null, '\t') + '\n';
+			await fileService.writeFile(workspaceUri, VSBuffer.fromString(nextPayload));
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
 
 // Command registration
 
@@ -70,13 +253,17 @@ CommandsRegistry.registerCommand({
 		const contextService = accessor.get(IWorkspaceContextService);
 		const environmentService = accessor.get(IWorkbenchEnvironmentService);
 		const uriIdentityService = accessor.get(IUriIdentityService);
+		const storageService = tryGetOptionalService(accessor, IStorageService);
+		const fileService = tryGetOptionalService(accessor, IFileService);
+		const hostService = tryGetOptionalService(accessor, IHostService);
 
 		const folders = Array.isArray(projectFolders) ? projectFolders : await selectWorkspaceFolders(accessor);
 		if (!folders?.length) {
 			return;
 		}
 
-		if (isNative && contextService.getWorkbenchState() !== WorkbenchState.WORKSPACE) {
+		const workbenchState = contextService.getWorkbenchState();
+		if (isNative && workbenchState !== WorkbenchState.WORKSPACE) {
 			const workspace = contextService.getWorkspace();
 			const projects = distinct([
 				...workspace.folders.map(folder => ({ uri: folder.uri, name: folder.name })),
@@ -86,9 +273,30 @@ CommandsRegistry.registerCommand({
 				return;
 			}
 
-			// Keep the project list in application data, without asking for a workspace file.
-			const projectWorkspace = joinPath(dirname(environmentService.untitledWorkspacesHome), 'Projects', workspace.id, 'projects.code-workspace');
-			await workspaceEditingService.createAndEnterWorkspace(projects, projectWorkspace);
+			// Keep the project list in a stable application-data workspace file so workspaceStorage never rotates.
+			const target = await resolveStableProjectsWorkspaceTarget({
+				workspaceId: workspace.id,
+				workbenchState,
+				environmentService,
+				uriIdentityService,
+				storageService,
+				fileService,
+				hostService,
+			});
+			if (target.openExistingInWindow && hostService && fileService) {
+				const merged = await mergeFoldersIntoExistingWorkspaceFile(target.workspaceUri, projects, fileService, uriIdentityService);
+				if (merged) {
+					if (target.isPrimary && storageService) {
+						storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, target.workspaceUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+					}
+					await hostService.openWindow([{ workspaceUri: target.workspaceUri }], { forceReuseWindow: true });
+					return;
+				}
+			}
+			await workspaceEditingService.createAndEnterWorkspace(projects, target.workspaceUri);
+			if (target.isPrimary && storageService) {
+				storageService.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, target.workspaceUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+			}
 		} else {
 			await workspaceEditingService.addFolders(folders.map(uri => ({ uri })));
 		}

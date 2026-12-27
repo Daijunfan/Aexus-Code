@@ -96,8 +96,16 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 		const selected = storageService.get('aexus.ide.selectedProject', StorageScope.WORKSPACE);
 		this.selectedResource = selected ? URI.parse(selected) : undefined;
 		this.codingAgentProjects = new Map(storageService.getObject<[string, string][]>('aexus.ide.codingAgentProjects', StorageScope.WORKSPACE, []).map(([id, resource]) => [id, URI.parse(resource)]));
-		const rawPinned = storageService.getObject<string[]>('aexus.ide.pinnedProjects', StorageScope.WORKSPACE, []);
+		const profilePinned = storageService.getObject<string[]>('aexus.ide.pinnedProjects', StorageScope.PROFILE);
+		const workspaceLegacyPinned = profilePinned === undefined
+			? storageService.getObject<string[]>('aexus.ide.pinnedProjects', StorageScope.WORKSPACE)
+			: undefined;
+		const rawPinned = profilePinned ?? workspaceLegacyPinned ?? [];
 		this.pinnedKeys = new Set(Array.isArray(rawPinned) ? rawPinned.filter((key): key is string => typeof key === 'string' && key.length > 0) : []);
+		if (Array.isArray(workspaceLegacyPinned) && workspaceLegacyPinned.length > 0) {
+			this.savePinned();
+			storageService.remove('aexus.ide.pinnedProjects', StorageScope.WORKSPACE);
+		}
 		this.ordered = this.sortProjects(storageService.getObject<string[]>('aexus.ide.projectOrder', StorageScope.WORKSPACE, []));
 		this.prunePinnedKeys();
 		if (!this.selectedProject && this.ordered.length === 1) { this.setSelectedProject(this.ordered[0]); }
@@ -141,6 +149,9 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 
 	private prunePinnedKeys(activeKeys?: Set<string>): void {
 		const valid = activeKeys ?? new Set(this.contextService.getWorkspace().folders.map(folder => this.projectKey(folder.uri)));
+		if (valid.size === 0) {
+			return;
+		}
 		let changed = false;
 		for (const key of [...this.pinnedKeys]) {
 			if (!valid.has(key)) {
@@ -308,7 +319,7 @@ export class ProjectNavigationService extends Disposable implements IProjectNavi
 	}
 
 	private savePinned(): void {
-		this.storageService.store('aexus.ide.pinnedProjects', JSON.stringify([...this.pinnedKeys]), StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		this.storageService.store('aexus.ide.pinnedProjects', JSON.stringify([...this.pinnedKeys]), StorageScope.PROFILE, StorageTarget.MACHINE);
 	}
 
 	get focusedProject(): IWorkspaceFolder | undefined {

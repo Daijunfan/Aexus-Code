@@ -19,10 +19,13 @@ import { ContextMenuService } from '../../../../platform/contextview/browser/con
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { MenuActionWithSubmenu } from '../../../../base/browser/ui/menu/menu.js';
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
-import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { IInstantiationService, ServiceIdentifier } from '../../../../platform/instantiation/common/instantiation.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { IQuickInputService } from '../../../../platform/quickinput/common/quickInput.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
+import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY } from '../../../browser/actions/workspaceCommands.js';
 import { MainEditorPart } from '../../../browser/parts/editor/editorPart.js';
 import { registerEditorTabContextMenuHook, registerEditorTabQuickPinPredicate } from '../../../browser/parts/editor/editorTabsControl.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
@@ -30,6 +33,7 @@ import { GroupModelChangeKind, isEditorCommandsContext } from '../../../common/e
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { IAdeInterruptedSessionsService } from './adeInterruptedSessions.js';
@@ -37,6 +41,8 @@ import { AdePageTab } from './adePageTab.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
 const key = 'aexus.mainPages.v1';
+export const ADE_MAIN_PAGES_BACKUP_KEY = 'aexus.mainPagesBackup.v2';
+const PROFILE_BACKUP_DEBOUNCE_MS = 500;
 const EditorTabMoveToPageMenuId = MenuId.for('aexus.editorTab.moveToPage');
 const EditorTabCopyToPageMenuId = MenuId.for('aexus.editorTab.copyToPage');
 const RENAME_SESSION_TAB_CMD = 'aexus.editorTab.renameSession';
@@ -44,6 +50,38 @@ const PIN_SESSION_TAB_CMD = 'aexus.editorTab.pin';
 const UNPIN_SESSION_TAB_CMD = 'aexus.editorTab.unpin';
 interface Page { name: string; groups: number[]; active: number }
 interface Tab { id: number; editor: EditorInput }
+
+interface IPersistedPageTabBackup {
+	readonly kind: 'session' | 'file';
+	readonly uri: string;
+	readonly label: string;
+	readonly engineId?: string;
+	readonly projectUri?: string;
+	readonly nativeId?: string;
+	readonly provisional?: boolean;
+	readonly sticky: boolean;
+	readonly active?: boolean;
+}
+
+interface IPersistedPageBackup {
+	readonly name: string;
+	readonly tabs: readonly IPersistedPageTabBackup[];
+}
+
+interface IAdeMainPagesBackupV2 {
+	readonly version: 2;
+	readonly updatedAt: number;
+	readonly activePageIndex: number;
+	readonly pages: readonly IPersistedPageBackup[];
+}
+
+function tryGetOptional<T>(factory: IInstantiationService, identifier: ServiceIdentifier<T>): T | undefined {
+	try {
+		return factory.invokeFunction(acc => acc.get(identifier));
+	} catch {
+		return undefined;
+	}
+}
 
 function findElementByClass(root: Element | undefined, cls: string): HTMLElement | undefined {
 	if (!root) { return undefined; }
@@ -128,6 +166,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private closingPage = false;
 	private readonly renderSoon = this._register(new RunOnceScheduler(() => this.render(), 0));
 	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 30));
+	private readonly backupSoon = this._register(new RunOnceScheduler(() => this.flushProfileBackup(), PROFILE_BACKUP_DEBOUNCE_MS));
 	private readonly categories = new Sequencer();
 	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
 	private readonly opening = new Set<EditorInput>();
@@ -135,6 +174,14 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private readonly tabContextSubmenus = this._register(new MutableDisposable<DisposableStore>());
 	private lastContextTabNode: HTMLElement | undefined;
 	private readonly interrupted: IAdeInterruptedSessionsService | undefined;
+	private readonly lifecycle: ILifecycleService | undefined;
+	private readonly contextService: IWorkspaceContextService | undefined;
+	private readonly uriIdentity: IUriIdentityService | undefined;
+	private hadSavedWorkspacePages = false;
+	private backupReady = false;
+	private restoringFromBackup = false;
+	private userClosedAfterBoot = false;
+	private backupRestorePromise: Promise<void> | undefined;
 
 	constructor(
 		@IEditorGroupsService groups: IEditorGroupsService,
@@ -148,9 +195,10 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		@IDialogService private readonly dialogs: IDialogService,
 	) {
 		super();
-		this.interrupted = (() => {
-			try { return factory.invokeFunction(acc => acc.get(IAdeInterruptedSessionsService)); } catch { return undefined; }
-		})();
+		this.interrupted = tryGetOptional(factory, IAdeInterruptedSessionsService);
+		this.lifecycle = tryGetOptional(factory, ILifecycleService);
+		this.contextService = tryGetOptional(factory, IWorkspaceContextService);
+		this.uriIdentity = tryGetOptional(factory, IUriIdentityService);
 		this._register(registerEditorTabQuickPinPredicate(editor => Boolean(sessionKey(editor))));
 		// Native OS menus do not deliver secondary clicks on their items.
 		this.menus = this._register(factory.createInstance(ContextMenuService));
@@ -167,6 +215,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			page.groups = page.groups.filter(id => part.getGroup(id));
 			if (page.groups.length) { this.pages.push(page); }
 		}
+		this.hadSavedWorkspacePages = this.pages.length > 0;
 		const active = part.activeGroup.id;
 		if (!this.pages.length) { this.pages.push({ name: adeBi('Main', '主页'), groups: [], active }); }
 		this.current = this.owner(active) ?? this.pages[0];
@@ -196,6 +245,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		this._register(part.onDidRemoveGroup(group => {
 			const page = this.owner(group.id);
 			if (!page) { return; }
+			if (this.backupReady && !this.restoringFromBackup) {
+				this.userClosedAfterBoot = true;
+			}
 			page.groups = page.groups.filter(id => id !== group.id);
 			if (!page.groups.length) {
 				const idx = this.pages.indexOf(page);
@@ -216,11 +268,20 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		if (this.interrupted) {
 			this._register(this.interrupted.onDidChange(() => this.renderSoon.schedule()));
 		}
+		if (this.lifecycle) {
+			this._register(this.lifecycle.onWillShutdown(() => this.flushProfileBackup()));
+		}
 		this.registerTabContextMenus();
 		this.updateGroups();
 		if (this.pages.length > 1) { this.show(); }
 		this.render();
-		void part.whenRestored.then(() => {
+		this.backupRestorePromise = part.whenRestored.then(async () => {
+			await this.restoreFromProfileBackupIfEmpty();
+			if (this._store.isDisposed) { return; }
+			this.backupReady = true;
+			if (this.pages.length > 1 || this.pages.some(p => this.tabs(p).length > 0)) {
+				this.scheduleProfileBackup();
+			}
 			this.deduplicate.schedule();
 			this.loadSoon.schedule();
 		});
@@ -230,9 +291,24 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const store = new DisposableStore();
 		store.add(group.onDidModelChange(e => {
 			if (e.kind === GroupModelChangeKind.EDITOR_OPEN) { this.deduplicate.schedule(); }
+			if (e.kind === GroupModelChangeKind.EDITOR_CLOSE && this.backupReady && !this.restoringFromBackup) {
+				this.userClosedAfterBoot = true;
+			}
 			if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_CLOSE) { this.renderSoon.schedule(); }
+			if (
+				e.kind === GroupModelChangeKind.EDITOR_OPEN
+				|| e.kind === GroupModelChangeKind.EDITOR_CLOSE
+				|| e.kind === GroupModelChangeKind.EDITOR_STICKY
+				|| e.kind === GroupModelChangeKind.EDITOR_MOVE
+				|| e.kind === GroupModelChangeKind.EDITOR_LABEL
+			) {
+				this.scheduleProfileBackup();
+			}
 		}));
-		store.add(group.onDidActiveEditorChange(() => this.loadSoon.schedule()));
+		store.add(group.onDidActiveEditorChange(() => {
+			this.loadSoon.schedule();
+			this.scheduleProfileBackup();
+		}));
 		store.add(group.onWillDispose(() => store.dispose()));
 	}
 
@@ -248,7 +324,259 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private save(): void {
 		this.updateGroups();
 		this.storage.store(key, this.pages, StorageScope.WORKSPACE, StorageTarget.MACHINE);
+		this.scheduleProfileBackup();
 		this.renderSoon.schedule();
+	}
+
+	private canUseProfileBackup(): boolean {
+		const primaryRaw = this.storage.get(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, StorageScope.PROFILE)?.trim();
+		if (!primaryRaw) {
+			return true;
+		}
+		const currentConfig = this.contextService?.getWorkspace().configuration;
+		if (!currentConfig) {
+			return false;
+		}
+		if (this.uriIdentity) {
+			try {
+				return this.uriIdentity.extUri.isEqual(currentConfig, URI.parse(primaryRaw));
+			} catch {
+				return currentConfig.toString() === primaryRaw;
+			}
+		}
+		return currentConfig.toString() === primaryRaw;
+	}
+
+	private scheduleProfileBackup(): void {
+		if (!this.backupReady || this.restoringFromBackup || this._store.isDisposed) {
+			return;
+		}
+		this.backupSoon.schedule();
+	}
+
+	private buildProfileBackupSnapshot(): IAdeMainPagesBackupV2 {
+		const pages: IPersistedPageBackup[] = this.pages.map(page => {
+			const tabs: IPersistedPageTabBackup[] = [];
+			const seenKeys = new Set<string>();
+			for (const { id, editor } of this.listedTabs(page)) {
+				const group = this.part.getGroup(id);
+				const sticky = Boolean(group?.isSticky?.(editor));
+				const active = group?.activeEditor === editor;
+				const sKey = sessionKey(editor);
+				if (sKey) {
+					if (seenKeys.has(sKey)) {
+						continue;
+					}
+					seenKeys.add(sKey);
+					if (editor instanceof AdePageTab) {
+						tabs.push({
+							kind: 'session',
+							uri: sKey,
+							label: editor.getName() || editor.session.label,
+							engineId: editor.session.engineId,
+							projectUri: editor.session.projectUri.toString(),
+							nativeId: editor.session.nativeId,
+							provisional: editor.session.provisional,
+							sticky,
+							active,
+						});
+					} else {
+						const parsed = URI.parse(sKey);
+						const meta = this.sessions.getSessionMeta?.(parsed);
+						tabs.push({
+							kind: 'session',
+							uri: sKey,
+							label: this.sessions.getSessionTitle?.(parsed) || editor.getName() || meta?.label || sKey,
+							engineId: meta?.engineId || parsed.scheme,
+							projectUri: meta?.projectUri?.toString() || URI.from({ scheme: Schemas.file, path: '/' }).toString(),
+							nativeId: meta?.nativeId,
+							sticky,
+							active,
+						});
+					}
+				} else if (
+					editor.resource
+					&& (editor.resource.scheme === Schemas.file || editor.resource.scheme === 'aexus-ssh' || editor.resource.scheme === Schemas.vscodeRemote)
+				) {
+					const fKey = editor.resource.toString();
+					if (seenKeys.has(fKey)) {
+						continue;
+					}
+					seenKeys.add(fKey);
+					tabs.push({
+						kind: 'file',
+						uri: fKey,
+						label: editor.getName() || basename(editor.resource),
+						sticky,
+						active,
+					});
+				}
+			}
+			return { name: page.name, tabs };
+		});
+		const activePageIndex = Math.max(0, this.pages.indexOf(this.current));
+		return {
+			version: 2,
+			updatedAt: Date.now(),
+			activePageIndex,
+			pages,
+		};
+	}
+
+	private flushProfileBackup(): void {
+		if (!this.backupReady || this.restoringFromBackup || this._store.isDisposed) {
+			return;
+		}
+		if (!this.canUseProfileBackup()) {
+			return;
+		}
+		const snapshot = this.buildProfileBackupSnapshot();
+		const totalTabs = snapshot.pages.reduce((sum, p) => sum + p.tabs.length, 0);
+		if (snapshot.pages.length <= 1 && totalTabs === 0 && !this.userClosedAfterBoot) {
+			const existing = this.storage.getObject<IAdeMainPagesBackupV2>(ADE_MAIN_PAGES_BACKUP_KEY, StorageScope.PROFILE);
+			const existingTabs = Array.isArray(existing?.pages)
+				? existing.pages.reduce((sum, p) => sum + (Array.isArray(p?.tabs) ? p.tabs.length : 0), 0)
+				: 0;
+			if (existing && (existing.pages.length > 1 || existingTabs > 0)) {
+				return;
+			}
+		}
+		this.storage.store(ADE_MAIN_PAGES_BACKUP_KEY, snapshot, StorageScope.PROFILE, StorageTarget.MACHINE);
+	}
+
+	private async restoreFromProfileBackupIfEmpty(): Promise<void> {
+		if (this._store.isDisposed || this.hadSavedWorkspacePages) {
+			return;
+		}
+		if (this.pages.length > 1 || (this.pages[0] && this.tabs(this.pages[0]).length > 0)) {
+			return;
+		}
+		if (!this.canUseProfileBackup()) {
+			return;
+		}
+		const backup = this.storage.getObject<IAdeMainPagesBackupV2>(ADE_MAIN_PAGES_BACKUP_KEY, StorageScope.PROFILE);
+		if (!backup || backup.version !== 2 || !Array.isArray(backup.pages) || backup.pages.length === 0) {
+			return;
+		}
+		const backupTotalTabs = backup.pages.reduce((sum, p) => sum + (Array.isArray(p?.tabs) ? p.tabs.length : 0), 0);
+		if (backup.pages.length <= 1 && backupTotalTabs === 0) {
+			return;
+		}
+
+		this.restoringFromBackup = true;
+		try {
+			const restoredPages: Page[] = [];
+			for (let pageIdx = 0; pageIdx < backup.pages.length; pageIdx++) {
+				const savedPage = backup.pages[pageIdx];
+				const desiredName = (typeof savedPage?.name === 'string' && savedPage.name.trim()) ? savedPage.name.trim() : adeBi('Page', '页面');
+				let page: Page;
+				if (pageIdx === 0 && this.pages[0]) {
+					page = this.pages[0];
+					page.name = desiredName;
+				} else {
+					page = this.create(desiredName, true);
+				}
+				restoredPages.push(page);
+
+				const targetGroup = this.group(page);
+				const savedTabs = Array.isArray(savedPage?.tabs) ? savedPage.tabs : [];
+				let desiredActiveInput: EditorInput | undefined;
+				let desiredActiveSticky = false;
+				for (const savedTab of savedTabs) {
+					if (!savedTab || typeof savedTab.uri !== 'string' || !savedTab.uri.trim()) {
+						continue;
+					}
+					const sticky = Boolean(savedTab.sticky);
+					if (savedTab.kind === 'session') {
+						let resource: URI;
+						let projectUri: URI;
+						try {
+							resource = URI.parse(savedTab.uri);
+							projectUri = savedTab.projectUri ? URI.parse(savedTab.projectUri) : URI.from({ scheme: Schemas.file, path: '/' });
+						} catch {
+							continue;
+						}
+						const tabInput = this.factory.createInstance(AdePageTab, {
+							resource,
+							projectUri,
+							label: savedTab.label || resource.path,
+							engineId: savedTab.engineId || resource.scheme,
+							nativeId: savedTab.nativeId,
+							provisional: savedTab.provisional,
+							hibernated: true,
+						});
+						await targetGroup.openEditor(tabInput, {
+							index: targetGroup.count,
+							pinned: true,
+							sticky,
+							inactive: targetGroup.count > 0,
+							preserveFocus: true,
+							activation: EditorActivation.PRESERVE,
+						});
+						if (sticky) {
+							targetGroup.stickEditor?.(tabInput);
+						}
+						if (savedTab.active) {
+							desiredActiveInput = tabInput;
+							desiredActiveSticky = sticky;
+						}
+					} else if (savedTab.kind === 'file') {
+						try {
+							const fileUri = URI.parse(savedTab.uri);
+							const pane = await this.editors.openEditor({
+								resource: fileUri,
+								options: {
+									index: targetGroup.count,
+									pinned: true,
+									sticky,
+									inactive: targetGroup.count > 0,
+									preserveFocus: true,
+									activation: EditorActivation.PRESERVE,
+								},
+							}, targetGroup);
+							const opened = pane?.input ?? targetGroup.editors.find(e => e.resource?.toString() === fileUri.toString());
+							if (opened && sticky) {
+								targetGroup.stickEditor?.(opened);
+							}
+							if (opened && savedTab.active) {
+								desiredActiveInput = opened;
+								desiredActiveSticky = sticky;
+							}
+						} catch {
+							// Best-effort file recovery: ignore files deleted since backup.
+						}
+					}
+				}
+				if (desiredActiveInput && targetGroup.activeEditor !== desiredActiveInput) {
+					await targetGroup.openEditor(desiredActiveInput, {
+						pinned: true,
+						sticky: desiredActiveSticky,
+						preserveFocus: true,
+						activation: EditorActivation.PRESERVE,
+					});
+				}
+			}
+
+			if (restoredPages.length > 0) {
+				const rawIdx = typeof backup.activePageIndex === 'number' ? backup.activePageIndex : 0;
+				const activeIdx = Math.max(0, Math.min(rawIdx, restoredPages.length - 1));
+				this.current = restoredPages[activeIdx];
+				const activeGroup = this.group(this.current);
+				this.part.activateGroup(activeGroup, true);
+				this.show();
+			}
+			this.save();
+		} finally {
+			this.restoringFromBackup = false;
+		}
+	}
+
+	waitForRestoredForTest(): Promise<void> {
+		return this.backupRestorePromise ?? Promise.resolve();
+	}
+
+	flushProfileBackupForTest(): void {
+		this.flushProfileBackup();
 	}
 
 	private show(): void { this.part.showGroupSet(new Set(this.current.groups)); }

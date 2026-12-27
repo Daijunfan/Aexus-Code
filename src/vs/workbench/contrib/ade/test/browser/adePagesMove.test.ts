@@ -14,11 +14,15 @@ import { CommandsRegistry, ICommandService } from '../../../../../platform/comma
 import { IConfirmation, IDialogService } from '../../../../../platform/dialogs/common/dialogs.js';
 import { EditorActivation } from '../../../../../platform/editor/common/editor.js';
 import { SyncDescriptor } from '../../../../../platform/instantiation/common/descriptors.js';
-import { IStorageService, StorageScope } from '../../../../../platform/storage/common/storage.js';
+import { IStorageService, StorageScope, StorageTarget } from '../../../../../platform/storage/common/storage.js';
+import { IWorkspaceContextService } from '../../../../../platform/workspace/common/workspace.js';
+import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
+import { ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY } from '../../../../browser/actions/workspaceCommands.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { createEditorPart, registerTestEditor, TestEditorInput, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { TestContextService } from '../../../../test/common/workbenchTestServices.js';
 import { IChatService } from '../../../chat/common/chatService/chatService.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
@@ -30,7 +34,7 @@ import { WebviewInput } from '../../../webviewPanel/browser/webviewEditorInput.j
 import { IWebviewWorkbenchService } from '../../../webviewPanel/browser/webviewWorkbenchService.js';
 import '../../browser/adeControl.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
-import { AdePages } from '../../browser/adePages.js';
+import { ADE_MAIN_PAGES_BACKUP_KEY, AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
@@ -491,5 +495,100 @@ suite('AdePages', () => {
 		assert.strictEqual(seen.length, 2);
 		assert.ok(!(await run('list')).some(p => p.name === 'Protected'));
 		assert.ok(pinnedSession.isDisposed() && normalSession.isDisposed());
+	});
+
+	test('persists profile backup v2, guards against blank/secondary clobber, and restores hibernated AdePageTabs on empty boot', async () => {
+		const { inst, adePages, main, addPage, put, run } = await setupPages();
+		await adePages.waitForRestoredForTest();
+		const storage = inst.get(IStorageService);
+
+		const secondGroup = await addPage('Work');
+		await put(main, new SessionInput('Alpha'), true);
+		await put(secondGroup, new SessionInput('Beta'), false);
+		await put(secondGroup, new SessionInput('Gamma'), true);
+		await run('switch', 'Work');
+
+		adePages.flushProfileBackupForTest();
+		const savedBackup = storage.getObject<{
+			version: number;
+			activePageIndex: number;
+			pages: Array<{ name: string; tabs: Array<{ kind: string; uri: string; label: string; sticky: boolean }> }>;
+		}>(ADE_MAIN_PAGES_BACKUP_KEY, StorageScope.PROFILE);
+
+		assert.ok(savedBackup, 'Profile backup should be written');
+		assert.strictEqual(savedBackup.version, 2);
+		assert.strictEqual(savedBackup.activePageIndex, 1);
+		assert.strictEqual(savedBackup.pages.length, 2);
+		assert.strictEqual(savedBackup.pages[0].tabs.length, 1);
+		assert.strictEqual(savedBackup.pages[0].tabs[0].sticky, true);
+		assert.strictEqual(savedBackup.pages[1].name, 'Work');
+		assert.deepStrictEqual(savedBackup.pages[1].tabs.map(t => ({ label: t.label, sticky: t.sticky })), [
+			{ label: 'Gamma', sticky: true },
+			{ label: 'Beta', sticky: false },
+		]);
+
+		// Secondary window with a different workspace configuration must neither restore nor clobber primary backup.
+		const secondaryStore = suiteStore.add(new DisposableStore());
+		const secondaryInst = workbenchInstantiationService(undefined, secondaryStore);
+		const secondaryStorage = secondaryInst.get(IStorageService);
+		const primaryWsUri = URI.file('/appdata/Projects/default/projects.code-workspace');
+		secondaryStorage.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, primaryWsUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+		secondaryStorage.store(ADE_MAIN_PAGES_BACKUP_KEY, savedBackup, StorageScope.PROFILE, StorageTarget.MACHINE);
+		secondaryInst.stub(IWorkspaceContextService, new TestContextService(new Workspace('window-2', [], URI.file('/appdata/Projects/window-2/projects.code-workspace'))));
+		secondaryInst.stub(IAdeSessionsService, { onDidChangeEngines: Event.None, getEngineName: () => 'Agent', getIcon: () => undefined, catalog: async () => [] });
+		secondaryInst.stub(IViewsService, {});
+		secondaryInst.stub(IChatService, {});
+		secondaryInst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		const secondaryPart = await createEditorPart(secondaryInst, secondaryStore);
+		secondaryInst.stub(IEditorGroupsService, secondaryPart);
+		const secondaryPages = secondaryStore.add(secondaryInst.createInstance(AdePages));
+		await secondaryPart.whenRestored;
+		await secondaryPages.waitForRestoredForTest();
+		secondaryPages.flushProfileBackupForTest();
+		assert.strictEqual(secondaryPart.count, 1, 'Secondary window must stay blank and not clone primary backup');
+		assert.deepStrictEqual(secondaryStorage.getObject(ADE_MAIN_PAGES_BACKUP_KEY, StorageScope.PROFILE), savedBackup, 'Secondary window must not clobber primary backup');
+
+		// Primary window booting with wiped workspaceStorage automatically recovers all pages & tabs as lightweight hibernated AdePageTabs.
+		const recoveryStore = suiteStore.add(new DisposableStore());
+		const recoveryInst = workbenchInstantiationService(undefined, recoveryStore);
+		const recoveryStorage = recoveryInst.get(IStorageService);
+		recoveryStorage.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, primaryWsUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+		recoveryStorage.store(ADE_MAIN_PAGES_BACKUP_KEY, savedBackup, StorageScope.PROFILE, StorageTarget.MACHINE);
+		recoveryInst.stub(IWorkspaceContextService, new TestContextService(new Workspace('primary', [], primaryWsUri)));
+		recoveryInst.stub(IAdeSessionsService, { onDidChangeEngines: Event.None, getEngineName: () => 'Agent', getIcon: () => undefined, catalog: async () => [] });
+		recoveryInst.stub(IViewsService, {});
+		recoveryInst.stub(IChatService, {});
+		recoveryInst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		const recoveryPart = await createEditorPart(recoveryInst, recoveryStore);
+		recoveryInst.stub(IEditorGroupsService, recoveryPart);
+		const recoveryPages = recoveryStore.add(recoveryInst.createInstance(AdePages));
+		await recoveryPart.whenRestored;
+		await recoveryPages.waitForRestoredForTest();
+
+		const recoveredList = await recoveryInst.invokeFunction(CommandsRegistry.getCommand('aexus.pages')!.handler, 'list') as unknown as Array<{
+			name: string;
+			active: boolean;
+			tabs: Array<{ title: string; pinned: boolean }>;
+		}>;
+		assert.strictEqual(recoveredList.length, 2);
+		assert.strictEqual(recoveredList[0].active, false);
+		assert.strictEqual(recoveredList[1].name, 'Work');
+		assert.strictEqual(recoveredList[1].active, true);
+		assert.deepStrictEqual(recoveredList[0].tabs.map(t => ({ title: t.title, pinned: t.pinned })), [{ title: 'Alpha', pinned: true }]);
+		assert.deepStrictEqual(recoveredList[1].tabs.map(t => ({ title: t.title, pinned: t.pinned })), [
+			{ title: 'Gamma', pinned: true },
+			{ title: 'Beta', pinned: false },
+		]);
+		// Restored session tabs must be lightweight hibernated AdePageTabs (O(1) RAM).
+		for (const group of recoveryPart.groups) {
+			for (const editor of group.editors) {
+				recoveryStore.add(editor);
+				assert.ok(editor instanceof AdePageTab, 'Restored tab should be AdePageTab');
+				assert.strictEqual((editor as AdePageTab).session.hibernated, true);
+			}
+		}
+		// Workspace storage aexus.mainPages.v1 must now be resynced.
+		const resyncedWorkspacePages = recoveryStorage.getObject<Array<{ name: string }>>('aexus.mainPages.v1', StorageScope.WORKSPACE, []);
+		assert.strictEqual(resyncedWorkspacePages.length, 2);
 	});
 });

@@ -5,7 +5,7 @@
 
 import { ChildProcess, spawn } from 'child_process';
 import { app } from 'electron';
-import { existsSync, promises as fs } from 'fs';
+import { existsSync, promises as fs, watch, FSWatcher } from 'fs';
 import { homedir } from 'os';
 import { raceTimeout, timeout } from '../../../base/common/async.js';
 import { Emitter, Event } from '../../../base/common/event.js';
@@ -15,6 +15,7 @@ import { Promises } from '../../../base/node/pfs.js';
 import { PermissionCategory } from '../../browserView/common/browserPermissions.js';
 import { BrowserViewPresentation, BrowserViewStorageScope } from '../../browserView/common/browserView.js';
 import { IBrowserViewMainService } from '../../browserView/electron-main/browserViewMainService.js';
+import { IConfigurationService } from '../../configuration/common/configuration.js';
 import { IEnvironmentMainService } from '../../environment/electron-main/environmentMainService.js';
 import { ILifecycleMainService } from '../../lifecycle/electron-main/lifecycleMainService.js';
 import { ILogService } from '../../log/common/log.js';
@@ -22,6 +23,8 @@ import { IAexusBotDownloadEvent, IAexusBotMainService, IAexusBotStatus, IAexusBo
 
 const COOKIE = 'aexus_bot_session';
 const REFRESH_MS = 4 * 60 * 60 * 1000;
+const PREFS_WATCH_DEBOUNCE_MS = 100;
+const PERSISTENT_WORK_DAEMON_CONFIG_KEY = 'aexus.ade.persistentWorkDaemon';
 
 function endpoint(port: number): IAexusBotStatus | undefined {
 	// Never forward the control token to a URL supplied by runtime metadata.
@@ -43,8 +46,13 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 	private status: IAexusBotStatus = { state: 'stopped' };
 	private readonly home = resolve(process.env.AEXUS_BOT_HOME || join(homedir(), '.aexus-bot'));
 	private child?: ChildProcess;
+	private ownedPid?: number;
+	private attachedPid?: number;
 	private starting?: Promise<IAexusBotStatus>;
 	private stopping?: Promise<void>;
+	private prefsWatcher?: FSWatcher;
+	private prefsDebounce?: ReturnType<typeof setTimeout>;
+	private lastPrefsTheme?: 'light' | 'dark';
 	private readonly sessions = new WeakSet<Electron.Session>();
 	private readonly downloads = new Set<string>();
 	private readonly views = new Map<string, () => void>();
@@ -54,9 +62,31 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		@IEnvironmentMainService private readonly environment: IEnvironmentMainService,
 		@ILifecycleMainService lifecycleMainService: ILifecycleMainService,
 		@ILogService private readonly logService: ILogService,
+		@IConfigurationService private readonly configurationService: IConfigurationService,
 	) {
 		super();
-		this._register(Event.once(lifecycleMainService.onWillShutdown)(e => e.join('aexusBot', this.shutdown().finally(() => this.dispose()))));
+		this._register(Event.once(lifecycleMainService.onWillShutdown)(e => {
+			if (this.#isPersistentWorkDaemonEnabled()) {
+				e.join('aexusBot', this.detach().finally(() => this.dispose()));
+			} else {
+				e.join('aexusBot', this.shutdown().finally(() => this.dispose()));
+			}
+		}));
+	}
+
+	#isPersistentWorkDaemonEnabled(): boolean {
+		if (process.platform === 'win32') {
+			return false;
+		}
+		if (process.env['AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'] === '1') {
+			return false;
+		}
+		return this.configurationService?.getValue<boolean>(PERSISTENT_WORK_DAEMON_CONFIG_KEY) !== false;
+	}
+
+	override dispose(): void {
+		this.#stopPreferencesWatcher();
+		super.dispose();
 	}
 
 	#update(status: IAexusBotStatus): IAexusBotStatus {
@@ -65,7 +95,70 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		return status;
 	}
 
-	async #findServer(owner?: number): Promise<IAexusBotStatus | undefined> {
+	async #readPreferencesTheme(): Promise<'light' | 'dark' | undefined> {
+		try {
+			const raw = JSON.parse(await fs.readFile(join(this.home, 'preferences.json'), 'utf8')) as Record<string, unknown>;
+			const theme = raw?.shellTheme ?? raw?.theme;
+			return theme === 'light' || theme === 'dark' ? theme : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	#ensurePreferencesWatcher(): void {
+		if (this.prefsWatcher || this.views.size === 0) {
+			return;
+		}
+		void this.#readPreferencesTheme().then(initial => {
+			if (this.lastPrefsTheme === undefined && initial) {
+				this.lastPrefsTheme = initial;
+			}
+		});
+		try {
+			const watcher = watch(this.home, (_eventType, filename) => {
+				if (filename && filename !== 'preferences.json') {
+					return;
+				}
+				if (this.prefsDebounce) {
+					clearTimeout(this.prefsDebounce);
+				}
+				this.prefsDebounce = setTimeout(() => {
+					this.prefsDebounce = undefined;
+					if (this.views.size === 0) {
+						return;
+					}
+					void this.#readPreferencesTheme().then(next => {
+						if (next && next !== this.lastPrefsTheme) {
+							this.lastPrefsTheme = next;
+							this._onDidRequestTheme.fire(next);
+						}
+					});
+				}, PREFS_WATCH_DEBOUNCE_MS);
+				(this.prefsDebounce as unknown as NodeJS.Timeout).unref?.();
+			});
+			watcher.on('error', () => {
+				this.#stopPreferencesWatcher();
+			});
+			watcher.unref?.();
+			this.prefsWatcher = watcher;
+		} catch {
+			// Home directory may not exist yet or platform watch unavailable.
+		}
+	}
+
+	#stopPreferencesWatcher(): void {
+		if (this.prefsDebounce) {
+			clearTimeout(this.prefsDebounce);
+			this.prefsDebounce = undefined;
+		}
+		if (this.prefsWatcher) {
+			try { this.prefsWatcher.close(); } catch { /* ignore */ }
+			this.prefsWatcher = undefined;
+		}
+		this.lastPrefsTheme = undefined;
+	}
+
+	async #findServer(owner?: number): Promise<{ status: IAexusBotStatus; pid: number } | undefined> {
 		try {
 			const { pid, port } = JSON.parse(await fs.readFile(join(this.home, 'web-runtime.json'), 'utf8'));
 			const candidate = endpoint(port);
@@ -75,7 +168,7 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 			process.kill(pid, 0);
 			const health = await fetch(`${candidate.url}/api/health`, { signal: AbortSignal.timeout(500), redirect: 'error' });
 			await health.body?.cancel();
-			return health.status === 200 ? candidate : undefined;
+			return health.status === 200 ? { status: candidate, pid } : undefined;
 		} catch {
 			return undefined;
 		}
@@ -85,7 +178,7 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		if (this.stopping) {
 			return this.stopping.then(() => this.status);
 		}
-		if (this.child && this.status.state === 'ready') {
+		if ((this.child || this.attachedPid) && this.status.state === 'ready') {
 			return Promise.resolve(this.status);
 		}
 		return this.starting ??= this.#start().catch(error => ({ state: 'error' as const, error: error.message }))
@@ -96,7 +189,10 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 	async #start(): Promise<IAexusBotStatus> {
 		const external = await this.#findServer();
 		if (external || this.stopping) {
-			return external ?? this.status;
+			if (external) {
+				this.attachedPid = external.pid;
+			}
+			return external?.status ?? this.status;
 		}
 		this.#update({ state: 'starting' });
 		const { appRoot, isBuilt } = this.environment;
@@ -119,6 +215,7 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 				delete env[name];
 			}
 		}
+		const persistent = this.#isPersistentWorkDaemonEnabled();
 		const logFd = await Promises.open(join(this.home, 'embedded-daemon.log'), 'a', 0o600);
 		let child: ChildProcess;
 		try {
@@ -126,7 +223,10 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 				return this.status;
 			}
 			this.child = child = spawn(process.execPath, [daemon], {
-				cwd: root, windowsHide: true, detached: false, stdio: ['ignore', logFd, logFd, 'ipc'],
+				cwd: persistent ? this.home : root,
+				windowsHide: true,
+				detached: persistent,
+				stdio: persistent ? ['ignore', logFd, logFd] : ['ignore', logFd, logFd, 'ipc'],
 				env: {
 					...env, ELECTRON_RUN_AS_NODE: '1', AEXUS_BOT_WEB: '1', AEXUS_BOT_WEB_HOST: '127.0.0.1',
 					AEXUS_CODE_WINDOW: String(process.pid), AEXUS_CODE_APP_ROOT: appRoot,
@@ -134,6 +234,11 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 					AEXUS_BOT_WEB_PORT: '0', AEXUS_BOT_PACKAGE_ROOT: root, AEXUS_BOT_HOME: this.home
 				}
 			});
+			if (persistent) {
+				child.unref();
+			}
+			this.ownedPid = child.pid;
+			this.attachedPid = child.pid;
 		} finally {
 			// spawn duplicates the descriptors for the child.
 			Promises.close(logFd).catch(error => this.logService.warn('[aexusBot] Failed to close log', error));
@@ -142,16 +247,24 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		let ready: IAexusBotStatus | undefined;
 		let failure: string | undefined;
 		child.on('error', error => { failure = error.message; this.logService.error('[aexusBot]', error); });
-		child.on('message', (message: { type: 'aexus-bot:ready'; port: number } | { type: 'aexus-bot:theme'; theme: unknown }) => {
-			if (message?.type === 'aexus-bot:ready') {
-				ready = endpoint(message.port);
-			} else if (message?.type === 'aexus-bot:theme' && (message.theme === 'light' || message.theme === 'dark')) {
-				this._onDidRequestTheme.fire(message.theme);
-			}
-		});
+		if (!persistent) {
+			child.on('message', (message: { type: 'aexus-bot:ready'; port: number } | { type: 'aexus-bot:theme'; theme: unknown }) => {
+				if (message?.type === 'aexus-bot:ready') {
+					ready = endpoint(message.port);
+				} else if (message?.type === 'aexus-bot:theme' && (message.theme === 'light' || message.theme === 'dark')) {
+					this._onDidRequestTheme.fire(message.theme);
+				}
+			});
+		}
 		child.once('close', code => {
 			if (this.child === child) {
 				this.child = undefined;
+				if (this.ownedPid === child.pid) {
+					this.ownedPid = undefined;
+				}
+				if (this.attachedPid === child.pid) {
+					this.attachedPid = undefined;
+				}
 				failure ??= `Aexus Bot exited (${code}). See embedded-daemon.log.`;
 				if (!this.stopping && this.status.state === 'ready') {
 					this.#update({ state: 'error', error: failure });
@@ -161,9 +274,10 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 
 		const deadline = Date.now() + 30000;
 		while (this.child === child && !this.stopping && Date.now() < deadline) {
-			const candidate = ready ?? await this.#findServer(child.pid);
-			if (candidate && this.child === child) {
-				return candidate;
+			const found = ready ? { status: ready, pid: child.pid ?? 0 } : await this.#findServer(child.pid);
+			if (found && this.child === child) {
+				this.attachedPid = found.pid || child.pid;
+				return found.status;
 			}
 			await timeout(100);
 		}
@@ -178,7 +292,8 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		// A standalone owner may have acquired the lock while we were starting.
 		const owner = await this.#findServer();
 		if (owner) {
-			return owner;
+			this.attachedPid = owner.pid;
+			return owner.status;
 		}
 		if (await Promises.exists(join(this.home, 'runtime.lock'))) {
 			return { state: 'lock-conflict', error: 'Aexus Bot is already running without a reachable web server. Quit it or run agents serve --web, then retry.' };
@@ -267,8 +382,12 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 			contents.removeListener('did-fail-load', failed);
 			contents.removeListener('destroyed', dispose);
 			this.views.delete(browserViewId);
+			if (this.views.size === 0) {
+				this.#stopPreferencesWatcher();
+			}
 		};
 		this.views.set(browserViewId, dispose);
+		this.#ensurePreferencesWatcher();
 		contents.on('did-fail-load', failed);
 		contents.once('destroyed', dispose);
 		return status;
@@ -320,8 +439,57 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 	}
 
 	async restart(): Promise<IAexusBotStatus> {
+		const attached = !this.child && this.attachedPid && this.attachedPid !== process.pid ? this.attachedPid : undefined;
 		await this.shutdown();
+		if (attached) {
+			await this.#stopPid(attached);
+		}
 		return this.ensureStarted();
+	}
+
+	async #isWorkDaemonBusy(origin: string): Promise<boolean> {
+		try {
+			const token = (await fs.readFile(join(this.home, 'control.token'), 'utf8')).trim();
+			if (!token) {
+				return true;
+			}
+			const rpc = async (payload: Record<string, unknown>): Promise<unknown[]> => {
+				const res = await fetch(`${origin}/api/rpc`, {
+					method: 'POST',
+					signal: AbortSignal.timeout(2000),
+					redirect: 'error',
+					headers: {
+						Authorization: `Bearer ${token}`,
+						'Content-Type': 'application/json',
+						Origin: origin,
+					},
+					body: JSON.stringify(payload),
+				});
+				if (!res.ok) {
+					await res.body?.cancel();
+					throw new Error(`Work RPC HTTP ${res.status}`);
+				}
+				const json = await res.json() as { ok?: unknown; data?: unknown };
+				if (json?.ok !== true || !Array.isArray(json.data)) {
+					throw new Error('Invalid Work RPC response');
+				}
+				return json.data;
+			};
+			const [sessions, bots] = await Promise.all([
+				rpc({ cmd: 'session.list', args: { live: true } }),
+				rpc({ cmd: 'bot.list' }),
+			]);
+			const hasBusySession = sessions.some(s => Boolean(s && typeof s === 'object' && (s as { busy?: unknown }).busy));
+			const hasBusyBot = bots.some(g => {
+				const bot = g && typeof g === 'object' ? (g as { bot?: { liveState?: unknown } }).bot : undefined;
+				const state = typeof bot?.liveState === 'string' ? bot.liveState : 'idle';
+				return state !== 'idle';
+			});
+			return hasBusySession || hasBusyBot;
+		} catch {
+			// Fail safe: never tear down a daemon whose live busy state cannot be verified.
+			return true;
+		}
 	}
 
 	async hibernateIfIdle(): Promise<boolean> {
@@ -329,27 +497,8 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 			return false;
 		}
 		const origin = this.status.url;
-		if (origin) {
-			try {
-				const res = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(1000), redirect: 'error' });
-				if (res.ok) {
-					const body = await res.json().catch(() => undefined) as Record<string, unknown> | undefined;
-					if (body && typeof body === 'object') {
-						const busy = body.busy === true
-							|| (typeof body.activeRuns === 'number' && body.activeRuns > 0)
-							|| (typeof body.activeTurns === 'number' && body.activeTurns > 0)
-							|| (typeof body.running === 'number' && body.running > 0)
-							|| (typeof body.activeSchedules === 'number' && body.activeSchedules > 0);
-						if (busy) {
-							return false;
-						}
-					}
-				} else {
-					await res.body?.cancel();
-				}
-			} catch {
-				// Proceed with idle teardown if health probe fails while 0 views are attached.
-			}
+		if (!origin || await this.#isWorkDaemonBusy(origin)) {
+			return false;
 		}
 		if (this.views.size > 0 || !this.child || this.starting || this.stopping) {
 			return false;
@@ -358,9 +507,39 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 		return true;
 	}
 
+	async #stopPid(pid: number): Promise<void> {
+		if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+			return;
+		}
+		const isAlive = () => {
+			try {
+				process.kill(pid, 0);
+				return true;
+			} catch (err) {
+				return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+			}
+		};
+		if (!isAlive()) {
+			return;
+		}
+		try { process.kill(pid, 'SIGTERM'); } catch { return; }
+		const deadline = Date.now() + 2500;
+		while (isAlive() && Date.now() < deadline) {
+			await timeout(50);
+		}
+		if (isAlive()) {
+			try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+		}
+	}
+
 	async #stopChild(): Promise<void> {
 		const child = this.child;
+		const ownedPid = this.ownedPid;
 		if (!child) {
+			if (ownedPid) {
+				this.ownedPid = undefined;
+				await this.#stopPid(ownedPid);
+			}
 			return;
 		}
 		const closed = new Promise<boolean>(resolve => child.once('close', () => resolve(true)));
@@ -375,13 +554,28 @@ export class AexusBotMainService extends Disposable implements IAexusBotMainServ
 				child.kill('SIGKILL');
 			}
 		}
+		this.ownedPid = undefined;
+	}
+
+	detach(): Promise<void> {
+		for (const dispose of [...this.views.values()]) {
+			dispose();
+		}
+		this.#stopPreferencesWatcher();
+		this.child = undefined;
+		this.ownedPid = undefined;
+		this.attachedPid = undefined;
+		this.#update({ state: 'stopped' });
+		return Promise.resolve();
 	}
 
 	shutdown(): Promise<void> {
-		for (const dispose of this.views.values()) {
+		for (const dispose of [...this.views.values()]) {
 			dispose();
 		}
+		this.#stopPreferencesWatcher();
 		return this.stopping ??= Promise.all([this.#stopChild(), this.starting]).then(() => {
+			this.attachedPid = undefined;
 			this.#update({ state: 'stopped' });
 		}).finally(() => this.stopping = undefined);
 	}

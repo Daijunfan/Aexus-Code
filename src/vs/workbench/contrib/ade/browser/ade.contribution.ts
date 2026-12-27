@@ -54,8 +54,10 @@ import { InstantiationType, registerSingleton } from '../../../../platform/insta
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
+import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
+import { rememberPrimaryProjectsWorkspaceIfManaged } from '../../../browser/actions/workspaceCommands.js';
 import { IHostService } from '../../../services/host/browser/host.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
@@ -305,8 +307,11 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 		@ICommandService commands: ICommandService,
 		@INotificationService notifications: INotificationService,
 		@IProjectNavigationService navigation: IProjectNavigationService,
+		@IStorageService storageService: IStorageService,
+		@IHostService hostService: IHostService,
 	) {
 		super();
+		rememberPrimaryProjectsWorkspaceIfManaged(contextService.getWorkspace().configuration, environmentService, storageService, uriIdentity);
 		setAdeDisplayLanguageOverride(configurationService.getValue<string>(ADE_DISPLAY_LANGUAGE_CONFIG_KEY));
 		this._register(configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(ADE_DISPLAY_LANGUAGE_CONFIG_KEY)) {
@@ -350,7 +355,7 @@ class AdeEditorContribution extends Disposable implements IWorkbenchContribution
 		}));
 		projects.ensureCatalogPersisted?.();
 		const sync = this._register(new RunOnceScheduler(() => {
-			void reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity })
+			void reconcileIdeWorkspaceWithCatalog({ projects, contextService, workspaceEditing, environmentService, fileService, uriIdentity, storageService, hostService })
 				.catch(error => notifications.error(error));
 		}, 80));
 		// Only catalog mutations change workspace membership. Focus, selection,
@@ -517,6 +522,18 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			default: true,
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adePersistentAntigravityHubDesc', "Run the local Antigravity hub as a detached background daemon so active Antigravity conversations, subagents, and timers survive Aexus Code hot updates and restarts without interruption."),
+		},
+		'aexus.ade.persistentWorkDaemon': {
+			type: 'boolean',
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adePersistentWorkDaemonDesc', "Run the embedded Work (aexus-bot) daemon as a detached background process so active Work turns and schedules survive Aexus Code exits, upgrades, and restarts without interruption."),
+		},
+		'aexus.ade.persistentCodexDaemon': {
+			type: 'boolean',
+			default: true,
+			scope: ConfigurationScope.APPLICATION,
+			description: localize('adePersistentCodexDaemonDesc', "Run the local Codex app-server as a detached persistent Unix-socket daemon so running local Codex sessions and subagents survive Aexus Code exits, upgrades, and restarts without interruption."),
 		},
 		'aexus.ade.autoAcceptAntigravityEdits': {
 			type: 'boolean',

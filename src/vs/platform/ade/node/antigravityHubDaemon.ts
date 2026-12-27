@@ -719,6 +719,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 	constructor(
 		@ILogService private readonly _logService: ILogService,
 		private readonly _stateDirOverride?: string,
+		private readonly _daemonDiscoveryDirOverride?: string,
 	) { }
 
 	dispose(): void {
@@ -876,6 +877,20 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		return this._stateDirOverride || envDir || path.join(os.homedir(), '.local', 'state', 'aexus-code');
 	}
 
+	private _getDaemonDiscoveryDir(): string {
+		if (this._daemonDiscoveryDirOverride) {
+			return this._daemonDiscoveryDirOverride;
+		}
+		const envDir = process.env['AEXUS_ANTIGRAVITY_DAEMON_DIR']?.trim();
+		if (envDir) {
+			return envDir;
+		}
+		if (this._stateDirOverride) {
+			return path.join(this._stateDirOverride, 'daemon');
+		}
+		return path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+	}
+
 	private _getStateFilePath(): string {
 		return path.join(this._getStateDir(), 'antigravity-hub.json');
 	}
@@ -1023,6 +1038,13 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			}
 		}
 
+		// 2.5. Discover and adopt an already-running compatible peer Antigravity hub before spawning a duplicate daemon.
+		const adoptedPeer = await this._discoverAdoptablePeerHub(Boolean(lsBinaryPath), lsBinaryPath, avoidReclaimingPort);
+		if (adoptedPeer) {
+			this._recordActiveState(adoptedPeer.state, adoptedPeer.csrfToken);
+			return adoptedPeer.state;
+		}
+
 		// 3. Spawn a new detached hub: prefer Antigravity's language_server --enable_sidecars, falling back to agy --hub.
 		const targetReclaimPort = reclaimCandidatePort ?? preferredPort;
 		const canReclaimPort = targetReclaimPort && targetReclaimPort !== avoidReclaimingPort && await isLoopbackPortFree(targetReclaimPort)
@@ -1064,12 +1086,16 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		try {
 			const raw = await fs.readFile(statePath, 'utf8');
 			const parsed = JSON.parse(raw) as Partial<IPersistedAntigravityHubState>;
+			const hasValidBootstrapOrAdoptedCsrf = typeof parsed.bootstrapToken === 'string' && (
+				parsed.bootstrapToken.length > 0
+				|| (parsed.backend === 'language_server' && typeof parsed.csrfToken === 'string' && parsed.csrfToken.length > 0)
+			);
 			if (
 				typeof parsed.pid !== 'number' ||
 				typeof parsed.port !== 'number' ||
 				typeof parsed.serverUrl !== 'string' ||
 				typeof parsed.bootstrapToken !== 'string' ||
-				!parsed.bootstrapToken ||
+				!hasValidBootstrapOrAdoptedCsrf ||
 				parsed.serverUrl !== `http://127.0.0.1:${parsed.port}`
 			) {
 				return undefined;
@@ -1347,9 +1373,121 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		return { state, csrfToken };
 	}
 
+	private async _discoverAdoptablePeerHub(
+		requireSidecars: boolean,
+		lsBinaryPath?: string,
+		avoidPort?: number,
+	): Promise<{ state: IAntigravityHubState; csrfToken?: string } | undefined> {
+		const daemonDir = this._getDaemonDiscoveryDir();
+		let entries: string[];
+		try {
+			entries = await fs.readdir(daemonDir);
+		} catch {
+			return undefined;
+		}
+
+		const candidates: Array<{ filePath: string; filenamePort: number; mtimeMs: number }> = [];
+		for (const entry of entries) {
+			const match = /^hub_(\d+)\.json$/.exec(entry);
+			if (!match) {
+				continue;
+			}
+			const filenamePort = Number(match[1]);
+			if (!Number.isInteger(filenamePort) || filenamePort <= 0 || filenamePort > 65535) {
+				continue;
+			}
+			const filePath = path.join(daemonDir, entry);
+			try {
+				const stat = await fs.stat(filePath);
+				candidates.push({ filePath, filenamePort, mtimeMs: stat.mtimeMs });
+			} catch {
+				// Ignore disappeared discovery files.
+			}
+		}
+
+		// Prefer the most recently updated peer hub file first.
+		candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+		for (const candidate of candidates) {
+			let parsed: { pid?: unknown; httpPort?: unknown; port?: unknown; csrfToken?: unknown; csrf_token?: unknown };
+			try {
+				parsed = JSON.parse(await fs.readFile(candidate.filePath, 'utf8')) as {
+					pid?: unknown;
+					httpPort?: unknown;
+					port?: unknown;
+					csrfToken?: unknown;
+					csrf_token?: unknown;
+				};
+			} catch {
+				continue;
+			}
+
+			const pid = typeof parsed.pid === 'number' ? parsed.pid : 0;
+			const port = typeof parsed.httpPort === 'number'
+				? parsed.httpPort
+				: typeof parsed.port === 'number'
+					? parsed.port
+					: candidate.filenamePort;
+			if (!Number.isInteger(port) || port <= 0 || port > 65535 || port === avoidPort) {
+				continue;
+			}
+			if (!isProcessAlive(pid)) {
+				continue;
+			}
+			if (!await probeLoopbackHttp(port, 800)) {
+				continue;
+			}
+
+			const rawCsrf = typeof parsed.csrfToken === 'string'
+				? parsed.csrfToken
+				: typeof parsed.csrf_token === 'string'
+					? parsed.csrf_token
+					: undefined;
+			const csrfToken = rawCsrf || await readHubCsrfToken(port, HEALTH_TIMEOUT_MS);
+			const authOk = await probeHubHasValidAuth(port, 2000, csrfToken);
+			if (authOk === false) {
+				this._logService.info(`[AntigravityHubDaemon] Skipping unauthenticated peer hub at http://127.0.0.1:${port} (pid ${pid}); leaving peer untouched.`);
+				continue;
+			}
+
+			const cfg = await probeHubServerConfiguration(port, csrfToken, 2000);
+			const sidecarsEnabled = cfg?.sidecarsEnabled;
+			if (requireSidecars && sidecarsEnabled !== true) {
+				this._logService.info(`[AntigravityHubDaemon] Skipping legacy sidecar-less peer hub at http://127.0.0.1:${port} (pid ${pid}, sidecars=${String(sidecarsEnabled ?? 'unknown')}); leaving standalone peer untouched.`);
+				continue;
+			}
+
+			const serverUrl = `http://127.0.0.1:${port}`;
+			const mintedToken = await mintHubBootstrapToken(port, serverUrl, csrfToken, 2000);
+			const backend: AntigravityHubBackend = sidecarsEnabled === true ? 'language_server' : 'agy';
+			const state: IAntigravityHubState = {
+				pid,
+				port,
+				serverUrl,
+				bootstrapToken: mintedToken ?? '',
+				binaryPath: lsBinaryPath ?? '',
+				startedAt: Math.round(candidate.mtimeMs) || Date.now(),
+				backend,
+				sidecarsEnabled: sidecarsEnabled ?? false,
+			};
+
+			try {
+				await fs.mkdir(this._getStateDir(), { recursive: true, mode: 0o700 });
+				await this._persistState({ ...state, csrfToken });
+			} catch (err) {
+				this._logService.warn(`[AntigravityHubDaemon] Failed to persist adopted peer hub state: ${err instanceof Error ? err.message : String(err)}`);
+			}
+
+			this._logService.info(`[AntigravityHubDaemon] Adopted healthy peer Antigravity hub at ${state.serverUrl} (pid ${state.pid}, backend=${backend}, sidecars=${String(state.sidecarsEnabled)}).`);
+			return { state, csrfToken };
+		}
+
+		return undefined;
+	}
+
 	private async _logPeerHubInstances(ownPort: number, ownPid: number): Promise<void> {
 		try {
-			const daemonDir = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+			const daemonDir = this._getDaemonDiscoveryDir();
 			const entries = await fs.readdir(daemonDir);
 			const livePeers: string[] = [];
 			for (const entry of entries) {

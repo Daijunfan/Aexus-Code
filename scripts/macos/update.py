@@ -43,13 +43,66 @@ def verify(app):
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', app], check=True)
 
 
-def processes():
-    # Only consider the installed bundle. Source and acceptance windows can coexist.
-    rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,comm='], text=True)
-    entries = [parts for row in rows.splitlines() if len(parts := row.split(None, 2)) == 3]
+DETACHED_NODE_HELPER_MARKERS = (
+    'aexus-bot/out/main/daemon.js',
+    'codex-proxy.cjs',
+    'engineProcess.js',
+)
+
+
+def work_runtime_pid():
+    home = Path(os.environ.get('AEXUS_BOT_HOME') or Path.home() / '.aexus-bot')
+    try:
+        runtime = json.loads((home / 'web-runtime.json').read_text())
+        pid = runtime.get('pid')
+        if type(pid) is int and pid > 1:
+            os.kill(pid, 0)
+            return str(pid)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def codex_daemon_pid():
+    state_dir = Path(os.environ.get('AEXUS_CODEX_DAEMON_STATE_DIR') or Path.home() / '.local/state/aexus-code/codex-daemon')
+    try:
+        meta = json.loads((state_dir / 'daemon.json').read_text())
+        pid = meta.get('pid')
+        if type(pid) is int and pid > 1:
+            os.kill(pid, 0)
+            return str(pid)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def is_detached_session_leader(pid):
+    try:
+        pgid = subprocess.check_output(['/bin/ps', '-o', 'pgid=', '-p', str(pid)], text=True).strip()
+        return bool(pgid) and pgid == str(pid)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return False
+
+
+def parse_bundle_processes(ps_output, bundle_exec, run_dir, excluded_pids=None):
+    excluded = set(excluded_pids or ())
+    entries = []
+    for row in ps_output.splitlines():
+        parts = row.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        entries.append((parts[0], parts[1], parts[2]))
     parents = {pid: parent for pid, parent, _ in entries}
-    bundle_exec = str(TARGET / 'Contents/MacOS/Aexus Code')
-    bundle_pids = {pid for pid, _, cmd in entries if cmd == bundle_exec}
+    bundle_prefix = bundle_exec + ' '
+    bundle_pids = set()
+    for pid, _, args in entries:
+        if pid in excluded:
+            continue
+        if args != bundle_exec and not args.startswith(bundle_prefix):
+            continue
+        if any(marker in args for marker in DETACHED_NODE_HELPER_MARKERS):
+            continue
+        bundle_pids.add(pid)
 
     def has_bundle_ancestor(pid):
         cur = parents.get(pid)
@@ -61,12 +114,27 @@ def processes():
             cur = parents.get(cur)
         return False
 
-    # Exclude child/descendant ELECTRON_RUN_AS_NODE processes (e.g. embedded aexus-bot daemon
-    # or CLI helpers spawned via process.execPath) so only root Electron main instances count.
+    # Exclude child/descendant ELECTRON_RUN_AS_NODE processes (e.g. embedded aexus-bot daemon,
+    # codex-proxy.cjs, engineProcess.js, or CLI helpers) so only root Electron main instances count.
     main = {pid for pid in bundle_pids if not has_bundle_ancestor(pid)}
     windows = {pid for pid, parent, _ in entries if parent in main
-               and (Path.home() / '.aexus-code/run' / (pid + '.sock')).is_socket()}
+               and (run_dir / (pid + '.sock')).is_socket()}
     return main, sorted(windows)
+
+
+def processes():
+    # Only consider the installed bundle. Source and acceptance windows can coexist.
+    rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,args='], text=True)
+    excluded = set()
+    work_pid = work_runtime_pid()
+    if work_pid:
+        excluded.add(work_pid)
+    return parse_bundle_processes(
+        rows,
+        str(TARGET / 'Contents/MacOS/Aexus Code'),
+        Path.home() / '.aexus-code/run',
+        excluded_pids=excluded,
+    )
 
 
 def cli(window, *args):
@@ -96,11 +164,16 @@ def snapshot(windows):
 
 def workspace_ext_host_commands(main_pids, window_pids):
     """Return command lines of descendant processes of main_pids, excluding the workspace-independent
-    aexus-agents extension host subtrees (whose own active turns are reported via external=False)
-    and the detached persistent Antigravity Hub daemon (pgid == pid, direct child of main before exit)."""
+    aexus-agents extension host subtrees (whose own active turns are reported via external=False),
+    detached persistent daemons (Antigravity Hub, Codex WS-over-Unix app-server, detached Work),
+    and stateless codex-proxy.cjs bridges."""
     rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,args='], text=True)
+    return filter_workspace_ext_host_commands(rows, main_pids, window_pids, codex_pid=codex_daemon_pid())
+
+
+def filter_workspace_ext_host_commands(ps_output, main_pids, window_pids, codex_pid=None):
     children = {}
-    for row in rows.splitlines():
+    for row in ps_output.splitlines():
         parts = row.strip().split(None, 3)
         if len(parts) < 4:
             continue
@@ -115,13 +188,16 @@ def workspace_ext_host_commands(main_pids, window_pids):
         for pid, pgid, args in children.get(parent, ()):
             if pid in seen or pid in excluded:
                 continue
-            # Persistent AntigravityHubDaemon (language_server --standalone / --subclient_type hub
-            # or legacy agy --hub) is spawned directly by Electron main with detached: true
-            # (setsid => pgid == pid) and stdio: 'ignore'. Its ppid remains main's PID until main
-            # exits, at which point macOS reparents it to PID 1 and it (along with its detached
-            # sidecar subtree) continues serving all Antigravity turns uninterrupted across the
-            # app restart.
+            # Detached persistent AntigravityHubDaemon (setsid => pgid == pid) survives app restart.
             if parent in main_pids and pgid == pid and pgid != parent and IN_APP_ENGINE_PATTERNS['antigravity'].search(args):
+                continue
+            # Detached persistent codex app-server (--listen unix:// or matching daemon.json pid)
+            # and stateless codex-proxy.cjs client bridges survive app restart uninterrupted.
+            if codex_pid and pid == str(codex_pid):
+                continue
+            if pgid == pid and pgid != parent and IN_APP_ENGINE_PATTERNS['codex'].search(args) and '--listen' in args and 'unix://' in args:
+                continue
+            if 'codex-proxy.cjs' in args:
                 continue
             seen.add(pid)
             commands.append(args)
@@ -137,6 +213,19 @@ def running_app_supports_detached_quit():
         return b'isPersistentAntigravityHubActive' in wb.read_bytes()
     except OSError:
         return False
+
+
+def running_app_supports_detached_work():
+    """Return True if the currently installed app spawns Work (aexus-bot) as a detached daemon."""
+    main_js = TARGET / 'Contents/Resources/app/out/main.js'
+    wb_js = TARGET / 'Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js'
+    for candidate, marker in ((main_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'), (wb_js, b'persistentWorkDaemon')):
+        try:
+            if marker in candidate.read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 OVERRIDABLE_BLOCKER_PREFIXES = (
@@ -263,21 +352,25 @@ def classify_active_sessions(active_sessions, host_commands, allow_detached_anti
     return sorted(blocking), interrupted, surviving
 
 
-def work_blockers():
+def work_status():
     # Work persists composer drafts itself. Only the daemon knows its live turns.
     home = Path(os.environ.get('AEXUS_BOT_HOME') or Path.home() / '.aexus-bot')
     try:
         try:
             runtime = json.loads((home / 'web-runtime.json').read_text())
         except FileNotFoundError:
-            return []
+            return [], 0
         pid, port = runtime['pid'], runtime['port']
         if type(pid) is not int or pid <= 0 or type(port) is not int or not 0 < port <= 65535:
             raise ValueError('Invalid Work runtime')
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return []  # Stale metadata after an unclean exit.
+            return [], 0  # Stale metadata after an unclean exit.
+
+        # Detached session-leader Work daemon survives app restart uninterrupted.
+        if running_app_supports_detached_work() and is_detached_session_leader(pid):
+            return [], 1
 
         # Never send the token through a proxy, redirect or runtime-supplied URL.
         token = (home / 'control.token').read_text().strip()
@@ -298,10 +391,15 @@ def work_blockers():
         sessions = rpc({'cmd': 'session.list', 'args': {'live': True}})
         bots = rpc({'cmd': 'bot.list'})
         if any(s['busy'] for s in sessions) or any(group['bot'].get('liveState', 'idle') != 'idle' for group in bots):
-            return ['work-view-active']
-        return []
+            return ['work-view-active'], 0
+        return [], 0
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return ['work-view-unavailable']  # Retry before quitting a possibly busy daemon.
+        return ['work-view-unavailable'], 0  # Retry before quitting a possibly busy daemon.
+
+
+def work_blockers():
+    reasons, _ = work_status()
+    return reasons
 
 
 def window_blockers(main_pids, windows):
@@ -339,7 +437,9 @@ def window_blockers(main_pids, windows):
             reasons.update(str(item) for item in blockers)
         else:
             reasons.add('unknown-blocker-state')
-    reasons.update(work_blockers())
+    w_blockers, w_surviving = work_status()
+    reasons.update(w_blockers)
+    surviving_count += w_surviving
     return sorted(reasons), surviving_count, interrupted
 
 
@@ -450,6 +550,45 @@ def exchange(source):
         raise OSError(code, os.strerror(code))
 
 
+def recover_pages_from_snapshot(window, expected_pages):
+    """Best-effort recovery of pages and session tabs from pages.json if a legacy upgrade
+    rotated workspace storage and booted with an empty Main page."""
+    if not expected_pages or not isinstance(expected_pages, list):
+        return False
+    entry = expected_pages[0]
+    layout = entry.get('pages') if isinstance(entry, dict) else None
+    if not layout or not isinstance(layout, list):
+        return False
+    existing_pages = cli(window, 'page', 'list') or []
+    existing_names = {p.get('name') for p in existing_pages if isinstance(p, dict)}
+    ordered_names = []
+    active_name = None
+    for page in layout:
+        name = str(page.get('name') or '').strip()
+        if not name:
+            continue
+        ordered_names.append(name)
+        if page.get('active'):
+            active_name = name
+        if name not in existing_names:
+            cli(window, 'page', 'new', '--background', name)
+            existing_names.add(name)
+        sessions = [s for s in (page.get('sessions') or []) if isinstance(s, str) and s.startswith('aexus-')]
+        if sessions:
+            cli(window, 'page', 'move', name, *sessions, '--create', '--background')
+    if len(ordered_names) > 1:
+        cli(window, 'page', 'order', *ordered_names)
+    if active_name:
+        cli(window, 'page', 'switch', active_name)
+    selected = entry.get('selected')
+    if isinstance(selected, str) and selected.startswith('aexus-'):
+        try:
+            cli(window, 'session', 'open', selected, 'main')
+        except (subprocess.SubprocessError, ValueError, KeyError):
+            pass
+    return True
+
+
 def install(source, allow_interrupt=False):
     verify(source)
     existing = TARGET.exists()
@@ -484,15 +623,26 @@ def install(source, allow_interrupt=False):
     subprocess.run([REGISTER, '-f', TARGET], check=False)
     if pages:
         reopen()
-        for _ in range(60):
+        recovered = False
+        for attempt in range(60):
             time.sleep(1)
+            wins = processes()[1]
+            if not wins:
+                continue
             try:
-                actual = snapshot(processes()[1])
+                actual = snapshot(wins)
             except (subprocess.SubprocessError, ValueError, KeyError):
                 continue
             if actual == pages:
                 print('Restored pages and session IDs verified.', flush=True)
                 break
+            if attempt >= 20 and not recovered and len(wins) == 1:
+                recovered = True
+                print('Page snapshot mismatch after relaunch; attempting automatic recovery from pages.json.', flush=True)
+                try:
+                    recover_pages_from_snapshot(wins[0], pages)
+                except (subprocess.SubprocessError, ValueError, KeyError):
+                    pass
         else:
             raise RuntimeError(f'Restore mismatch. See {STATE / "pages.json"}')
     if existing:

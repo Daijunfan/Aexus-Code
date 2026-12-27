@@ -101,7 +101,7 @@ else
 	codesign --force --deep --sign - "$source_app"
 fi
 
-python3 scripts/macos/update.py "$source_app" "${UPDATE_ARGS[@]}"
+python3 scripts/macos/update.py "$source_app" ${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"}
 
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 for duplicate_app in "$source_app" "$PWD/.build/electron/Aexus Code.app"; do

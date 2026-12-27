@@ -288,6 +288,75 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
             self.assertEqual(killed, [(10878, signal.SIGTERM)])
             self.assertTrue((state_dir / 'interrupted-sessions.json').is_file())
 
+    def test_parse_bundle_processes_excludes_detached_work_and_helper_scripts(self):
+        bundle = '/Applications/Aexus Code.app/Contents/MacOS/Aexus Code'
+        ps_out = '\n'.join([
+            f'  100     1 {bundle}',
+            f'  101   100 {bundle} --type=renderer',
+            f'  200     1 {bundle} /Applications/Aexus Code.app/Contents/Resources/app/resources/aexus-bot/out/main/daemon.js',
+            f'  201     1 {bundle} /Applications/Aexus Code.app/Contents/Resources/app/extensions/aexus-agents/bin/codex-proxy.cjs app-server',
+            f'  202     1 {bundle} /Applications/Aexus Code.app/Contents/Resources/app/extensions/aexus-agents/dist/engineProcess.js',
+            f'  203     1 {bundle} --some-custom-work-pid',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            main, windows = update.parse_bundle_processes(ps_out, bundle, Path(tmp), excluded_pids={'203'})
+            self.assertEqual(main, {'100'})
+            self.assertEqual(windows, [])
+
+    def test_workspace_ext_host_commands_excludes_detached_codex_daemon_and_proxy(self):
+        ps_out = '\n'.join([
+            '100 1 100 /Applications/Aexus Code.app/Contents/MacOS/Aexus Code',
+            '110 100 110 /Users/djf/.aexus-code/extensions/openai.chatgpt-26/bin/macos-aarch64/codex app-server --listen unix:///tmp/codex.sock --ws-auth capability-token',
+            '111 100 100 /Applications/Aexus Code.app/Contents/MacOS/Aexus Code /path/to/codex-proxy.cjs app-server',
+            '112 100 100 /Users/djf/.aexus-code/extensions/openai.chatgpt-26/bin/macos-aarch64/codex app-server',
+        ])
+        cmds = update.filter_workspace_ext_host_commands(ps_out, {'100'}, [], codex_pid='110')
+        # Only legacy direct in-app codex app-server (pid 112) remains in host_commands
+        self.assertEqual(len(cmds), 1)
+        self.assertNotIn('--listen', cmds[0])
+        self.assertNotIn('codex-proxy.cjs', cmds[0])
+
+    def test_work_status_treats_detached_session_leader_as_surviving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / 'web-runtime.json').write_text(json.dumps({'pid': os.getpid(), 'port': 41234}))
+            with mock.patch.dict(os.environ, {'AEXUS_BOT_HOME': str(home)}), \
+                 mock.patch.object(update, 'running_app_supports_detached_work', return_value=True), \
+                 mock.patch.object(update, 'is_detached_session_leader', return_value=True):
+                reasons, surviving = update.work_status()
+            self.assertEqual(reasons, [])
+            self.assertEqual(surviving, 1)
+
+    def test_recover_pages_from_snapshot_rebuilds_pages_and_order(self):
+        calls = []
+
+        def fake_cli(win, *args):
+            calls.append((win, args))
+            if args == ('page', 'list'):
+                return [{'name': 'Main', 'active': True, 'tabs': []}]
+            return None
+
+        expected = [{
+            'pages': [
+                {'name': 'Work', 'active': False, 'sessions': ['aexus-claude:/w1']},
+                {'name': 'Product-Private', 'active': True, 'sessions': ['aexus-codex:/c1', 'aexus-antigravity:/a1']},
+            ],
+            'selected': 'aexus-antigravity:/a1',
+        }]
+        with mock.patch.object(update, 'cli', side_effect=fake_cli):
+            ok = update.recover_pages_from_snapshot('999', expected)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [
+            ('999', ('page', 'list')),
+            ('999', ('page', 'new', '--background', 'Work')),
+            ('999', ('page', 'move', 'Work', 'aexus-claude:/w1', '--create', '--background')),
+            ('999', ('page', 'new', '--background', 'Product-Private')),
+            ('999', ('page', 'move', 'Product-Private', 'aexus-codex:/c1', 'aexus-antigravity:/a1', '--create', '--background')),
+            ('999', ('page', 'order', 'Work', 'Product-Private')),
+            ('999', ('page', 'switch', 'Product-Private')),
+            ('999', ('session', 'open', 'aexus-antigravity:/a1', 'main')),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()
