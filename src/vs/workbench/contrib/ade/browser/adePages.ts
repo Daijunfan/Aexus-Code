@@ -165,7 +165,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private creating = false;
 	private closingPage = false;
 	private readonly renderSoon = this._register(new RunOnceScheduler(() => this.render(), 0));
-	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 30));
+	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 120));
 	private readonly backupSoon = this._register(new RunOnceScheduler(() => this.flushProfileBackup(), PROFILE_BACKUP_DEBOUNCE_MS));
 	private readonly categories = new Sequencer();
 	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
@@ -268,6 +268,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		if (this.interrupted) {
 			this._register(this.interrupted.onDidChange(() => this.renderSoon.schedule()));
 		}
+		if (this.sessions.onDidChangeSessionTitle) {
+			this._register(this.sessions.onDidChangeSessionTitle(() => this.deduplicate.schedule()));
+		}
 		if (this.lifecycle) {
 			this._register(this.lifecycle.onWillShutdown(() => this.flushProfileBackup()));
 		}
@@ -290,7 +293,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private watch(group: IEditorGroup): void {
 		const store = new DisposableStore();
 		store.add(group.onDidModelChange(e => {
-			if (e.kind === GroupModelChangeKind.EDITOR_OPEN) { this.deduplicate.schedule(); }
+			if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_LABEL) {
+				this.deduplicate.schedule();
+			}
 			if (e.kind === GroupModelChangeKind.EDITOR_CLOSE && this.backupReady && !this.restoringFromBackup) {
 				this.userClosedAfterBoot = true;
 			}

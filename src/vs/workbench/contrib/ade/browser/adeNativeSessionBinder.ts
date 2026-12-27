@@ -23,7 +23,7 @@ const CODEX_LOCAL_ROUTE_UUID_RE = /\/local\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}
 const CODEX_CHUNK_INSPECT_MAX_BYTES = 16_384;
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
-const PASSIVE_STREAMING_STALE_MS = 10 * 60 * 1000;
+const PASSIVE_STREAMING_STALE_MS = 3 * 60 * 1000;
 const TITLE_RETRY_DELAY_MS = 5_000;
 
 export function isCodexSingleThreadMethod(method: string): boolean {

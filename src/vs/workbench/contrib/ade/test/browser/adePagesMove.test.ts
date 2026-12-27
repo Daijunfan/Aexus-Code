@@ -5,7 +5,8 @@
 
 import assert from 'assert';
 import sinon from 'sinon';
-import { Event } from '../../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../../base/common/event.js';
+import { timeout } from '../../../../../base/common/async.js';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
@@ -36,6 +37,8 @@ import '../../browser/adeControl.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
 import { ADE_MAIN_PAGES_BACKUP_KEY, AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
+import { AdeSessionHibernationService, DEFAULT_MAX_RESIDENT_WEBVIEWS, HIDDEN_PAGE_IDLE_EVICT_MS } from '../../browser/adeSessionHibernation.js';
+import { CODEX_EDITOR_VIEW_TYPE } from '../../browser/adeNativeSessionBinder.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
 
@@ -590,5 +593,126 @@ suite('AdePages', () => {
 		// Workspace storage aexus.mainPages.v1 must now be resynced.
 		const resyncedWorkspacePages = recoveryStorage.getObject<Array<{ name: string }>>('aexus.mainPages.v1', StorageScope.WORKSPACE, []);
 		assert.strictEqual(resyncedWorkspacePages.length, 2);
+	});
+
+	test('deduplicates redundant placeholder when an unbound Codex CustomEditorInput dynamically binds via title change', async () => {
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		const onTitleChanged = store.add(new Emitter<URI>());
+		const threadId = '01a2b090-1234-5678-9abc-def012345678';
+		const sessionRes = URI.parse(`aexus-codex:/${threadId}`);
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessionTitle: onTitleChanged.event,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		inst.stub(IWebviewWorkbenchService, { shouldPersist: () => false });
+		store.add(registerTestEditor('adePagesDedupTest', [new SyncDescriptor(CustomEditorInput), new SyncDescriptor(AdePageTab)]));
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+		store.add(inst.createInstance(AdePages));
+		await part.whenRestored;
+
+		const group = part.activeGroup;
+		const placeholder = store.add(inst.createInstance(AdePageTab, {
+			resource: sessionRes,
+			label: 'PVZ-PM',
+			engineId: 'aexus-codex',
+			projectUri,
+		}));
+		const blankCodex = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#draft-dedup'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Codex',
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, new class extends mock<IOverlayWebview>() { override dispose() { } }, {}));
+
+		await group.openEditor(placeholder, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(blankCodex, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		assert.strictEqual(group.count, 2);
+
+		// Simulate AdeNativeSessionBinder dynamically binding the blank Codex tab to the same conversation.
+		blankCodex.agentSessionResource = sessionRes;
+		blankCodex.setTitleOverride('PVZ-PM');
+		onTitleChanged.fire(sessionRes);
+		await timeout(20);
+
+		assert.strictEqual(group.count, 1, 'Redundant AdePageTab placeholder must be closed once blank Codex tab dynamically binds');
+		assert.strictEqual(group.editors[0], blankCodex);
+	});
+
+	test('AdeSessionHibernationService uses tightened defaults (2 / 60s) and counts unbound Codex drafts toward the webview cap', async () => {
+		assert.strictEqual(DEFAULT_MAX_RESIDENT_WEBVIEWS, 2);
+		assert.strictEqual(HIDDEN_PAGE_IDLE_EVICT_MS, 60_000);
+
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			isSessionRunning: () => false,
+			getSessionMeta: (res: URI) => ({ resource: res, engineId: 'aexus-codex', projectUri, label: res.path.slice(1) }),
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		inst.stub(IWebviewWorkbenchService, { shouldPersist: () => false });
+		store.add(registerTestEditor('adeHibernateCodexCap', [new SyncDescriptor(CustomEditorInput), new SyncDescriptor(AdePageTab)]));
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+
+		const makeCodex = (path: string, sessionId?: string) => {
+			const input = store.add(inst.createInstance(CustomEditorInput, {
+				resource: URI.parse(`openai-codex://route${path}`),
+				viewType: CODEX_EDITOR_VIEW_TYPE,
+				preferredName: sessionId ?? 'Codex',
+				webviewTitle: sessionId ?? 'Codex',
+				iconPath: undefined,
+			}, new class extends mock<IOverlayWebview>() { override dispose() { } }, {}));
+			if (sessionId) {
+				input.agentSessionResource = URI.parse(`aexus-codex:/${sessionId}`);
+			}
+			return input;
+		};
+
+		const group = part.activeGroup;
+		const boundOld = makeCodex('/local/11111111-1111-1111-1111-111111111111', '11111111-1111-1111-1111-111111111111');
+		const boundNew = makeCodex('/local/22222222-2222-2222-2222-222222222222', '22222222-2222-2222-2222-222222222222');
+		const unboundDraft = makeCodex('/extension/panel/new#draft-cap');
+		const activeTab = store.add(new SessionInput('ActiveTab'));
+
+		await group.openEditor(boundOld, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(boundNew, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(unboundDraft, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(activeTab, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+
+		const hibernation = store.add(inst.createInstance(AdeSessionHibernationService));
+		// Mark boundOld older than boundNew so LRU evicts boundOld first (2 bound + 1 unbound = 3 > default cap 2).
+		const timestamps = (hibernation as unknown as { lastVisibleAt: WeakMap<EditorInput, number> }).lastVisibleAt;
+		timestamps.set(boundOld, Date.now() - 120_000);
+		timestamps.set(boundNew, Date.now() - 60_000);
+		timestamps.set(unboundDraft, Date.now() - 90_000);
+
+		const hibernated = await hibernation.runSweep(false);
+		assert.strictEqual(hibernated, 1, 'Unbound Codex draft must count toward the 2-webview cap and trigger eviction of oldest idle bound Codex tab');
+		assert.ok(boundOld.isDisposed(), 'Oldest idle bound Codex tab must be hibernated');
+		assert.ok(!boundNew.isDisposed(), 'Newer idle bound Codex tab must stay within cap');
+		assert.ok(!unboundDraft.isDisposed(), 'Unbound blank Codex draft must stay protected from placeholder swap');
+		for (const ed of group.editors) {
+			if (ed instanceof AdePageTab) {
+				store.add(ed);
+			}
+		}
 	});
 });

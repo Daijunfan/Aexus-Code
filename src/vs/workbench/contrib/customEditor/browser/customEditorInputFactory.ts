@@ -112,11 +112,12 @@ export class CustomEditorInputSerializer extends WebviewEditorInputSerializer {
 		const saved: SerializedCustomEditor = JSON.parse(serializedEditorInput);
 		const data = this.fromJson(saved);
 		const sessionResource = URI.revive(data.agentSessionResource);
-		const panel = saved.panelId && CustomEditorInput.retainedPanel(saved.panelId);
-		if (panel && panel.viewType === data.viewType && (
-			isEqual(panel.resource, data.editorResource)
-			|| (!!panel.agentSessionResource && !!sessionResource && isEqual(panel.agentSessionResource, sessionResource))
+		const candidate = saved.panelId ? CustomEditorInput.retainedPanel(saved.panelId) : undefined;
+		if (saved.panelId && candidate && candidate.viewType === data.viewType && (
+			isEqual(candidate.resource, data.editorResource)
+			|| (!!candidate.agentSessionResource && !!sessionResource && isEqual(candidate.agentSessionResource, sessionResource))
 		)) {
+			const panel = CustomEditorInput.takeRetainedPanel(saved.panelId) ?? candidate;
 			if (typeof data.group === 'number') { panel.updateGroup(data.group); }
 			if (data.titleOverride) { panel.setTitleOverride(data.titleOverride); }
 			return panel;

@@ -112,15 +112,21 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 
 	// A new Codex panel keeps its current thread and queue inside the extension.
 	// Its URI still says /new, so restoring that URI alone would start another thread.
-	private static readonly inactivePanels = new Map<string, CustomEditorInput>();
+	private static readonly inactivePanels = new Map<string, { readonly panel: CustomEditorInput; reclaimed: boolean }>();
 	readonly panelId?: string;
 
 	retainForModeSwitch() {
 		const id = this.panelId;
 		if (!id) { return Disposable.None; }
-		CustomEditorInput.inactivePanels.set(id, this);
+		const entry = { panel: this, reclaimed: false };
+		CustomEditorInput.inactivePanels.set(id, entry);
 		return toDisposable(() => {
-			CustomEditorInput.inactivePanels.delete(id);
+			if (CustomEditorInput.inactivePanels.get(id) === entry) {
+				CustomEditorInput.inactivePanels.delete(id);
+			}
+			if (entry.reclaimed) {
+				return;
+			}
 			if (!this.editorGroupsService.groups.some(group => group.editors.includes(this))) {
 				this.dispose();
 			}
@@ -128,7 +134,17 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 	}
 
 	static retainedPanel(id: string): CustomEditorInput | undefined {
-		return this.inactivePanels.get(id);
+		return this.inactivePanels.get(id)?.panel;
+	}
+
+	static takeRetainedPanel(id: string): CustomEditorInput | undefined {
+		const entry = this.inactivePanels.get(id);
+		if (!entry) {
+			return undefined;
+		}
+		entry.reclaimed = true;
+		this.inactivePanels.delete(id);
+		return entry.panel;
 	}
 
 	override dispose(): void {

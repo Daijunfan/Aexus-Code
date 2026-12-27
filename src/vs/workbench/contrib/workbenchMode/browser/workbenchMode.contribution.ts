@@ -53,9 +53,11 @@ import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IWorkbenchModeService, WorkbenchMode, WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { AdeActiveSessionsViewPane } from '../../ade/browser/adeActiveSessionsView.js';
+import { CODEX_EDITOR_VIEW_TYPE, isNativeWebviewStreaming } from '../../ade/browser/adeNativeSessionBinder.js';
 import { ADE_ACTIVE_SESSIONS_VIEW_ID, ADE_CLOUD_HOSTS_MANAGE_COMMAND_ID, ADE_INSPECTOR_CONTAINER_ID, IAdeEditorService, IAdeProjectsService, isStandaloneAgentSessionResource } from '../../ade/common/ade.js';
 import { asAdeProjectsSelectionRouting } from '../../ade/browser/adeProjectsService.js';
 import { ChatViewId } from '../../chat/browser/chat.js';
+import { CustomEditorInput } from '../../customEditor/browser/customEditorInput.js';
 import { ExtensionState, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
 import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 import { ExplorerRootContext } from '../../files/common/files.js';
@@ -1151,6 +1153,14 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 			const leaving = new DisposableStore();
 			for (const group of this.editorGroupsService.mainPart.groups) {
 				for (const editor of group.editors) {
+					if (editor instanceof CustomEditorInput) {
+						const isCodex = editor.resource.scheme === 'openai-codex' && editor.viewType === CODEX_EDITOR_VIEW_TYPE;
+						const isUnboundDraft = !editor.agentSessionResource && editor.resource.path.startsWith('/extension/panel/new');
+						const isStreaming = isNativeWebviewStreaming(editor);
+						if (isCodex && !isUnboundDraft && !isStreaming) {
+							continue;
+						}
+					}
 					const retainable = editor as { retainForModeSwitch?(): IDisposable };
 					if (typeof retainable.retainForModeSwitch === 'function') {
 						leaving.add(retainable.retainForModeSwitch());

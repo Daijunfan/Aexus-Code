@@ -5,14 +5,18 @@
 
 import assert from 'assert';
 import { getWindow } from '../../../../../base/browser/dom.js';
+import { mainWindow } from '../../../../../base/browser/window.js';
 import { timeout } from '../../../../../base/common/async.js';
+import { Event } from '../../../../../base/common/event.js';
 import { toDisposable } from '../../../../../base/common/lifecycle.js';
+import { observableValue } from '../../../../../base/common/observable.js';
+import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
-import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
+import { IContextKeyService, IScopedContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 import { IWorkbenchLayoutService } from '../../../../services/layout/browser/layoutService.js';
 import { OverlayWebview } from '../../browser/overlayWebview.js';
-import { IWebviewService } from '../../browser/webview.js';
+import { IWebviewElement, IWebviewService } from '../../browser/webview.js';
 import '../../../../browser/media/style.css';
 import '../../../../browser/media/floatingPanels.css';
 
@@ -155,5 +159,93 @@ suite('OverlayWebview', () => {
 			},
 			movedEdges: { left: false, right: true, top: false, bottom: true },
 		});
+	});
+
+	test('release sets inert + pointerEvents none and stops outer-edge observer; connected dispose hides immediately and defers heavy webview teardown', async () => {
+		const root = document.createElement('div');
+		const part = document.createElement('div');
+		part.className = 'part floating-editor-outer-left';
+		const anchor = document.createElement('div');
+		part.appendChild(anchor);
+		root.appendChild(part);
+		document.body.appendChild(root);
+		store.add(toDisposable(() => root.remove()));
+
+		let webviewDisposed = 0;
+		const mockElement = new class extends mock<IWebviewElement>() {
+			override onDidFocus = Event.None;
+			override onDidBlur = Event.None;
+			override onDidClickLink = Event.None;
+			override onMessage = Event.None;
+			override onDidPostMessage = Event.None;
+			override onMissingCsp = Event.None;
+			override onDidWheel = Event.None;
+			override onFatalError = Event.None;
+			override onDidScroll = Event.None;
+			override onDidUpdateState = Event.None;
+			override intrinsicContentSize = observableValue('testSize', undefined);
+			override mountTo() { }
+			override setContextKeyService() { }
+			override hideFind() { }
+			override dispose() { webviewDisposed++; }
+		}();
+
+		const instantiationService = store.add(new TestInstantiationService());
+		instantiationService.stub(IWorkbenchLayoutService, { getContainer: () => root });
+		instantiationService.stub(IWebviewService, { createWebviewElement: () => mockElement });
+		const scopedCtx = new class extends mock<IScopedContextKeyService>() {
+			override createKey<T>() { return { set() { }, reset() { }, get: () => undefined as unknown as T }; }
+			override dispose() { }
+		}();
+		instantiationService.stub(IContextKeyService, {
+			createScoped: () => scopedCtx,
+			createKey: <T>() => ({ set() { }, reset() { }, get: () => undefined as unknown as T }),
+		});
+
+		const overlay = store.add(instantiationService.createInstance(OverlayWebview, {
+			title: 'Codex',
+			options: { retainContextWhenHidden: true },
+			contentOptions: {},
+			extension: undefined,
+		}));
+
+		const owner = {};
+		overlay.setAnchorElement(anchor);
+		overlay.claim(owner, mainWindow, undefined);
+		const content = overlay.container;
+		assert.strictEqual(content.style.visibility, 'visible');
+		assert.strictEqual(content.inert, false);
+
+		// release() unconditionally makes hidden overlay inert + non-interactive and stops observing part mutations.
+		overlay.release(owner);
+		assert.strictEqual(content.style.visibility, 'hidden');
+		assert.strictEqual(content.style.pointerEvents, 'none');
+		assert.strictEqual(content.inert, true);
+		part.className = 'part modal-editor-part';
+		await timeout(0);
+		assert.strictEqual(content.classList.contains('webview-overlay-modal'), false, 'Released overlay must not react to part mutations');
+
+		// Re-claiming restores interactivity and re-attaches observer cleanly.
+		overlay.claim(owner, mainWindow, undefined);
+		assert.strictEqual(content.style.visibility, 'visible');
+		assert.strictEqual(content.style.pointerEvents, '');
+		assert.strictEqual(content.inert, false);
+		assert.strictEqual(content.classList.contains('webview-overlay-modal'), true);
+
+		// Disposing a mounted connected overlay hides immediately, fires onDidDispose synchronously,
+		// and defers heavy iframe/webview teardown via setTimeout(0).
+		let onDidDisposeCount = 0;
+		store.add(overlay.onDidDispose(() => { onDidDisposeCount++; }));
+		overlay.dispose();
+		assert.strictEqual(onDidDisposeCount, 1);
+		assert.strictEqual(content.style.display, 'none');
+		assert.strictEqual(content.style.visibility, 'hidden');
+		assert.strictEqual(content.style.pointerEvents, 'none');
+		assert.strictEqual(content.inert, true);
+		assert.strictEqual(webviewDisposed, 0, 'Heavy connected webview teardown must be deferred past synchronous close');
+
+		await timeout(10);
+		assert.strictEqual(webviewDisposed, 1, 'Deferred teardown must dispose inner webview cleanly');
+		assert.strictEqual(content.isConnected, false, 'Deferred teardown must remove overlay DOM node');
 	});
 });

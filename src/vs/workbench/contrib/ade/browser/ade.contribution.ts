@@ -561,7 +561,7 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 		},
 		[ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY]: {
 			type: 'number',
-			default: 4,
+			default: 2,
 			minimum: 0,
 			maximum: 32,
 			scope: ConfigurationScope.APPLICATION,

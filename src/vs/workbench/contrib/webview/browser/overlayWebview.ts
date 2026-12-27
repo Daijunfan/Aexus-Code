@@ -90,19 +90,52 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 	public readonly onDidDispose = this._onDidDispose.event;
 
 	override dispose() {
+		if (this._isDisposed) {
+			return;
+		}
 		this._isDisposed = true;
 
-		this._overlayLayout?.dispose();
-		this._overlayLayout = undefined;
+		// Synchronously detach listeners, MutationObserver, and scoped context keys so nothing
+		// can fire on a closing overlay while the workbench updates tabs and paints the next editor.
+		this._webviewEvents.clear();
+		this._outerEdgeObserver.clear();
+		this._outerEdgePart = undefined;
+		this._scopedContextKeyService.clear();
+		this._owner = undefined;
 
 		for (const msg of this._firstLoadPendingMessages) {
 			msg.resolve(false);
 		}
 		this._firstLoadPendingMessages.clear();
 
+		const layout = this._overlayLayout;
+		this._overlayLayout = undefined;
+		const shouldDeferTeardown = Boolean(layout?.root.isConnected && this._webview.value);
+		let deferredWebview: IWebviewElement | undefined;
+		if (layout) {
+			const content = layout.content;
+			content.style.display = 'none';
+			content.style.visibility = 'hidden';
+			content.style.pointerEvents = 'none';
+			content.inert = true;
+		}
+		if (shouldDeferTeardown) {
+			deferredWebview = this._webview.clearAndLeak();
+		}
+
 		this._onDidDispose.fire();
 
 		super.dispose();
+
+		if (shouldDeferTeardown) {
+			const targetWindow = getWindow(layout!.root);
+			targetWindow.setTimeout(() => {
+				try { layout?.dispose(); } catch { /* ignore */ }
+				try { deferredWebview?.dispose(); } catch { /* ignore */ }
+			}, 0);
+		} else {
+			layout?.dispose();
+		}
 	}
 
 	public get container(): HTMLElement {
@@ -183,15 +216,18 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		}
 
 		this._scopedContextKeyService.clear();
+		this._outerEdgeObserver.clear();
+		this._outerEdgePart = undefined;
 
 		this._owner = undefined;
 		if (this._overlayLayout) {
 			const content = this._overlayLayout.content;
 			content.style.visibility = 'hidden';
+			content.style.pointerEvents = 'none';
+			content.inert = true;
 			// An unmounted anchor has no size. A 0x0 viewport makes native
 			// virtual lists drop their scroll anchor and remeasure the history.
 			if (this._options.retainContextWhenHidden && this._lastAgentBounds) {
-				content.inert = true;
 				content.style.minWidth = this._lastAgentBounds.width + 'px';
 				content.style.minHeight = this._lastAgentBounds.height + 'px';
 			}
@@ -332,9 +368,11 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 
 		if (this._overlayLayout) {
 			const content = this._overlayLayout.content;
+			content.style.display = '';
+			content.style.pointerEvents = '';
+			content.inert = false;
 			if (this._lastAgentBounds) {
 				content.style.minWidth = content.style.minHeight = '';
-				content.inert = false;
 			}
 			content.style.visibility = 'visible';
 		}

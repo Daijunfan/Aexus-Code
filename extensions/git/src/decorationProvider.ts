@@ -12,6 +12,38 @@ import { filterEvent, dispose, anyEvent, PromiseSource, combinedDisposable, runA
 import type { Change } from './api/git';
 import { GitErrorCodes, Status } from './api/git.constants';
 
+export function fileDecorationEquals(a?: FileDecoration, b?: FileDecoration): boolean {
+	if (a === b) {
+		return true;
+	}
+	if (!a || !b) {
+		return false;
+	}
+	return a.badge === b.badge &&
+		a.tooltip === b.tooltip &&
+		a.color?.id === b.color?.id &&
+		a.propagate === b.propagate;
+}
+
+export function diffDecorationKeys(
+	previous: ReadonlyMap<string, FileDecoration>,
+	next: ReadonlyMap<string, FileDecoration>
+): string[] {
+	const changed: string[] = [];
+	for (const [key, prev] of previous) {
+		const curr = next.get(key);
+		if (!curr || !fileDecorationEquals(prev, curr)) {
+			changed.push(key);
+		}
+	}
+	for (const key of next.keys()) {
+		if (!previous.has(key)) {
+			changed.push(key);
+		}
+	}
+	return changed;
+}
+
 function equalSourceControlHistoryItemRefs(ref1?: SourceControlHistoryItemRef, ref2?: SourceControlHistoryItemRef): boolean {
 	if (ref1 === ref2) {
 		return true;
@@ -114,7 +146,7 @@ export class GitIgnoreDecorationProvider implements FileDecorationProvider {
 	}
 }
 
-class GitDecorationProvider implements FileDecorationProvider {
+export class GitDecorationProvider implements FileDecorationProvider {
 
 	private static SubmoduleDecorationData: FileDecoration = {
 		tooltip: 'Submodule',
@@ -144,9 +176,11 @@ class GitDecorationProvider implements FileDecorationProvider {
 		this.collectDecorationData(this.repository.mergeGroup, newDecorations);
 		this.collectSubmoduleDecorationData(newDecorations);
 
-		const uris = new Set([...this.decorations.keys()].concat([...newDecorations.keys()]));
+		const changedKeys = diffDecorationKeys(this.decorations, newDecorations);
 		this.decorations = newDecorations;
-		this._onDidChangeDecorations.fire([...uris.values()].map(value => Uri.parse(value, true)));
+		if (changedKeys.length > 0) {
+			this._onDidChangeDecorations.fire(changedKeys.map(value => Uri.parse(value, true)));
+		}
 	}
 
 	private collectDecorationData(group: GitResourceGroup, bucket: Map<string, FileDecoration>): void {
@@ -213,13 +247,15 @@ class GitIncomingChangesFileDecorationProvider implements FileDecorationProvider
 
 		const decorations = new Map<string, FileDecoration>();
 		await this.collectIncomingChangesFileDecorations(decorations);
-		const uris = new Set([...this._decorations.keys()].concat([...decorations.keys()]));
+		const changedKeys = diffDecorationKeys(this._decorations, decorations);
 
 		this._decorations = decorations;
 		this._currentHistoryItemRef = currentHistoryItemRef;
 		this._currentHistoryItemRemoteRef = currentHistoryItemRemoteRef;
 
-		this._onDidChangeDecorations.fire([...uris.values()].map(value => Uri.parse(value, true)));
+		if (changedKeys.length > 0) {
+			this._onDidChangeDecorations.fire(changedKeys.map(value => Uri.parse(value, true)));
+		}
 	}
 
 	private async collectIncomingChangesFileDecorations(bucket: Map<string, FileDecoration>): Promise<void> {

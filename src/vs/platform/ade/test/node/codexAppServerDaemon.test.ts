@@ -4,12 +4,13 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import * as crypto from 'crypto';
 import { promises as fs } from 'fs';
 import * as os from 'os';
 import * as path from '../../../../base/common/path.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
 import { NullLogService } from '../../../log/common/log.js';
-import { CodexAppServerDaemonService } from '../../node/codexAppServerDaemon.js';
+import { CodexAppServerDaemonService, probeCodexDaemonActiveThreads } from '../../node/codexAppServerDaemon.js';
 
 suite('CodexAppServerDaemonService', () => {
 	ensureNoDisposablesAreLeakedInTestSuite();
@@ -112,6 +113,113 @@ process.on('SIGTERM', () => { server.close(() => process.exit(0)); });
 			const state = await service.ensureRunning({ ...process.env });
 			assert.strictEqual(state, undefined);
 		} finally {
+			await fs.rm(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	test('probeCodexDaemonActiveThreads handles ping control frames and fragmented thread/list WS responses', async function () {
+		if (process.platform === 'win32') {
+			this.skip();
+		}
+		this.timeout(6000);
+		const http = await import('http');
+		const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-codex-probe-frag-'));
+		const sock = path.join(tmpRoot, 'app-server.sock');
+		const tokenFile = path.join(tmpRoot, 'ws.token');
+		await fs.writeFile(tokenFile, 'probe-token\n', { mode: 0o600 });
+
+		const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+		const serverFrame = (fin: boolean, opcode: number, data: Buffer | string) => {
+			const payload = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+			const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+			if (payload.length < 126) {
+				return Buffer.concat([Buffer.from([b0, payload.length]), payload]);
+			}
+			const hdr = Buffer.alloc(4);
+			hdr[0] = b0;
+			hdr[1] = 126;
+			hdr.writeUInt16BE(payload.length, 2);
+			return Buffer.concat([hdr, payload]);
+		};
+
+		let pongReceived = '';
+		let activeResponse = false;
+		const server = http.createServer();
+		const sockets = new Set<import('stream').Duplex>();
+		server.on('upgrade', (req, socket) => {
+			sockets.add(socket);
+			socket.once('close', () => sockets.delete(socket));
+			const key = String(req.headers['sec-websocket-key'] || '');
+			const accept = crypto.createHash('sha1').update(key + wsGuid).digest('base64');
+			socket.write(
+				'HTTP/1.1 101 Switching Protocols\r\n'
+				+ 'Upgrade: websocket\r\n'
+				+ 'Connection: Upgrade\r\n'
+				+ `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+			);
+			let buf = Buffer.alloc(0);
+			let pendingTail = '';
+			socket.on('data', chunk => {
+				buf = Buffer.concat([buf, chunk]);
+				while (buf.length >= 2) {
+					const opcode = buf[0] & 0x0f;
+					const masked = (buf[1] & 0x80) !== 0;
+					let len = buf[1] & 0x7f;
+					let off = 2;
+					if (len === 126) {
+						if (buf.length < 4) { break; }
+						len = buf.readUInt16BE(2);
+						off = 4;
+					}
+					const mlen = masked ? 4 : 0;
+					if (buf.length < off + mlen + len) { break; }
+					const payload = Buffer.from(buf.subarray(off + mlen, off + mlen + len));
+					if (masked) {
+						const mask = buf.subarray(off, off + 4);
+						for (let i = 0; i < len; i++) { payload[i] ^= mask[i & 3]; }
+					}
+					buf = buf.subarray(off + mlen + len);
+					if (opcode === 0xA) {
+						pongReceived = payload.toString('utf8');
+						if (pendingTail) {
+							const tail = pendingTail;
+							pendingTail = '';
+							socket.write(serverFrame(true, 0x0, tail));
+						}
+						continue;
+					}
+					if (opcode !== 0x1) { continue; }
+					const msg = JSON.parse(payload.toString('utf8')) as { id?: number; method?: string };
+					if (msg.id === 1) {
+						socket.write(serverFrame(true, 0x1, JSON.stringify({ jsonrpc: '2.0', id: 1, result: { codexHome: tmpRoot } })));
+					} else if (msg.id === 2) {
+						const full = JSON.stringify({
+							jsonrpc: '2.0',
+							id: 2,
+							result: { data: [{ id: 't1', status: { type: activeResponse ? 'active' : 'idle' } }] },
+						});
+						const split = Math.floor(full.length / 2);
+						pendingTail = full.slice(split);
+						// Send fragmented text frame 1 + interleaved ping; send continuation frame 2 ONLY after client replies with pong
+						socket.write(serverFrame(false, 0x1, full.slice(0, split)));
+						socket.write(serverFrame(true, 0x9, 'hb-1'));
+					}
+				}
+			});
+		});
+
+		await new Promise<void>(resolve => server.listen(sock, resolve));
+		try {
+			activeResponse = false;
+			assert.strictEqual(await probeCodexDaemonActiveThreads(sock, tokenFile, 3000), false);
+			assert.strictEqual(pongReceived, 'hb-1');
+
+			activeResponse = true;
+			assert.strictEqual(await probeCodexDaemonActiveThreads(sock, tokenFile, 3000), true);
+		} finally {
+			for (const s of sockets) { s.destroy(); }
+			server.closeAllConnections();
+			await new Promise<void>(resolve => server.close(() => resolve()));
 			await fs.rm(tmpRoot, { recursive: true, force: true });
 		}
 	});

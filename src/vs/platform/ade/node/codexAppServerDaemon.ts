@@ -163,23 +163,24 @@ export async function probeUnixSocket(socketPath: string, timeoutMs = PROBE_TIME
 	});
 }
 
-function encodeClientTextFrame(text: string): Buffer {
-	const payload = Buffer.from(text, 'utf8');
+function encodeClientFrame(opcode: number, payloadInput: Buffer | string): Buffer {
+	const payload = Buffer.isBuffer(payloadInput) ? payloadInput : Buffer.from(payloadInput, 'utf8');
 	const len = payload.length;
 	const mask = crypto.randomBytes(4);
 	let header: Buffer;
+	const firstByte = 0x80 | (opcode & 0x0f);
 	if (len < 126) {
 		header = Buffer.alloc(2);
-		header[0] = 0x81;
+		header[0] = firstByte;
 		header[1] = 0x80 | len;
 	} else if (len < 65536) {
 		header = Buffer.alloc(4);
-		header[0] = 0x81;
+		header[0] = firstByte;
 		header[1] = 0x80 | 126;
 		header.writeUInt16BE(len, 2);
 	} else {
 		header = Buffer.alloc(10);
-		header[0] = 0x81;
+		header[0] = firstByte;
 		header[1] = 0x80 | 127;
 		header.writeBigUInt64BE(BigInt(len), 2);
 	}
@@ -188,6 +189,10 @@ function encodeClientTextFrame(text: string): Buffer {
 		masked[i] = payload[i] ^ mask[i & 3];
 	}
 	return Buffer.concat([header, mask, masked]);
+}
+
+function encodeClientTextFrame(text: string): Buffer {
+	return encodeClientFrame(0x1, text);
 }
 
 export async function probeCodexDaemonActiveThreads(socketPath: string, tokenFile: string, timeoutMs = 2500): Promise<boolean> {
@@ -242,6 +247,8 @@ export async function probeCodexDaemonActiveThreads(socketPath: string, tokenFil
 				return;
 			}
 			let buf = head.length ? Buffer.from(head) : Buffer.alloc(0);
+			let fragOpcode = 0;
+			let fragChunks: Buffer[] = [];
 			const handleMessage = (text: string) => {
 				try {
 					const msg = JSON.parse(text) as { id?: number; result?: { data?: Array<{ status?: { type?: string } }> } };
@@ -261,9 +268,9 @@ export async function probeCodexDaemonActiveThreads(socketPath: string, tokenFil
 					// Ignore non-JSON or unrelated notifications.
 				}
 			};
-			socket.on('data', chunk => {
-				buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+			const processBuffer = () => {
 				while (buf.length >= 2) {
+					const fin = (buf[0] & 0x80) !== 0;
 					const opcode = buf[0] & 0x0f;
 					const masked = (buf[1] & 0x80) !== 0;
 					let payloadLen = buf[1] & 0x7f;
@@ -279,18 +286,57 @@ export async function probeCodexDaemonActiveThreads(socketPath: string, tokenFil
 					}
 					const maskBytes = masked ? 4 : 0;
 					if (buf.length < offset + maskBytes + payloadLen) { break; }
-					const payload = buf.subarray(offset + maskBytes, offset + maskBytes + payloadLen);
-					buf = buf.subarray(offset + maskBytes + payloadLen);
-					if (opcode === 0x1) {
-						handleMessage(payload.toString('utf8'));
-					} else if (opcode === 0x8) {
-						finish(true);
-						return;
+					const payload = Buffer.from(buf.subarray(offset + maskBytes, offset + maskBytes + payloadLen));
+					if (masked) {
+						const mask = buf.subarray(offset, offset + 4);
+						for (let i = 0; i < payloadLen; i++) {
+							payload[i] ^= mask[i & 3];
+						}
+					}
+					const nextStart = offset + maskBytes + payloadLen;
+					buf = nextStart < buf.length ? Buffer.from(buf.subarray(nextStart)) : Buffer.alloc(0);
+
+					if (opcode >= 0x8) {
+						if (opcode === 0x8) {
+							finish(true);
+							return;
+						} else if (opcode === 0x9) {
+							socket.write(encodeClientFrame(0xA, payload));
+						}
+						continue;
+					}
+					if (opcode !== 0x0) {
+						if (fin) {
+							if (opcode === 0x1) {
+								handleMessage(payload.toString('utf8'));
+							}
+						} else {
+							fragOpcode = opcode;
+							fragChunks = [payload];
+						}
+					} else if (fragOpcode !== 0) {
+						fragChunks.push(payload);
+						if (fin) {
+							const full = Buffer.concat(fragChunks);
+							const op = fragOpcode;
+							fragOpcode = 0;
+							fragChunks = [];
+							if (op === 0x1) {
+								handleMessage(full.toString('utf8'));
+							}
+						}
 					}
 				}
+			};
+			socket.on('data', chunk => {
+				buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+				processBuffer();
 			});
 			socket.on('error', () => finish(true));
 			socket.on('close', () => finish(true));
+			if (buf.length > 0) {
+				processBuffer();
+			}
 			socket.write(encodeClientTextFrame(JSON.stringify({
 				jsonrpc: '2.0',
 				id: 1,

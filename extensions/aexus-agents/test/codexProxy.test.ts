@@ -162,3 +162,87 @@ test('codex-proxy bridges JSONL over Unix WebSocket, leaves server alive on SIGT
 	assert.equal(fallbackJson.got.hello, 1);
 	assert.ok(serverClosedConnections >= 1);
 });
+
+test('codex-proxy decodes multi-MB frames in O(N), preserves partial stdin on fallback, and kills fallback child on SIGTERM', { skip: process.platform === 'win32' }, async t => {
+	// 1. Multi-MB frame fed in 64KB chunks
+	const received: string[] = [];
+	const decode = createWsFrameDecoder({ onText: text => received.push(text) });
+	const bigPayload = JSON.stringify({ id: 9, data: 'X'.repeat(2 * 1024 * 1024) });
+	const bigFrame = encodeWsFrame(0x1, bigPayload, false);
+	const step = 64 * 1024;
+	for (let off = 0; off < bigFrame.length; off += step) {
+		decode(bigFrame.subarray(off, Math.min(bigFrame.length, off + step)));
+	}
+	assert.equal(received.length, 1);
+	assert.equal(received[0].length, bigPayload.length);
+
+	// 2. Fallback preserves partial non-newline stdin AND kills fallback child on SIGTERM (zero orphan)
+	const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-proxy-sigterm-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const tokenFile = path.join(dir, 'ws.token');
+	await writeFile(tokenFile, 'tok\n', { mode: 0o600 });
+	const fakeReal = path.join(dir, 'fake-codex-stay.cjs');
+	await writeFile(fakeReal, [
+		'#!/usr/bin/env node',
+		'process.stdout.write("PID:" + process.pid + "\\n");',
+		'process.stdin.on("data", d => process.stdout.write("GOT:" + d.toString("utf8")));',
+		'process.on("SIGTERM", () => process.exit(0));',
+		'setInterval(() => {}, 10000);',
+	].join('\n') + '\n');
+	await chmod(fakeReal, 0o755);
+
+	const proxy = spawn(process.execPath, [proxyPath, 'app-server'], {
+		env: {
+			...process.env,
+			ELECTRON_RUN_AS_NODE: '1',
+			AEXUS_CODEX_DAEMON_SOCK: path.join(dir, 'missing.sock'),
+			AEXUS_CODEX_DAEMON_TOKEN_FILE: tokenFile,
+			AEXUS_CODEX_REAL_BIN: fakeReal,
+		},
+		stdio: ['pipe', 'pipe', 'pipe'],
+	});
+	// Write a complete line AND a partial fragment without trailing newline before fallback connects
+	proxy.stdin.write('{"line":1}\n{"partial":');
+	let childPid = 0;
+	let out = '';
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error('Timed out waiting for fallback output: ' + out)), 5000);
+		proxy.stdout.setEncoding('utf8');
+		proxy.stdout.on('data', chunk => {
+			out += chunk;
+			const pidMatch = /PID:(\d+)/.exec(out);
+			if (pidMatch) { childPid = Number(pidMatch[1]); }
+			if (childPid > 0 && out.includes('{"line":1}') && out.includes('{"partial":')) {
+				clearTimeout(timer);
+				resolve();
+			}
+		});
+	});
+	// Complete the partial fragment after fallback pipe is live
+	proxy.stdin.write('2}\n');
+	await new Promise<void>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error('Timed out waiting for continued stdin: ' + out)), 3000);
+		if (out.includes('2}\n')) { clearTimeout(timer); resolve(); return; }
+		proxy.stdout.on('data', () => {
+			if (out.includes('2}\n')) { clearTimeout(timer); resolve(); }
+		});
+	});
+
+	// Send SIGTERM to proxy -> must terminate fallback child too (no orphan!)
+	await new Promise<void>(resolve => {
+		proxy.once('exit', () => resolve());
+		proxy.kill('SIGTERM');
+	});
+	// Wait briefly for OS to reap child PID
+	let stillAlive = true;
+	for (let i = 0; i < 30; i++) {
+		try {
+			process.kill(childPid, 0);
+			await new Promise(r => setTimeout(r, 30));
+		} catch {
+			stillAlive = false;
+			break;
+		}
+	}
+	assert.equal(stillAlive, false, `Fallback child pid=${childPid} was orphaned after proxy SIGTERM`);
+});
