@@ -41,7 +41,8 @@ import { URI } from '../../../../base/common/uri.js';
 import { IWorkspaceFolder } from '../../../../platform/workspace/common/workspace.js';
 import { AdeProjectFocusedContext, IAdeProjectsService } from '../../ade/common/ade.js';
 import { adeBi } from '../../ade/common/adeLocalization.js';
-import { ExplorerProjectStarredContext, ExplorerProjectTagsSubmenuId, IAdeProjectTagsService } from '../../ade/browser/adeProjectTags.js';
+import { ExplorerProjectStarredContext, IAdeProjectTagsService, openProjectTagPickerPopover } from '../../ade/browser/adeProjectTags.js';
+import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IWorkbenchModeService, WorkbenchModeContext } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { IProjectNavigationService, ProjectFocusedContext, ProjectForwardContext, ProjectPinnedContext } from './projectNavigationService.js';
@@ -169,6 +170,46 @@ registerAction2(class MoveProjectToTopAction extends Action2 {
 	}
 });
 
+registerAction2(class ImportProjectSessionAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.importSession',
+			title: adeBi('Import Existing Session…', '导入已有会话…'),
+			icon: Codicon.add,
+			f1: false,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 4.1, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext) },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): Promise<void> {
+		const navigation = accessor.get(IProjectNavigationService);
+		const commandService = accessor.get(ICommandService);
+		const target = resolveRootProjectActionTargets(navigation, resource, contextSelection)[0];
+		if (target) {
+			await commandService.executeCommand('workbench.action.ade.project.importSession', target);
+		}
+	}
+});
+
+registerAction2(class NewProjectSessionAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.newSession',
+			title: adeBi('New Session…', '新建会话…'),
+			icon: Codicon.commentDiscussion,
+			f1: false,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 4.2, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext) },
+		});
+	}
+	async run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): Promise<void> {
+		const navigation = accessor.get(IProjectNavigationService);
+		const commandService = accessor.get(ICommandService);
+		const target = resolveRootProjectActionTargets(navigation, resource, contextSelection)[0];
+		if (target) {
+			await commandService.executeCommand('workbench.action.ade.project.newSession', target);
+		}
+	}
+});
+
 registerAction2(class StarProjectAction extends Action2 {
 	constructor() {
 		super({
@@ -209,12 +250,31 @@ registerAction2(class UnstarProjectAction extends Action2 {
 	}
 });
 
-MenuRegistry.appendMenuItem(MenuId.ExplorerContext, {
-	submenu: ExplorerProjectTagsSubmenuId,
-	title: adeBi('Tags', '标签'),
-	group: '2_workspace',
-	order: 4.6,
-	when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext),
+registerAction2(class ManageProjectTagsAction extends Action2 {
+	constructor() {
+		super({
+			id: 'workbench.action.projects.manageTags',
+			title: adeBi('Tags…', '项目标签…'),
+			icon: Codicon.tag,
+			f1: false,
+			menu: { id: MenuId.ExplorerContext, group: '2_workspace', order: 4.6, when: ContextKeyExpr.and(ExplorerRootContext, ExplorerFolderContext) },
+		});
+	}
+	run(accessor: ServicesAccessor, resource?: URI | readonly URI[], contextSelection?: readonly URI[]): void {
+		const navigation = accessor.get(IProjectNavigationService);
+		const tags = accessor.get(IAdeProjectTagsService);
+		const viewsService = accessor.get(IViewsService);
+		const targets = resolveRootProjectActionTargets(navigation, resource, contextSelection);
+		if (!targets.length) {
+			return;
+		}
+		const view = viewsService.getActiveViewWithId(VIEW_ID) as { openProjectTagPicker?(uris: readonly URI[]): void } | null;
+		if (view?.openProjectTagPicker) {
+			view.openProjectTagPicker(targets);
+		} else {
+			openProjectTagPickerPopover(undefined, targets, tags);
+		}
+	}
 });
 
 const focusedInMode = ContextKeyExpr.or(

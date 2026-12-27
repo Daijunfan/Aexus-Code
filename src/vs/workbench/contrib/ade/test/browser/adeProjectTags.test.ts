@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { mainWindow } from '../../../../../base/browser/window.js';
 import { DisposableStore } from '../../../../../base/common/lifecycle.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
@@ -14,7 +15,14 @@ import { workbenchInstantiationService } from '../../../../test/browser/workbenc
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
 import '../../browser/adeControl.js';
 import { IAdeProjectsService } from '../../common/ade.js';
-import { AdeProjectTagsService, IAdeProjectTagsService } from '../../browser/adeProjectTags.js';
+import {
+	ADE_PROJECT_TAG_ICONS,
+	AdeProjectTagsService,
+	createProjectTagFilterBanner,
+	IAdeProjectTagsService,
+	openProjectTagPickerPopover,
+	renderProjectTagsStrip,
+} from '../../browser/adeProjectTags.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import { Event } from '../../../../../base/common/event.js';
 
@@ -135,5 +143,72 @@ suite('AdeProjectTags', () => {
 
 		const deleted = await control<{ deleted: boolean }>('project', 'tag', 'delete', 'Launch');
 		assert.strictEqual(deleted.deleted, true);
+	});
+
+	test('renders drawn SVG icons in project row strip, anchored tag picker popover, custom icon creator, and filter banner', () => {
+		const { store, service } = createService();
+		const alpha = URI.file('/visual/Alpha');
+		const doc = mainWindow.document;
+		const host = doc.createElement('div');
+		doc.body.appendChild(host);
+		store.add({ dispose: () => host.remove() });
+
+		// 1. Row strip renders crisp drawn <svg> icons (no plain-text pills) with Star first.
+		service.addTags([alpha], ['urgent', 'star', 'active']);
+		store.add(renderProjectTagsStrip(host, alpha, service));
+		const rowIcons = Array.from(host.getElementsByClassName('ade-project-tag-icon-btn'));
+		assert.strictEqual(rowIcons.length, 3);
+		assert.strictEqual(rowIcons[0].getAttribute('data-tag-id'), 'star');
+		assert.strictEqual(rowIcons[1].getAttribute('data-tag-id'), 'urgent');
+		assert.strictEqual(rowIcons[2].getAttribute('data-tag-id'), 'active');
+		for (const btn of rowIcons) {
+			assert.strictEqual(btn.getElementsByTagName('svg').length, 1, 'Each row tag should render a drawn SVG icon');
+		}
+		assert.strictEqual(host.getElementsByClassName('ade-project-tag-pill-label').length, 0, 'Row strip must not render text pills');
+
+		// 2. Anchored visual tag picker popover renders all preset drawn SVGs, toggles in place, and supports creating custom icon tags.
+		const popoverHandle = store.add(openProjectTagPickerPopover(host, [alpha], service));
+		const popovers = doc.body.getElementsByClassName('ade-tag-picker-popover');
+		assert.strictEqual(popovers.length, 1);
+		const popover = popovers[0] as HTMLElement;
+		const cards = Array.from(popover.getElementsByClassName('ade-tag-picker-card')) as HTMLButtonElement[];
+		assert.strictEqual(cards.length, 8);
+		for (const card of cards) {
+			assert.strictEqual(card.getElementsByTagName('svg').length, 1, 'Every tag picker card must display a drawn SVG icon');
+		}
+		const coreCard = cards.find(c => c.getAttribute('data-tag-id') === 'core')!;
+		assert.ok(coreCard);
+		coreCard.click();
+		assert.strictEqual(service.hasTag(alpha, 'core'), true);
+
+		// Open inline "+ New" creator, pick custom icon + color, create custom tag.
+		const newBtn = popover.getElementsByClassName('ade-tag-picker-new-btn')[0] as HTMLButtonElement;
+		newBtn.click();
+		const iconChoices = Array.from(popover.getElementsByClassName('ade-tag-icon-choice')) as HTMLButtonElement[];
+		assert.strictEqual(iconChoices.length, ADE_PROJECT_TAG_ICONS.length);
+		const boltChoice = iconChoices.find(b => b.getAttribute('data-icon-choice') === 'bolt')!;
+		boltChoice.click();
+		const roseSwatch = Array.from(popover.getElementsByClassName('ade-tag-swatch')).find(b => b.getAttribute('data-color-choice') === 'rose') as HTMLButtonElement;
+		roseSwatch.click();
+		const nameInput = popover.getElementsByClassName('ade-tag-create-input')[0] as HTMLInputElement;
+		nameInput.value = 'Priority';
+		const createBtn = popover.getElementsByClassName('ade-tag-create-btn primary')[0] as HTMLButtonElement;
+		createBtn.click();
+
+		const created = service.getTag('Priority');
+		assert.ok(created, 'Custom tag should be created');
+		assert.strictEqual(created.icon, 'bolt');
+		assert.strictEqual(created.color, 'rose');
+		assert.strictEqual(service.hasTag(alpha, created.id), true);
+		popoverHandle.dispose();
+
+		// 3. Filter banner renders the active tag's drawn SVG icon.
+		const bannerHandle = store.add(createProjectTagFilterBanner(host, service));
+		service.setActiveFilterTag(created.id);
+		bannerHandle.update(1, 2, false);
+		assert.strictEqual(bannerHandle.banner.hidden, false);
+		assert.strictEqual(bannerHandle.banner.getElementsByTagName('svg').length, 1);
+		const iconWrap = bannerHandle.banner.getElementsByClassName('ade-tag-svg-icon')[0] as HTMLElement;
+		assert.strictEqual(iconWrap.dataset.tagIcon, 'bolt');
 	});
 });

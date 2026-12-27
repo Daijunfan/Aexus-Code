@@ -97,13 +97,10 @@ export class AdeSessionSelection {
 		return catalog.filter(s => keys.has(s.resource.toString()) === selected);
 	}
 
-	// Projects without an existing outline show their catalog when the user
-	// explicitly switches that root to sessions. This never imports history.
-	forExplorer(catalog: readonly IAdeEngineSession[], enabled: (project: URI) => boolean): IAdeEngineSession[] {
-		const { keys, curated } = this.members(catalog);
-		const hidden = new Set(latestSelection.get(this.storage)?.hidden);
-		return catalog.filter(s => keys.has(s.resource.toString()) ||
-			(!curated.has(s.projectUri.toString()) && enabled(s.projectUri) && !hidden.has(s.resource.toString())));
+	// Left-sidebar project trees (both ADE Projects and Build Explorer) strictly show
+	// only explicitly imported or created sessions. Right sidebar shows all sessions by default.
+	forExplorer(catalog: readonly IAdeEngineSession[], _enabled?: (project: URI) => boolean): IAdeEngineSession[] {
+		return this.filter(catalog, true);
 	}
 
 	has(resource: URI): boolean {

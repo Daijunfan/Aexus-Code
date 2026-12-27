@@ -200,7 +200,7 @@ suite('ADE session tree CLI', () => {
 		assert.strictEqual(JSON.parse(sent[1][1].split('\n')[1]).uri, source);
 	});
 
-	test('project view toggles only its own Explorer catalog without importing history', async () => {
+	test('project view toggles strictly keep unimported history out of Explorer until explicitly imported', async () => {
 		const inst = workbenchInstantiationService(undefined, store);
 		const projects = inst.get(IAdeProjectsService);
 		const alpha = projects.registerProject(URI.file('/qa/Alpha'), 'Alpha').uri;
@@ -212,10 +212,11 @@ suite('ADE session tree CLI', () => {
 		const { handler } = CommandsRegistry.getCommand('aexus.ade.control')!;
 		const call = async (...args: string[]): Promise<unknown> => inst.invokeFunction(handler, args);
 		await call('project', 'view', 'Alpha', 'sessions');
+		assert.deepStrictEqual(await call('session', 'tree'), []);
+		await call('session', 'import', entries[0].resource.toString());
 		const rows = await call('session', 'tree') as { uri: string }[];
 		assert.deepStrictEqual(rows.map(row => row.uri), [entries[0].resource.toString()]);
 		await call('project', 'view', 'Alpha', 'files');
-		assert.deepStrictEqual(await call('session', 'tree'), []);
 		await call('project', 'view', 'Alpha', 'sessions');
 		await call('session', 'remove', entries[0].resource.toString());
 		assert.deepStrictEqual(await call('session', 'tree'), []);

@@ -36,25 +36,33 @@ import { ADE_PROJECTS_VIEW_ID, IAdeProjectsService } from '../../common/ade.js';
 suite('ADE project session tree', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
 
-	test('Explorer keeps emptied curated projects empty while untouched projects show non-hidden history', () => {
+	test('Explorer strictly shows only explicitly imported sessions (never unimported history)', () => {
 		const inst = workbenchInstantiationService(undefined, store);
 		const storage = inst.get(IStorageService);
 		const catalog = ['Alpha', 'Alpha', 'Beta', 'Beta', 'Legacy', 'Legacy'].map((name, i) => ({
 			resource: URI.parse('aexus-pi:/' + i), projectUri: URI.file('/qa/' + name), engineId: 'aexus-pi', label: name, customLabel: i === 4,
 		}));
-		const [chosen, history, hidden, visible, legacy] = catalog;
+		const [chosen, history, hidden, unimported, legacy] = catalog;
 		const selection = new AdeSessionSelection(storage);
+		// Legacy migration preserves explicitly renamed sessions; untouched projects stay empty.
 		assert.deepStrictEqual(selection.filter(catalog), [legacy]);
+		assert.deepStrictEqual(selection.forExplorer(catalog, () => true), [legacy]);
+
 		selection.add([chosen]);
 		selection.remove(hidden.resource, true);
 		selection.remove(chosen.resource, true);
 		selection.remove(legacy.resource, true);
 		const saved = storage.getObject<{ curatedProjects: string[] }>('aexus.ade.sessionSelection.v1', StorageScope.PROFILE);
 		assert.deepStrictEqual(new Set(saved?.curatedProjects), new Set([chosen.projectUri.toString(), legacy.projectUri.toString()]));
+
 		const restored = new AdeSessionSelection(storage);
-		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), [visible]);
+		// Even when enabled() is true for all projects, unimported sessions must NEVER appear in left-sidebar Explorer.
+		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), []);
+		assert.strictEqual(restored.has(unimported.resource), false);
+
+		// Only after explicit import/add do sessions appear in forExplorer().
 		restored.add([history]);
-		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), [history, visible]);
+		assert.deepStrictEqual(restored.forExplorer(catalog, () => true), [history]);
 	});
 
 	test('shows compact activity ages without widening the action column', () => {

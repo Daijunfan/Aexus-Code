@@ -4,9 +4,9 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/adeProjectTags.css';
-import { $, addDisposableListener, append, clearNode, EventHelper, EventType, getWindow } from '../../../../base/browser/dom.js';
+import { $, addDisposableListener, append, clearNode, EventHelper, EventType, getWindow, isHTMLElement } from '../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../base/browser/window.js';
-import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
 import { removeTrailingPathSeparator } from '../../../../base/common/resources.js';
@@ -37,6 +37,133 @@ export const ADE_PROJECT_TAG_COLORS: readonly AdeProjectTagColor[] = [
 	'teal',
 	'slate',
 ];
+
+export const ADE_PROJECT_TAG_ICONS = [
+	'star-full',
+	'flame',
+	'rocket',
+	'ruby',
+	'beaker',
+	'briefcase',
+	'home',
+	'archive',
+	'flag',
+	'heart',
+	'bolt',
+	'bookmark',
+	'tag',
+] as const;
+
+export type AdeProjectTagIconId = typeof ADE_PROJECT_TAG_ICONS[number];
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+interface ITagIconPathSpec {
+	readonly d: string;
+	readonly fillRule?: 'evenodd' | 'nonzero';
+	readonly highlightD?: string;
+}
+
+const TAG_ICON_PATHS: Record<AdeProjectTagIconId, ITagIconPathSpec> = {
+	'star-full': {
+		d: 'M8 1.25l2.06 4.18 4.61.67-3.34 3.25.79 4.6L8 11.78l-4.12 2.17.79-4.6L1.33 6.1l4.61-.67L8 1.25z',
+	},
+	'flame': {
+		d: 'M8.55 1.2c.25 2.15-.95 3.35-1.85 4.4-.75.88-1.45 1.7-1.45 3.05 0 1.45 1.15 2.55 2.75 2.55 1.65 0 2.75-1.15 2.75-2.75 0-.8-.25-1.45-.65-2.05.95.55 2.4 1.9 2.4 4.05 0 2.55-2 4.35-4.5 4.35S3.5 12.95 3.5 10.3c0-2.5 1.65-4.25 2.85-5.6 1-1.15 1.95-2.1 2.2-3.5z',
+	},
+	'rocket': {
+		d: 'M13.85 2.15c-2.6.15-5.05 1.2-6.85 3L5.65 6.5l-2.2-.35a.7.7 0 0 0-.62.2L1.55 7.63a.5.5 0 0 0 .2.83l2.2.72 1.87 1.87.72 2.2a.5.5 0 0 0 .83.2l1.28-1.28a.7.7 0 0 0 .2-.62l-.35-2.2 1.35-1.35c1.8-1.8 2.85-4.25 3-6.85a.35.35 0 0 0-.35-.35zM10.1 5.9a1.15 1.15 0 1 1 0 2.3 1.15 1.15 0 0 1 0-2.3zM3.1 11.1c-.95.65-1.3 1.85-1.35 2.85 1-.05 2.2-.4 2.85-1.35l-1.5-1.5z',
+		fillRule: 'evenodd',
+	},
+	'ruby': {
+		d: 'M4.1 2.3h7.8l2.8 3.6L8 14 1.3 5.9l2.8-3.6z',
+		highlightD: 'M4.7 3.4h6.6l1.7 2.2H3l1.7-2.2zM8 12.3L4.4 6.6h7.2L8 12.3z',
+	},
+	'beaker': {
+		d: 'M5.8 1.8h4.4a.6.6 0 1 1 0 1.2h-.6v2.75l3.55 5.95A1.8 1.8 0 0 1 11.6 14.4H4.4a1.8 1.8 0 0 1-1.55-2.7L6.4 5.75V3h-.6a.6.6 0 1 1 0-1.2zm.9 6.8l-1.8 3.1a.6.6 0 0 0 .52.9h5.16a.6.6 0 0 0 .52-.9L9.3 8.6H6.7z',
+		fillRule: 'evenodd',
+	},
+	'briefcase': {
+		d: 'M6.2 2.2h3.6c.77 0 1.4.63 1.4 1.4v.9h1.9c.88 0 1.6.72 1.6 1.6v6.2c0 .88-.72 1.6-1.6 1.6H2.9c-.88 0-1.6-.72-1.6-1.6V6.1c0-.88.72-1.6 1.6-1.6h1.9v-.9c0-.77.63-1.4 1.4-1.4zm0 1.2a.2.2 0 0 0-.2.2v.9h4v-.9a.2.2 0 0 0-.2-.2H6.2zM2.5 8.1v.9h4.2v-.8h2.6v.8h4.2v-.9H2.5z',
+		fillRule: 'evenodd',
+	},
+	'home': {
+		d: 'M8 1.7L1.6 7.15a.65.65 0 0 0 .42 1.15h1.28v5.1c0 .55.45 1 1 1h2.45v-3.5h2.5v3.5h2.45c.55 0 1-.45 1-1V8.3h1.28a.65.65 0 0 0 .42-1.15L8 1.7z',
+	},
+	'archive': {
+		d: 'M2.2 2.4h11.6c.66 0 1.2.54 1.2 1.2v1.6c0 .55-.37 1.02-.88 1.16v6.24c0 .77-.63 1.4-1.4 1.4H3.28c-.77 0-1.4-.63-1.4-1.4V6.36A1.2 1.2 0 0 1 1 5.2V3.6c0-.66.54-1.2 1.2-1.2zm.9 4.2v5.8c0 .22.18.4.4.4h9c.22 0 .4-.18.4-.4V6.6H3.1zm2.8 1.6h4.2a.6.6 0 1 1 0 1.2H5.9a.6.6 0 1 1 0-1.2z',
+		fillRule: 'evenodd',
+	},
+	'flag': {
+		d: 'M3.4 1.9a.7.7 0 0 1 .7.7v.65h7.9a.6.6 0 0 1 .5 1.03L10.7 6.6l1.8 2.32a.6.6 0 0 1-.5 1.03H4.1v4.15a.7.7 0 1 1-1.4 0V2.6a.7.7 0 0 1 .7-.7z',
+	},
+	'heart': {
+		d: 'M8 14.1C8 14.1 1.9 10.35 1.9 6.05 1.9 3.75 3.7 2 5.9 2 7.1 2 8 2.7 8 3.65 8 2.7 8.9 2 10.1 2 12.3 2 14.1 3.75 14.1 6.05 14.1 10.35 8 14.1 8 14.1z',
+	},
+	'bolt': {
+		d: 'M9.2 1.4L3.1 8.9a.45.45 0 0 0 .35.73h3.75l-.85 4.85a.45.45 0 0 0 .79.37L13 7.1a.45.45 0 0 0-.35-.73H8.9l.95-4.6a.45.45 0 0 0-.65-.37z',
+	},
+	'bookmark': {
+		d: 'M4.2 1.8h7.6c.77 0 1.4.63 1.4 1.4v11.1a.45.45 0 0 1-.73.35L8 11.15l-4.47 3.5a.45.45 0 0 1-.73-.35V3.2c0-.77.63-1.4 1.4-1.4z',
+	},
+	'tag': {
+		d: 'M2.4 2.4h4.7c.42 0 .83.17 1.13.47l5.3 5.3a1.4 1.4 0 0 1 0 1.98l-3.38 3.38a1.4 1.4 0 0 1-1.98 0l-5.3-5.3A1.6 1.6 0 0 1 2.4 7.1V2.4zm2.6 1.7a1.1 1.1 0 1 0 0 2.2 1.1 1.1 0 0 0 0-2.2z',
+		fillRule: 'evenodd',
+	},
+};
+
+function resolveTagIconId(rawIcon: string | undefined): AdeProjectTagIconId {
+	const trimmed = rawIcon?.trim().toLowerCase() ?? '';
+	if (trimmed === 'star') {
+		return 'star-full';
+	}
+	if ((ADE_PROJECT_TAG_ICONS as readonly string[]).includes(trimmed)) {
+		return trimmed as AdeProjectTagIconId;
+	}
+	return 'tag';
+}
+
+export function createProjectTagIconElement(
+	iconId: string | undefined,
+	color: AdeProjectTagColor,
+	sizePx = 14,
+	ownerDocument?: Document,
+): HTMLElement {
+	const resolved = resolveTagIconId(iconId);
+	const spec = TAG_ICON_PATHS[resolved];
+	const doc = ownerDocument ?? mainWindow.document;
+
+	const wrap = doc.createElement('span');
+	wrap.className = `ade-tag-svg-icon ade-tag-color-${color}`;
+	wrap.dataset.tagIcon = resolved;
+	wrap.setAttribute('aria-hidden', 'true');
+
+	const svg = doc.createElementNS(SVG_NS, 'svg');
+	svg.setAttribute('viewBox', '0 0 16 16');
+	svg.setAttribute('width', String(sizePx));
+	svg.setAttribute('height', String(sizePx));
+	svg.setAttribute('aria-hidden', 'true');
+	svg.setAttribute('focusable', 'false');
+
+	const path = doc.createElementNS(SVG_NS, 'path');
+	path.setAttribute('d', spec.d);
+	path.setAttribute('fill', 'currentColor');
+	if (spec.fillRule) {
+		path.setAttribute('fill-rule', spec.fillRule);
+	}
+	svg.appendChild(path);
+
+	if (spec.highlightD) {
+		const highlight = doc.createElementNS(SVG_NS, 'path');
+		highlight.setAttribute('d', spec.highlightD);
+		highlight.setAttribute('fill', '#ffffff');
+		highlight.setAttribute('fill-opacity', '0.28');
+		svg.appendChild(highlight);
+	}
+
+	wrap.appendChild(svg);
+	return wrap;
+}
 
 export interface IAdeProjectTag {
 	readonly id: string;
@@ -510,35 +637,46 @@ export function renderProjectTagsStrip(
 		strip.hidden = false;
 		strip.title = tags.map(t => t.label).join(' · ');
 
-		const starTag = tags.find(t => t.id === 'star');
-		if (starTag) {
-			const starBtn = append(strip, $('span.ade-project-tag-star.codicon.codicon-star-full', {
+		const ordered = [
+			...tags.filter(t => t.id === 'star'),
+			...tags.filter(t => t.id !== 'star'),
+		];
+		const visible = ordered.slice(0, 4);
+		for (const tag of visible) {
+			const isStar = tag.id === 'star';
+			const tooltip = isStar
+				? adeBi('Starred (click to unstar)', '星标（点击取消星标）')
+				: adeBi(`${tag.label} (click to edit tags)`, `${tag.label}（点击编辑标签）`);
+			const iconBtn = append(strip, $(`span.ade-project-tag-icon-btn.ade-tag-color-${tag.color}${isStar ? '.is-star' : ''}`, {
 				role: 'button',
-				title: adeBi('Starred project (click to unstar)', '星标项目（点击取消星标）'),
-				'aria-label': adeBi('Unstar project', '取消项目星标'),
+				title: tooltip,
+				'aria-label': tooltip,
+				'data-tag-id': tag.id,
 			}));
-			starBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
-			starBtn.onclick = e => {
+			iconBtn.appendChild(createProjectTagIconElement(tag.icon, tag.color, 13, strip.ownerDocument));
+			iconBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+			iconBtn.onclick = e => {
 				e.preventDefault();
 				e.stopPropagation();
-				tagsService.toggleTag([uri], 'star');
+				if (isStar) {
+					tagsService.toggleTag([uri], 'star');
+				} else {
+					openProjectTagPickerPopover(iconBtn, [uri], tagsService);
+				}
 			};
 		}
-
-		const otherTags = tags.filter(t => t.id !== 'star');
-		const visible = otherTags.slice(0, 2);
-		for (const tag of visible) {
-			const pill = append(strip, $(`span.ade-project-tag-pill.ade-tag-color-${tag.color}`, {
-				title: tag.label,
-			}));
-			append(pill, $('span.ade-project-tag-dot', { 'aria-hidden': 'true' }));
-			append(pill, $('span.ade-project-tag-pill-label', {}, tag.label));
-		}
-		if (otherTags.length > visible.length) {
-			const overflow = otherTags.length - visible.length;
-			append(strip, $('span.ade-project-tag-more', {
-				title: otherTags.slice(visible.length).map(t => t.label).join(' · '),
+		if (ordered.length > visible.length) {
+			const overflow = ordered.length - visible.length;
+			const moreBtn = append(strip, $('span.ade-project-tag-more', {
+				role: 'button',
+				title: ordered.slice(visible.length).map(t => t.label).join(' · '),
 			}, `+${overflow}`));
+			moreBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+			moreBtn.onclick = e => {
+				e.preventDefault();
+				e.stopPropagation();
+				openProjectTagPickerPopover(moreBtn, [uri], tagsService);
+			};
 		}
 	};
 	render();
@@ -547,43 +685,108 @@ export function renderProjectTagsStrip(
 	return store;
 }
 
+export type ProjectTagPopoverAnchor =
+	| HTMLElement
+	| { readonly x: number; readonly y: number }
+	| { readonly posx: number; readonly posy: number }
+	| undefined;
+
 let activeTagPopover: DisposableStore | undefined;
 
-export function promptCreateProjectTag(
-	anchor: HTMLElement | undefined,
-	tagsService: IAdeProjectTagsService,
-	assignToUris?: readonly URI[],
-): void {
+function disposeActiveTagPopover(): void {
 	if (activeTagPopover) {
 		activeTagPopover.dispose();
 		activeTagPopover = undefined;
 	}
-	const win = anchor ? getWindow(anchor) : mainWindow;
-	const doc = win.document;
-	if (!doc.body) { return; }
+}
 
-	const store = new DisposableStore();
-	activeTagPopover = store;
+function positionTagPopover(
+	popover: HTMLElement,
+	anchor: ProjectTagPopoverAnchor,
+	win: Window,
+	estimatedWidth: number,
+	estimatedHeight: number,
+): void {
+	let rawLeft = 16;
+	let rawTop = 64;
+	if (isHTMLElement(anchor) && anchor.isConnected) {
+		const rect = anchor.getBoundingClientRect();
+		rawLeft = rect.width ? rect.left : 16;
+		rawTop = rect.height ? rect.bottom + 6 : 64;
+	} else if (anchor && !isHTMLElement(anchor)) {
+		const point = anchor as { readonly x?: unknown; readonly y?: unknown; readonly posx?: unknown; readonly posy?: unknown };
+		if (typeof point.x === 'number' && typeof point.y === 'number') {
+			rawLeft = point.x;
+			rawTop = point.y + 4;
+		} else if (typeof point.posx === 'number' && typeof point.posy === 'number') {
+			rawLeft = point.posx;
+			rawTop = point.posy + 4;
+		}
+	}
+	const maxLeft = Math.max(8, win.innerWidth - estimatedWidth - 8);
+	const maxTop = Math.max(8, win.innerHeight - estimatedHeight - 8);
+	popover.style.left = `${Math.max(8, Math.min(Math.round(rawLeft), maxLeft))}px`;
+	popover.style.top = `${Math.max(8, Math.min(Math.round(rawTop), maxTop))}px`;
+}
 
-	const popover = append(doc.body, $('.ade-tag-create-popover', {
-		role: 'dialog',
-		'aria-label': adeBi('New project tag', '新建项目标签'),
-	}));
-	const rect = anchor?.isConnected ? anchor.getBoundingClientRect() : undefined;
-	const top = Math.max(8, Math.min(Math.round((rect && rect.height ? rect.bottom : 64) + 6), Math.max(8, win.innerHeight - 150)));
-	const left = Math.max(8, Math.min(Math.round(rect && rect.width ? rect.left : 16), Math.max(8, win.innerWidth - 248)));
-	popover.style.top = `${top}px`;
-	popover.style.left = `${left}px`;
+function renderCustomTagCreatorForm(
+	container: HTMLElement,
+	store: DisposableStore,
+	tagsService: IAdeProjectTagsService,
+	options: {
+		readonly assignToUris?: readonly URI[];
+		readonly onCreated: (tag: IAdeProjectTag) => void;
+		readonly onCancel: () => void;
+	},
+): HTMLInputElement {
+	const doc = container.ownerDocument;
+	const form = append(container, $('.ade-tag-create-form'));
 
-	append(popover, $('label.ade-tag-create-title', {}, adeBi('New project tag', '新建项目标签')));
-	const input = append(popover, $('input.ade-tag-create-input', {
+	const input = append(form, $('input.ade-tag-create-input', {
 		type: 'text',
 		placeholder: adeBi('Tag name…', '输入标签名称…'),
 		'aria-label': adeBi('Tag name', '标签名称'),
 	})) as HTMLInputElement;
 
 	let selectedColor: AdeProjectTagColor = 'sky';
-	const palette = append(popover, $('.ade-tag-create-palette', { role: 'radiogroup', 'aria-label': adeBi('Tag color', '标签颜色') }));
+	let selectedIcon: AdeProjectTagIconId = 'flag';
+
+	const iconGrid = append(form, $('.ade-tag-icon-grid', {
+		role: 'radiogroup',
+		'aria-label': adeBi('Tag icon', '标签图标'),
+	}));
+	const iconButtons: Array<{ icon: AdeProjectTagIconId; btn: HTMLButtonElement }> = [];
+	const updateIconGrid = () => {
+		for (const item of iconButtons) {
+			const active = item.icon === selectedIcon;
+			item.btn.className = `ade-tag-icon-choice ade-tag-color-${selectedColor}${active ? ' is-selected' : ''}`;
+			item.btn.setAttribute('aria-checked', String(active));
+			clearNode(item.btn);
+			item.btn.appendChild(createProjectTagIconElement(item.icon, selectedColor, 15, doc));
+		}
+	};
+	for (const iconId of ADE_PROJECT_TAG_ICONS) {
+		const btn = append(iconGrid, $('button.ade-tag-icon-choice', {
+			type: 'button',
+			role: 'radio',
+			title: iconId,
+			'aria-label': iconId,
+			'data-icon-choice': iconId,
+		})) as HTMLButtonElement;
+		btn.onmousedown = e => e.preventDefault();
+		btn.onclick = e => {
+			EventHelper.stop(e, true);
+			selectedIcon = iconId;
+			updateIconGrid();
+			input.focus();
+		};
+		iconButtons.push({ icon: iconId, btn });
+	}
+
+	const palette = append(form, $('.ade-tag-create-palette', {
+		role: 'radiogroup',
+		'aria-label': adeBi('Tag color', '标签颜色'),
+	}));
 	const swatchButtons: HTMLButtonElement[] = [];
 	const updateSwatches = () => {
 		for (let i = 0; i < swatchButtons.length; i++) {
@@ -591,6 +794,7 @@ export function promptCreateProjectTag(
 			swatchButtons[i].classList.toggle('is-selected', active);
 			swatchButtons[i].setAttribute('aria-checked', String(active));
 		}
+		updateIconGrid();
 	};
 	for (const color of ADE_PROJECT_TAG_COLORS) {
 		const swatch = append(palette, $(`button.ade-tag-swatch.ade-tag-color-${color}`, {
@@ -599,6 +803,7 @@ export function promptCreateProjectTag(
 			title: color,
 			'aria-label': color,
 			'aria-checked': String(color === selectedColor),
+			'data-color-choice': color,
 		})) as HTMLButtonElement;
 		swatch.onmousedown = e => e.preventDefault();
 		swatch.onclick = e => {
@@ -611,22 +816,13 @@ export function promptCreateProjectTag(
 	}
 	updateSwatches();
 
-	const errorEl = append(popover, $('.ade-tag-create-error'));
+	const errorEl = append(form, $('.ade-tag-create-error'));
 	errorEl.hidden = true;
 
-	const actionsRow = append(popover, $('.ade-tag-create-actions'));
+	const actionsRow = append(form, $('.ade-tag-create-actions'));
 	const cancelBtn = append(actionsRow, $('button.ade-tag-create-btn', { type: 'button' }, adeBi('Cancel', '取消')));
 	const saveBtn = append(actionsRow, $('button.ade-tag-create-btn.primary', { type: 'button' }, adeBi('Create', '创建')));
 
-	let closed = false;
-	const close = () => {
-		if (closed) { return; }
-		closed = true;
-		if (activeTagPopover === store) {
-			activeTagPopover = undefined;
-		}
-		store.dispose();
-	};
 	const validate = (raw: string): string | undefined => {
 		const trimmed = raw.trim();
 		if (!trimmed) { return adeBi('Tag name cannot be empty.', '标签名称不能为空。'); }
@@ -649,11 +845,11 @@ export function promptCreateProjectTag(
 			return;
 		}
 		try {
-			const created = tagsService.createCustomTag(input.value.trim(), selectedColor);
-			if (assignToUris?.length) {
-				tagsService.addTags(assignToUris, [created.id]);
+			const created = tagsService.createCustomTag(input.value.trim(), selectedColor, selectedIcon);
+			if (options.assignToUris?.length) {
+				tagsService.addTags(options.assignToUris, [created.id]);
 			}
-			close();
+			options.onCreated(created);
 		} catch (error) {
 			errorEl.textContent = error instanceof Error ? error.message : String(error);
 			errorEl.hidden = false;
@@ -661,7 +857,7 @@ export function promptCreateProjectTag(
 		}
 	};
 
-	cancelBtn.onclick = e => { EventHelper.stop(e, true); close(); };
+	cancelBtn.onclick = e => { EventHelper.stop(e, true); options.onCancel(); };
 	saveBtn.onclick = e => { EventHelper.stop(e, true); commit(); };
 	store.add(addDisposableListener(input, EventType.INPUT, () => { updateValidation(); }));
 	store.add(addDisposableListener(input, EventType.KEY_DOWN, e => {
@@ -672,9 +868,195 @@ export function promptCreateProjectTag(
 			commit();
 		} else if (e.key === 'Escape') {
 			EventHelper.stop(e, true);
-			close();
+			options.onCancel();
 		}
 	}));
+
+	return input;
+}
+
+export function openProjectTagPickerPopover(
+	anchor: ProjectTagPopoverAnchor,
+	uris: readonly URI[],
+	tagsService: IAdeProjectTagsService,
+): IDisposable {
+	disposeActiveTagPopover();
+	const win = isHTMLElement(anchor) ? getWindow(anchor) : mainWindow;
+	const doc = win.document;
+	const store = new DisposableStore();
+	if (!doc.body) { return store; }
+
+	activeTagPopover = store;
+
+	const popover = append(doc.body, $('.ade-tag-picker-popover', {
+		role: 'dialog',
+		'aria-label': adeBi('Project Tags', '项目标签'),
+	}));
+	positionTagPopover(popover, anchor, win, 272, 320);
+
+	const header = append(popover, $('.ade-tag-picker-header'));
+	append(header, $('span.ade-tag-picker-title', {}, adeBi('Project Tags', '项目标签')));
+	const newBtn = append(header, $('button.ade-tag-picker-new-btn', {
+		type: 'button',
+		title: adeBi('New custom tag', '新建自定义标签'),
+	}, adeBi('+ New', '+ 新建'))) as HTMLButtonElement;
+
+	const grid = append(popover, $('.ade-tag-picker-grid'));
+	const creatorHost = append(popover, $('.ade-tag-picker-creator'));
+	creatorHost.hidden = true;
+	const creatorStore = store.add(new DisposableStore());
+
+	const footer = append(popover, $('.ade-tag-picker-footer'));
+	const clearBtn = append(footer, $('button.ade-tag-picker-footer-btn', { type: 'button' }, adeBi('Clear Tags', '清除标签'))) as HTMLButtonElement;
+	const doneBtn = append(footer, $('button.ade-tag-picker-footer-btn.primary', { type: 'button' }, adeBi('Done', '完成'))) as HTMLButtonElement;
+
+	let closed = false;
+	const close = () => {
+		if (closed) { return; }
+		closed = true;
+		if (activeTagPopover === store) {
+			activeTagPopover = undefined;
+		}
+		store.dispose();
+	};
+
+	const renderGrid = () => {
+		clearNode(grid);
+		const allTags = tagsService.getAllTags();
+		const hasAnyTag = uris.some(uri => tagsService.getTagIdsForProject(uri).length > 0);
+		clearBtn.disabled = !hasAnyTag;
+
+		for (const tag of allTags) {
+			const isActive = uris.length > 0 && uris.every(uri => tagsService.hasTag(uri, tag.id));
+			const card = append(grid, $(`button.ade-tag-picker-card.ade-tag-color-${tag.color}${isActive ? '.is-active' : ''}`, {
+				type: 'button',
+				'aria-pressed': String(isActive),
+				'data-tag-id': tag.id,
+				title: tag.label,
+			})) as HTMLButtonElement;
+			const badge = append(card, $(`span.ade-tag-picker-icon-badge.ade-tag-color-${tag.color}`));
+			badge.appendChild(createProjectTagIconElement(tag.icon, tag.color, 16, doc));
+			append(card, $('span.ade-tag-picker-card-label', {}, tag.label));
+			if (isActive) {
+				append(card, $('span.ade-tag-picker-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
+			}
+			if (!tag.builtin) {
+				const delBtn = append(card, $('span.ade-tag-picker-delete.codicon.codicon-close', {
+					role: 'button',
+					title: adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+					'aria-label': adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+				}));
+				delBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+				delBtn.onclick = e => {
+					EventHelper.stop(e, true);
+					tagsService.deleteCustomTag(tag.id);
+				};
+			}
+			card.onmousedown = e => e.preventDefault();
+			card.onclick = e => {
+				EventHelper.stop(e, true);
+				tagsService.toggleTag(uris, tag.id);
+			};
+		}
+	};
+
+	let creatorOpen = false;
+	const setCreatorVisible = (visible: boolean) => {
+		creatorOpen = visible;
+		creatorStore.clear();
+		clearNode(creatorHost);
+		creatorHost.hidden = !visible;
+		newBtn.classList.toggle('is-open', visible);
+		if (visible) {
+			const input = renderCustomTagCreatorForm(creatorHost, creatorStore, tagsService, {
+				assignToUris: uris,
+				onCreated: () => {
+					setCreatorVisible(false);
+					renderGrid();
+				},
+				onCancel: () => setCreatorVisible(false),
+			});
+			win.requestAnimationFrame(() => {
+				if (!closed && input.isConnected) {
+					input.focus({ preventScroll: true });
+				}
+			});
+		}
+	};
+
+	newBtn.onclick = e => {
+		EventHelper.stop(e, true);
+		setCreatorVisible(!creatorOpen);
+	};
+	clearBtn.onclick = e => {
+		EventHelper.stop(e, true);
+		tagsService.clearTags(uris);
+	};
+	doneBtn.onclick = e => {
+		EventHelper.stop(e, true);
+		close();
+	};
+
+	renderGrid();
+	store.add(tagsService.onDidChangeTags(renderGrid));
+	store.add(addDisposableListener(doc, EventType.KEY_DOWN, e => {
+		if (!closed && e.key === 'Escape') {
+			EventHelper.stop(e, true);
+			if (creatorOpen) {
+				setCreatorVisible(false);
+			} else {
+				close();
+			}
+		}
+	}, true));
+	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
+		const target = e.target;
+		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
+		if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+			close();
+		}
+	}, true));
+	store.add({ dispose: () => popover.remove() });
+	return store;
+}
+
+export function promptCreateProjectTag(
+	anchor: ProjectTagPopoverAnchor,
+	tagsService: IAdeProjectTagsService,
+	assignToUris?: readonly URI[],
+): void {
+	disposeActiveTagPopover();
+	const win = isHTMLElement(anchor) ? getWindow(anchor) : mainWindow;
+	const doc = win.document;
+	if (!doc.body) { return; }
+
+	const store = new DisposableStore();
+	activeTagPopover = store;
+
+	const popover = append(doc.body, $('.ade-tag-create-popover', {
+		role: 'dialog',
+		'aria-label': adeBi('New project tag', '新建项目标签'),
+	}));
+	positionTagPopover(popover, anchor, win, 256, 220);
+
+	append(popover, $('label.ade-tag-create-title', {}, adeBi('New project tag', '新建项目标签')));
+
+	let closed = false;
+	const close = () => {
+		if (closed) { return; }
+		closed = true;
+		if (activeTagPopover === store) {
+			activeTagPopover = undefined;
+		}
+		store.dispose();
+	};
+
+	const input = renderCustomTagCreatorForm(popover, store, tagsService, {
+		assignToUris,
+		onCreated: () => close(),
+		onCancel: () => close(),
+	});
+
 	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
 		const target = e.target;
 		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
@@ -728,61 +1110,115 @@ export function buildProjectTagSubmenuActions(
 
 export function showProjectTagFilterMenu(
 	anchor: HTMLElement,
-	contextMenuService: IContextMenuService,
+	_contextMenuService: IContextMenuService,
 	tagsService: IAdeProjectTagsService,
 	projectUris: readonly URI[],
 ): void {
-	const activeId = tagsService.activeFilterTagId;
-	const allTags = tagsService.getAllTags();
-	const builtins = allTags.filter(t => t.builtin);
-	const customs = allTags.filter(t => !t.builtin);
+	disposeActiveTagPopover();
+	const win = getWindow(anchor);
+	const doc = win.document;
+	if (!doc.body) { return; }
 
-	const countFor = (tagId: string) => projectUris.filter(uri => tagsService.hasTag(uri, tagId)).length;
-	const toFilterAction = (tag: IAdeProjectTag) => {
-		const count = countFor(tag.id);
-		return toAction({
-			id: `ade.projectTag.filter.${tag.id}`,
-			label: `${tag.label}  ·  ${count}`,
-			checked: activeId === tag.id,
-			run: () => {
-				tagsService.setActiveFilterTag(activeId === tag.id ? undefined : tag.id);
-			},
-		});
+	const store = new DisposableStore();
+	activeTagPopover = store;
+
+	const popover = append(doc.body, $('.ade-tag-filter-popover', {
+		role: 'dialog',
+		'aria-label': adeBi('Filter projects by tag', '按标签筛选项目'),
+	}));
+	positionTagPopover(popover, anchor, win, 232, 320);
+
+	let closed = false;
+	const close = () => {
+		if (closed) { return; }
+		closed = true;
+		if (activeTagPopover === store) {
+			activeTagPopover = undefined;
+		}
+		store.dispose();
 	};
 
-	const managementActions: IAction[] = [
-		toAction({
-			id: 'ade.projectTag.filter.create',
-			label: adeBi('New Tag…', '新建标签…'),
-			run: () => { promptCreateProjectTag(anchor, tagsService); },
-		}),
-	];
-	if (customs.length > 0) {
-		managementActions.push(new SubmenuAction(
-			'ade.projectTag.filter.deleteCustom',
-			adeBi('Delete Custom Tag', '删除自定义标签'),
-			customs.map(tag => toAction({
-				id: `ade.projectTag.delete.${tag.id}`,
-				label: tag.label,
-				run: () => { tagsService.deleteCustomTag(tag.id); },
-			})),
-		));
-	}
+	const list = append(popover, $('.ade-tag-filter-list'));
+	const countFor = (tagId: string) => projectUris.filter(uri => tagsService.hasTag(uri, tagId)).length;
 
-	contextMenuService.showContextMenu({
-		getAnchor: () => anchor,
-		getActions: () => Separator.join(
-			[toAction({
-				id: 'ade.projectTag.filter.all',
-				label: `${adeBi('All Projects', '全部项目')}  ·  ${projectUris.length}`,
-				checked: !activeId,
-				run: () => { tagsService.setActiveFilterTag(undefined); },
-			})],
-			builtins.map(toFilterAction),
-			customs.map(toFilterAction),
-			managementActions,
-		),
-	});
+	const renderList = () => {
+		clearNode(list);
+		const activeId = tagsService.activeFilterTagId;
+
+		const allRow = append(list, $(`button.ade-tag-filter-row${!activeId ? '.is-active' : ''}`, {
+			type: 'button',
+			'data-filter-id': '__all__',
+		})) as HTMLButtonElement;
+		append(allRow, $('span.ade-tag-filter-all-icon.codicon.codicon-list-flat', { 'aria-hidden': 'true' }));
+		append(allRow, $('span.ade-tag-filter-row-label', {}, adeBi('All Projects', '全部项目')));
+		append(allRow, $('span.ade-tag-filter-row-count', {}, String(projectUris.length)));
+		if (!activeId) {
+			append(allRow, $('span.ade-tag-filter-row-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
+		}
+		allRow.onclick = e => {
+			EventHelper.stop(e, true);
+			tagsService.setActiveFilterTag(undefined);
+			close();
+		};
+
+		append(list, $('.ade-tag-filter-sep'));
+
+		for (const tag of tagsService.getAllTags()) {
+			const isActive = activeId === tag.id;
+			const row = append(list, $(`button.ade-tag-filter-row.ade-tag-color-${tag.color}${isActive ? '.is-active' : ''}`, {
+				type: 'button',
+				'data-filter-id': tag.id,
+			})) as HTMLButtonElement;
+			row.appendChild(createProjectTagIconElement(tag.icon, tag.color, 15, doc));
+			append(row, $('span.ade-tag-filter-row-label', {}, tag.label));
+			append(row, $('span.ade-tag-filter-row-count', {}, String(countFor(tag.id))));
+			if (isActive) {
+				append(row, $('span.ade-tag-filter-row-check.codicon.codicon-check', { 'aria-hidden': 'true' }));
+			}
+			if (!tag.builtin) {
+				const delBtn = append(row, $('span.ade-tag-picker-delete.codicon.codicon-close', {
+					role: 'button',
+					title: adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+					'aria-label': adeBi(`Delete "${tag.label}"`, `删除“${tag.label}”`),
+				}));
+				delBtn.onmousedown = e => { e.preventDefault(); e.stopPropagation(); };
+				delBtn.onclick = e => {
+					EventHelper.stop(e, true);
+					tagsService.deleteCustomTag(tag.id);
+				};
+			}
+			row.onclick = e => {
+				EventHelper.stop(e, true);
+				tagsService.setActiveFilterTag(isActive ? undefined : tag.id);
+				close();
+			};
+		}
+	};
+
+	renderList();
+	store.add(tagsService.onDidChangeTags(renderList));
+
+	const footer = append(popover, $('.ade-tag-filter-popover-footer'));
+	const createBtn = append(footer, $('button.ade-tag-picker-footer-btn', { type: 'button' }, adeBi('+ New Tag…', '+ 新建标签…'))) as HTMLButtonElement;
+	createBtn.onclick = e => {
+		EventHelper.stop(e, true);
+		promptCreateProjectTag(anchor, tagsService);
+	};
+
+	store.add(addDisposableListener(doc, EventType.KEY_DOWN, e => {
+		if (!closed && e.key === 'Escape') {
+			EventHelper.stop(e, true);
+			close();
+		}
+	}, true));
+	store.add(addDisposableListener(doc, EventType.MOUSE_DOWN, e => {
+		const target = e.target;
+		const isDomNode = Boolean(target && typeof (target as Node).nodeType === 'number');
+		if (!closed && (!isDomNode || !popover.contains(target as Node))) {
+			close();
+		}
+	}, true));
+	store.add({ dispose: () => popover.remove() });
 }
 
 export interface IProjectTagFilterBannerHandle extends IDisposable {
@@ -799,7 +1235,7 @@ export function createProjectTagFilterBanner(
 	const banner = append(parent, $('.ade-tag-filter-banner'));
 	banner.hidden = true;
 
-	const dotEl = append(banner, $('span.ade-tag-filter-dot', { 'aria-hidden': 'true' }));
+	const iconEl = append(banner, $('span.ade-tag-filter-icon', { 'aria-hidden': 'true' }));
 	const labelEl = append(banner, $('span.ade-tag-filter-label'));
 	const countEl = append(banner, $('span.ade-tag-filter-count'));
 	const clearBtn = append(banner, $('button.ade-tag-filter-clear.codicon.codicon-close', {
@@ -830,7 +1266,8 @@ export function createProjectTagFilterBanner(
 			return;
 		}
 		banner.hidden = false;
-		dotEl.className = `ade-tag-filter-dot ade-tag-color-${tag.color}`;
+		clearNode(iconEl);
+		iconEl.appendChild(createProjectTagIconElement(tag.icon, tag.color, 14, banner.ownerDocument));
 		labelEl.textContent = tag.label;
 		countEl.textContent = `(${visibleCount})`;
 		emptyFilter.hidden = !(totalCount > 0 && visibleCount === 0);

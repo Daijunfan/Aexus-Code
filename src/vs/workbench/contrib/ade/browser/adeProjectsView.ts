@@ -13,7 +13,7 @@ import { ElementsDragAndDropData, ListViewTargetSector, NativeDragAndDropData } 
 import { VSBuffer } from '../../../../base/common/buffer.js';
 import { RenderIndentGuides } from '../../../../base/browser/ui/tree/abstractTree.js';
 import { IObjectTreeElement, ITreeContextMenuEvent, ITreeDragAndDrop, ITreeDragOverReaction, ITreeNode, ITreeRenderer, TreeDragOverBubble } from '../../../../base/browser/ui/tree/tree.js';
-import { IAction, Separator, SubmenuAction, toAction } from '../../../../base/common/actions.js';
+import { IAction, Separator, toAction } from '../../../../base/common/actions.js';
 import { IntervalTimer, RunOnceScheduler } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Event } from '../../../../base/common/event.js';
@@ -70,7 +70,8 @@ import { adeBi, onDidChangeAdeLocale } from '../common/adeLocalization.js';
 import { pickCloudHostProjectFolder, pickProjectFoldersWithCloudOption } from './adeCloudHostFileSystemProvider.js';
 import { deleteProjectsWithModePrompt, removeProjectsSynchronized } from './adeProjectManagement.js';
 import { PROJECT_ROW_HEIGHT, ProjectIcons, projectIconActions } from './adeProjectIcon.js';
-import { AdeProjectTagFilterActiveContext, buildProjectTagSubmenuActions, createProjectTagFilterBanner, IAdeProjectTagsService, IProjectTagFilterBannerHandle, renderProjectTagsStrip, showProjectTagFilterMenu } from './adeProjectTags.js';
+import { AdeProjectTagFilterActiveContext, createProjectTagFilterBanner, IAdeProjectTagsService, IProjectTagFilterBannerHandle, openProjectTagPickerPopover, renderProjectTagsStrip, showProjectTagFilterMenu } from './adeProjectTags.js';
+import { IProjectNavigationService } from '../../files/browser/projectNavigationService.js';
 import { asAdeProjectsSelectionRouting } from './adeProjectsService.js';
 import { agentPickerIcon, formatCompactRelativeTime, sessionPickTime } from './adeSessionPick.js';
 import { nativeSessionResource } from './adeNativeEditor.js';
@@ -1098,11 +1099,15 @@ export class AdeProjectsView extends ViewPane {
 						label: this.projectTags.isStarred(item.folder.uri) ? adeBi('Unstar Project', '取消标星') : adeBi('Star Project', '标星项目'),
 						run: () => { this.projectTags?.toggleTag([item.folder.uri], 'star'); },
 					}),
-					new SubmenuAction(
-						'ade.folder.tags',
-						adeBi('Tags', '标签'),
-						buildProjectTagSubmenuActions([item.folder.uri], this.projectTags, this.rootContainer),
-					),
+					toAction({
+						id: 'ade.folder.tags',
+						label: adeBi('Tags…', '项目标签…'),
+						run: () => {
+							if (this.projectTags) {
+								openProjectTagPickerPopover(anchor, [item.folder.uri], this.projectTags);
+							}
+						},
+					}),
 				] : []),
 				...projectIconActions(this.instantiationService, item.folder.uri),
 				new Separator(),
@@ -1342,4 +1347,122 @@ registerAction2(class AdeProjectsFilterByTagAction extends Action2 {
 		const view = viewsService.getViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID);
 		view?.openTagFilterMenu();
 	}
+});
+
+async function runStandaloneImportProjectSession(accessor: ServicesAccessor, targetUri: URI): Promise<void> {
+	const sessions = accessor.get(IAdeSessionsService);
+	const projects = accessor.get(IAdeProjectsService);
+	const storage = accessor.get(IStorageService);
+	const quick = accessor.get(IQuickInputService);
+	const uriIdentity = accessor.get(IUriIdentityService);
+	const cloudHosts = tryGetService(accessor, IAdeCloudHostBackendService);
+	const navigation = tryGetService(accessor, IProjectNavigationService);
+	const selection = new AdeSessionSelection(storage);
+
+	const canonicalHost = isCloudProjectUri(targetUri)
+		? (await cloudHosts?.getHost(targetUri.authority).catch(() => undefined))?.alias || targetUri.authority
+		: undefined;
+	const scanned = isCloudProjectUri(targetUri)
+		? (await sessions.fastScanHost?.(canonicalHost || targetUri.authority))?.sessions
+		: await sessions.fastLocalScan?.();
+	const catalog = await sessions.catalog();
+	const all = new Map([...(scanned ?? []), ...catalog].map(s => [s.resource.toString(), s]));
+	const candidates: (IQuickPickItem & { session?: IAdeEngineSession })[] = selection.filter([...all.values()], false)
+		.filter(session => !session.secretary && uriIdentity.extUri.isEqualOrParent(session.projectUri, targetUri))
+		.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0))
+		.map(session => {
+			const engine = sessions.getEngineName(session.engineId);
+			const id = session.nativeId || session.resource.path.split('/').pop() || '';
+			return {
+				...agentPickerIcon(sessions.getIcon(session.engineId)),
+				label: session.label,
+				description: id.slice(-8),
+				detail: [engine, sessionPickTime(session.updated)].filter(Boolean).join(' · '),
+				session,
+			};
+		});
+	if (sessions.attach) {
+		candidates.push({ label: adeBi('$(link) Attach by ID…', '$(link) 输入原生会话 ID…'), alwaysShow: true });
+	}
+	const picked = await quick.pick(candidates, {
+		title: projects.getProjectName(targetUri),
+		placeHolder: adeBi('Find a session', '搜索已有会话'),
+		matchOnDescription: true,
+		matchOnDetail: true,
+		canPickMany: false,
+	});
+	if (!picked) { return; }
+	let session = picked.session;
+	if (!session && sessions.attach) {
+		const engines = await sessions.getEngines(targetUri);
+		const pickedEngine = await quick.pick(engines.map(e => ({ label: e.name, id: e.id, ...agentPickerIcon(e.icon) })), {
+			placeHolder: engines.length
+				? adeBi('Choose an engine', '选择引擎') + ' · ' + projects.getProjectName(targetUri)
+				: adeBi('No installed engines found', '未找到已安装的引擎'),
+		});
+		if (!pickedEngine) { return; }
+		const id = (await quick.input({ prompt: adeBi('Native session ID', '输入原生会话 ID') }))?.trim();
+		if (!id) { return; }
+		session = await sessions.attach(pickedEngine.id, id, targetUri);
+	}
+	if (!session) { return; }
+	selection.add([session]);
+	navigation?.setShowSessions(targetUri, true);
+}
+
+async function runStandaloneCreateProjectSession(accessor: ServicesAccessor, targetUri: URI): Promise<void> {
+	const sessions = accessor.get(IAdeSessionsService);
+	const projects = accessor.get(IAdeProjectsService);
+	const storage = accessor.get(IStorageService);
+	const quick = accessor.get(IQuickInputService);
+	const editors = accessor.get(IEditorService);
+	const instantiation = accessor.get(IInstantiationService);
+	const navigation = tryGetService(accessor, IProjectNavigationService);
+
+	projects.selectProject(targetUri);
+	const engines = await sessions.getEngines(targetUri);
+	const picked = await quick.pick(engines.map(e => ({ label: e.name, id: e.id, ...agentPickerIcon(e.icon) })), {
+		placeHolder: engines.length
+			? adeBi('Choose an engine', '选择引擎') + ' · ' + projects.getProjectName(targetUri)
+			: adeBi('No installed engines found', '未找到已安装的引擎'),
+	});
+	if (!picked) { return; }
+	if (sessions.openNativeEditor && await sessions.openNativeEditor(picked.id, targetUri)) {
+		navigation?.setShowSessions(targetUri, true);
+		return;
+	}
+	const session = await sessions.create(picked.id, targetUri);
+	new AdeSessionSelection(storage).add([session]);
+	navigation?.setShowSessions(targetUri, true);
+	await openAgentSessionInEditor(instantiation, editors, session, sessions);
+}
+
+registerCommandSafe('workbench.action.ade.project.importSession', async (accessor: ServicesAccessor, rawUri?: unknown) => {
+	const projects = accessor.get(IAdeProjectsService);
+	const navigation = tryGetService(accessor, IProjectNavigationService);
+	const targetUri = URI.isUri(rawUri) ? rawUri : (navigation?.selectedProject?.uri ?? projects.selectedProject?.uri);
+	if (!targetUri) { return; }
+	const viewsService = tryGetService(accessor, IViewsService);
+	const view = viewsService?.getActiveViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID);
+	if (view) {
+		await view.importSession(targetUri);
+		navigation?.setShowSessions(targetUri, true);
+		return;
+	}
+	await runStandaloneImportProjectSession(accessor, targetUri);
+});
+
+registerCommandSafe('workbench.action.ade.project.newSession', async (accessor: ServicesAccessor, rawUri?: unknown) => {
+	const projects = accessor.get(IAdeProjectsService);
+	const navigation = tryGetService(accessor, IProjectNavigationService);
+	const targetUri = URI.isUri(rawUri) ? rawUri : (navigation?.selectedProject?.uri ?? projects.selectedProject?.uri);
+	if (!targetUri) { return; }
+	const viewsService = tryGetService(accessor, IViewsService);
+	const view = viewsService?.getActiveViewWithId<AdeProjectsView>(ADE_PROJECTS_VIEW_ID);
+	if (view) {
+		await view.createSession(targetUri);
+		navigation?.setShowSessions(targetUri, true);
+		return;
+	}
+	await runStandaloneCreateProjectSession(accessor, targetUri);
 });

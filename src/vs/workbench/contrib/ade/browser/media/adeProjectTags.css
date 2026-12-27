@@ -13,15 +13,29 @@
 .ade-tag-color-teal { --ade-tag-accent: #14b8a6; }
 .ade-tag-color-slate { --ade-tag-accent: #64748b; }
 
-/* Inline tag strip on project root rows (ExplorerView & AdeProjectsView) */
+/* Inline SVG icon wrapper */
+.ade-tag-svg-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+	line-height: 0;
+	color: var(--ade-tag-accent, var(--vscode-descriptionForeground));
+}
+
+.ade-tag-svg-icon svg {
+	display: block;
+}
+
+/* Inline drawn-icon tag strip on project root rows (ExplorerView & AdeProjectsView) */
 .ade-project-tags-strip {
 	display: inline-flex;
 	align-items: center;
-	gap: 3px;
+	gap: 4px;
 	flex: none;
-	margin-left: 4px;
+	margin-left: 5px;
 	margin-right: 2px;
-	max-width: 126px;
+	max-width: 82px;
 	overflow: hidden;
 }
 
@@ -29,50 +43,23 @@
 	display: none;
 }
 
-.ade-project-tag-star.codicon {
-	font-size: 12px;
-	color: #f59e0b;
+.ade-project-tag-icon-btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	border-radius: 4px;
 	cursor: pointer;
 	flex: none;
 	opacity: 0.92;
-	transition: opacity 100ms ease, transform 100ms ease;
+	transition: opacity 100ms ease, transform 110ms ease, background 100ms ease;
 }
 
-.ade-project-tag-star.codicon:hover {
+.ade-project-tag-icon-btn:hover {
 	opacity: 1;
-	transform: scale(1.1);
-}
-
-.ade-project-tag-pill {
-	display: inline-flex;
-	align-items: center;
-	gap: 3px;
-	height: 15px;
-	padding: 0 5px;
-	border-radius: 999px;
-	font-size: 10px;
-	line-height: 15px;
-	max-width: 56px;
-	min-width: 0;
-	flex: none;
-	color: var(--ade-tag-accent, var(--vscode-descriptionForeground));
-	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 15%, transparent);
-	border: 1px solid color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 32%, transparent);
-	box-sizing: border-box;
-}
-
-.ade-project-tag-dot {
-	width: 6px;
-	height: 6px;
-	border-radius: 50%;
-	flex: none;
-	background: var(--ade-tag-accent, var(--vscode-descriptionForeground));
-}
-
-.ade-project-tag-pill-label {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
+	transform: scale(1.14);
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 16%, transparent);
 }
 
 .ade-project-tag-more {
@@ -80,36 +67,15 @@
 	line-height: 15px;
 	font-weight: 600;
 	color: var(--vscode-descriptionForeground);
+	cursor: pointer;
 	flex: none;
 	padding: 0 2px;
+	border-radius: 3px;
 }
 
-/* Collapse pills to crisp 7px color dots on narrow sidebars so project names never get mangled. */
-.monaco-workbench .part.sidebar .explorer-folders-view,
-.monaco-workbench .part.sidebar .ade-projects-tree {
-	container-type: inline-size;
-}
-
-@container (max-width: 220px) {
-	.ade-project-tags-strip {
-		max-width: 56px;
-		gap: 4px;
-	}
-	.ade-project-tag-pill {
-		padding: 0;
-		width: 7px;
-		height: 7px;
-		border: none;
-		background: transparent;
-		justify-content: center;
-	}
-	.ade-project-tag-dot {
-		width: 7px;
-		height: 7px;
-	}
-	.ade-project-tag-pill-label {
-		display: none;
-	}
+.ade-project-tag-more:hover {
+	color: var(--vscode-foreground);
+	background: var(--vscode-toolbar-hoverBackground);
 }
 
 /* Slim 24px active filter banner & empty-filter state */
@@ -131,12 +97,11 @@
 	display: none;
 }
 
-.ade-tag-filter-dot {
-	width: 7px;
-	height: 7px;
-	border-radius: 50%;
+.ade-tag-filter-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
 	flex: none;
-	background: var(--ade-tag-accent, var(--vscode-focusBorder));
 }
 
 .ade-tag-filter-label {
@@ -206,21 +171,316 @@
 	background: var(--vscode-toolbar-hoverBackground);
 }
 
-/* Anchored inline Create Tag popover (zero center modal) */
+/* Anchored Visual Project Tag Picker Popover */
+.ade-tag-picker-popover,
+.ade-tag-filter-popover,
 .ade-tag-create-popover {
 	position: fixed;
 	z-index: 2600;
-	width: 236px;
-	padding: 9px 10px 10px;
-	border-radius: 7px;
+	padding: 10px;
+	border-radius: 9px;
 	border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border));
 	background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
 	color: var(--vscode-menu-foreground, var(--vscode-foreground));
-	box-shadow: 0 6px 20px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.28));
+	box-shadow: 0 8px 26px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.32));
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	box-sizing: border-box;
+}
+
+.ade-tag-picker-popover {
+	width: 272px;
+}
+
+.ade-tag-filter-popover {
+	width: 232px;
+	padding: 6px;
+	gap: 4px;
+}
+
+.ade-tag-create-popover {
+	width: 256px;
+}
+
+.ade-tag-picker-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.ade-tag-picker-title {
+	font-size: 11.5px;
+	font-weight: 600;
+	color: var(--vscode-descriptionForeground);
+	user-select: none;
+}
+
+.ade-tag-picker-new-btn {
+	height: 21px;
+	padding: 0 7px;
+	border-radius: 5px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+	background: transparent;
+	color: var(--vscode-foreground);
+	font: inherit;
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.ade-tag-picker-new-btn:hover,
+.ade-tag-picker-new-btn.is-open {
+	background: var(--vscode-toolbar-hoverBackground);
+	border-color: var(--vscode-focusBorder);
+}
+
+.ade-tag-picker-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px;
+	max-height: 224px;
+	overflow-y: auto;
+}
+
+.ade-tag-picker-card {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+	height: 32px;
+	padding: 0 8px 0 6px;
+	border-radius: 7px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+	background: color-mix(in srgb, var(--vscode-foreground) 3%, transparent);
+	color: var(--vscode-foreground);
+	font: inherit;
+	font-size: 11.5px;
+	cursor: pointer;
+	box-sizing: border-box;
+	transition: background 100ms ease, border-color 100ms ease, transform 90ms ease;
+}
+
+.ade-tag-picker-card:hover {
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 11%, transparent);
+	border-color: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 40%, transparent);
+}
+
+.ade-tag-picker-card.is-active {
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-focusBorder)) 16%, transparent);
+	border-color: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-focusBorder)) 68%, transparent);
+	font-weight: 600;
+}
+
+.ade-tag-picker-icon-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 22px;
+	height: 22px;
+	border-radius: 6px;
+	flex: none;
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 16%, transparent);
+}
+
+.ade-tag-picker-card-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	min-width: 0;
+	flex: 1;
+	text-align: left;
+}
+
+.ade-tag-picker-check.codicon {
+	font-size: 12px;
+	flex: none;
+	color: var(--ade-tag-accent, var(--vscode-focusBorder));
+}
+
+.ade-tag-picker-delete.codicon {
+	display: none;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	border-radius: 4px;
+	font-size: 11px;
+	flex: none;
+	color: var(--vscode-descriptionForeground);
+}
+
+.ade-tag-picker-card:hover .ade-tag-picker-delete.codicon,
+.ade-tag-filter-row:hover .ade-tag-picker-delete.codicon {
+	display: inline-flex;
+}
+
+.ade-tag-picker-delete.codicon:hover {
+	background: color-mix(in srgb, var(--vscode-errorForeground) 18%, transparent);
+	color: var(--vscode-errorForeground);
+}
+
+.ade-tag-picker-creator {
+	padding-top: 6px;
+	border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+}
+
+.ade-tag-picker-creator[hidden] {
+	display: none;
+}
+
+.ade-tag-create-form {
 	display: flex;
 	flex-direction: column;
 	gap: 7px;
+}
+
+.ade-tag-icon-grid {
+	display: grid;
+	grid-template-columns: repeat(7, 1fr);
+	gap: 4px;
+}
+
+.ade-tag-icon-choice {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 26px;
+	padding: 0;
+	border-radius: 6px;
+	border: 1px solid transparent;
+	background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+	cursor: pointer;
 	box-sizing: border-box;
+	transition: background 90ms ease, border-color 90ms ease, transform 90ms ease;
+}
+
+.ade-tag-icon-choice:hover {
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-foreground)) 15%, transparent);
+	transform: scale(1.06);
+}
+
+.ade-tag-icon-choice.is-selected {
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-focusBorder)) 20%, transparent);
+	border-color: var(--ade-tag-accent, var(--vscode-focusBorder));
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--ade-tag-accent, var(--vscode-focusBorder)) 45%, transparent);
+}
+
+.ade-tag-picker-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding-top: 6px;
+	border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+}
+
+.ade-tag-picker-footer-btn {
+	height: 22px;
+	padding: 0 9px;
+	border-radius: 4px;
+	border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+	background: transparent;
+	color: var(--vscode-foreground);
+	font: inherit;
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.ade-tag-picker-footer-btn:disabled {
+	opacity: 0.4;
+	cursor: default;
+}
+
+.ade-tag-picker-footer-btn:not(:disabled):hover {
+	background: var(--vscode-toolbar-hoverBackground);
+}
+
+.ade-tag-picker-footer-btn.primary {
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+	border-color: transparent;
+}
+
+.ade-tag-picker-footer-btn.primary:hover {
+	background: var(--vscode-button-hoverBackground);
+}
+
+/* Visual Tag Filter Popover rows */
+.ade-tag-filter-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 260px;
+	overflow-y: auto;
+}
+
+.ade-tag-filter-sep {
+	height: 1px;
+	margin: 3px 4px;
+	background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+}
+
+.ade-tag-filter-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	width: 100%;
+	height: 27px;
+	padding: 0 8px;
+	border: none;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--vscode-foreground);
+	font: inherit;
+	font-size: 12px;
+	cursor: pointer;
+	box-sizing: border-box;
+}
+
+.ade-tag-filter-row:hover {
+	background: var(--vscode-list-hoverBackground, var(--vscode-toolbar-hoverBackground));
+}
+
+.ade-tag-filter-row.is-active {
+	background: color-mix(in srgb, var(--ade-tag-accent, var(--vscode-focusBorder)) 16%, transparent);
+	font-weight: 600;
+}
+
+.ade-tag-filter-all-icon.codicon {
+	font-size: 14px;
+	color: var(--vscode-descriptionForeground);
+	flex: none;
+}
+
+.ade-tag-filter-row-label {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	text-align: left;
+}
+
+.ade-tag-filter-row-count {
+	font-size: 11px;
+	color: var(--vscode-descriptionForeground);
+	font-variant-numeric: tabular-nums;
+	flex: none;
+}
+
+.ade-tag-filter-row-check.codicon {
+	font-size: 12px;
+	color: var(--ade-tag-accent, var(--vscode-focusBorder));
+	flex: none;
+}
+
+.ade-tag-filter-popover-footer {
+	display: flex;
+	justify-content: flex-start;
+	padding-top: 4px;
+	border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
 }
 
 .ade-tag-create-title {

@@ -31,7 +31,7 @@ import { IEditorService, SIDE_GROUP, ACTIVE_GROUP } from '../../../../services/e
 import { IViewPaneOptions, ViewPane } from '../../../../browser/parts/views/viewPane.js';
 import { ILabelService } from '../../../../../platform/label/common/label.js';
 import { ProjectIcons } from '../../../ade/browser/adeProjectIcon.js';
-import { AdeProjectTagFilterActiveContext, createProjectTagFilterBanner, ExplorerProjectStarredContext, ExplorerProjectTagsSubmenuId, IAdeProjectTagsService, IProjectTagFilterBannerHandle, promptCreateProjectTag, showProjectTagFilterMenu } from '../../../ade/browser/adeProjectTags.js';
+import { AdeProjectTagFilterActiveContext, createProjectTagFilterBanner, ExplorerProjectStarredContext, IAdeProjectTagsService, IProjectTagFilterBannerHandle, openProjectTagPickerPopover, ProjectTagPopoverAnchor, showProjectTagFilterMenu } from '../../../ade/browser/adeProjectTags.js';
 import { IAdeSessionsService, openAgentSessionInEditor } from '../../../ade/browser/adeSessionsService.js';
 import { sessionCategoryMenu } from '../../../ade/browser/adeSessionCategories.js';
 import { ADE_SESSION_TREE_KEY, AdeSessionSelection } from '../../../ade/browser/adeSessionTree.js';
@@ -39,7 +39,7 @@ import { SessionExplorerItem, ExplorerDelegate, ExplorerDataSource, FilesRendere
 import { IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { IWorkbenchThemeService } from '../../../../services/themes/common/workbenchThemeService.js';
 import { ITreeContextMenuEvent, TreeVisibility } from '../../../../../base/browser/ui/tree/tree.js';
-import { MenuId, MenuRegistry, Action2, registerAction2 } from '../../../../../platform/actions/common/actions.js';
+import { MenuId, Action2, registerAction2 } from '../../../../../platform/actions/common/actions.js';
 import { ITelemetryService } from '../../../../../platform/telemetry/common/telemetry.js';
 import { ExplorerItem, NewExplorerItem } from '../../common/explorerModel.js';
 import { ResourceLabels, createFileIconThemableTreeContainerScope } from '../../../../browser/labels.js';
@@ -48,7 +48,7 @@ import { IAsyncDataTreeViewState } from '../../../../../base/browser/ui/tree/asy
 import { FuzzyScore } from '../../../../../base/common/filters.js';
 import { IClipboardService } from '../../../../../platform/clipboard/common/clipboardService.js';
 import { IFileService, FileSystemProviderCapabilities } from '../../../../../platform/files/common/files.js';
-import { DisposableStore, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+import { toDisposable } from '../../../../../base/common/lifecycle.js';
 import { Event } from '../../../../../base/common/event.js';
 import { IViewDescriptorService } from '../../../../common/views.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
@@ -57,7 +57,7 @@ import { IUriIdentityService } from '../../../../../platform/uriIdentity/common/
 import { EditorResourceAccessor, SideBySideEditor } from '../../../../common/editor.js';
 import { IExplorerService, IExplorerView } from '../files.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
-import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
 import { EditorOpenSource } from '../../../../../platform/editor/common/editor.js';
 import { AbstractTreePart } from '../../../../../base/browser/ui/tree/abstractTree.js';
@@ -204,7 +204,7 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 	private projectPinnedContext: IContextKey<boolean>;
 	private projectStarredContext: IContextKey<boolean>;
 	private resourceMoveableToTrash: IContextKey<boolean>;
-	private readonly tagSubmenuDisposables = this._register(new MutableDisposable<DisposableStore>());
+	private lastContextMenuAnchor: ProjectTagPopoverAnchor;
 	private tagFilterBanner: IProjectTagFilterBannerHandle | undefined;
 	private readonly projectTags: IAdeProjectTagsService | undefined;
 
@@ -957,11 +957,8 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		this.setContextKeys(stat);
 
 		const selection = this.tree.getSelection();
-		if (stat && stat.isRoot && this.projectTags) {
-			const selectedRoots = selection && selection.indexOf(stat) >= 0
-				? selection.filter((item): item is ExplorerItem => item instanceof ExplorerItem && item.isRoot).map(item => item.resource)
-				: [stat.resource];
-			this.refreshProjectTagSubmenu(selectedRoots.length ? selectedRoots : [stat.resource], DOM.isHTMLElement(anchor) ? anchor : this.element);
+		if (stat && stat.isRoot) {
+			this.lastContextMenuAnchor = anchor;
 		}
 
 		const roots = this.explorerService.roots; // If the click is outside of the elements pass the root resource if there is only one root. If there are multiple roots pass empty object.
@@ -1165,57 +1162,9 @@ export class ExplorerView extends ViewPane implements IExplorerView {
 		await promise;
 	}
 
-	private refreshProjectTagSubmenu(targets: readonly URI[], anchor: HTMLElement): void {
-		const tagsService = this.projectTags;
-		if (!tagsService) { return; }
-		const subStore = new DisposableStore();
-		this.tagSubmenuDisposables.value = subStore;
-		const allTags = tagsService.getAllTags();
-		const builtins = allTags.filter(t => t.builtin);
-		const customs = allTags.filter(t => !t.builtin);
-		const hasAnyTag = targets.some(uri => tagsService.getTagIdsForProject(uri).length > 0);
-
-		const registerTagToggle = (tagId: string, label: string, groupName: string, order: number) => {
-			const cmdId = `workbench.action.projects.toggleTag.${tagId}`;
-			const isChecked = targets.length > 0 && targets.every(uri => tagsService.hasTag(uri, tagId));
-			subStore.add(CommandsRegistry.registerCommand(cmdId, () => {
-				tagsService.toggleTag(targets, tagId);
-			}));
-			subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
-				command: {
-					id: cmdId,
-					title: label,
-					toggled: isChecked ? ContextKeyExpr.true() : ContextKeyExpr.false(),
-				},
-				group: groupName,
-				order,
-			}));
-		};
-
-		builtins.forEach((tag, idx) => registerTagToggle(tag.id, tag.label, '1_builtin', idx));
-		customs.forEach((tag, idx) => registerTagToggle(tag.id, tag.label, '2_custom', idx));
-
-		const createCmdId = 'workbench.action.projects.tag.createInline';
-		subStore.add(CommandsRegistry.registerCommand(createCmdId, () => {
-			promptCreateProjectTag(anchor, tagsService, targets);
-		}));
-		subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
-			command: { id: createCmdId, title: adeBi('New Tag…', '新建标签…') },
-			group: '3_manage',
-			order: 1,
-		}));
-
-		if (hasAnyTag) {
-			const clearCmdId = 'workbench.action.projects.tag.clearTargets';
-			subStore.add(CommandsRegistry.registerCommand(clearCmdId, () => {
-				tagsService.clearTags(targets);
-			}));
-			subStore.add(MenuRegistry.appendMenuItem(ExplorerProjectTagsSubmenuId, {
-				command: { id: clearCmdId, title: adeBi('Clear Tags', '清除标签') },
-				group: '3_manage',
-				order: 2,
-			}));
-		}
+	openProjectTagPicker(targets: readonly URI[]): void {
+		if (!this.projectTags || !targets.length) { return; }
+		openProjectTagPickerPopover(this.lastContextMenuAnchor ?? this.element, targets, this.projectTags);
 	}
 
 	openTagFilterMenu(): void {
