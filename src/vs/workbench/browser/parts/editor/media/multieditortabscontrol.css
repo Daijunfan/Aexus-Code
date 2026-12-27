@@ -524,25 +524,88 @@
 	opacity: 0;
 }
 
-/* Session tab quick-pin button & locked-tab accent (fixed width avoids hover reflow) */
-.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions,
-.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-actions > .monaco-action-bar {
-	width: 44px;
-	flex-shrink: 0;
-}
-
+/* Session tab quick-pin button & locked-tab accent:
+ * - Inactive clean session tabs reclaim full width (zero 54px dead space).
+ * - Active non-hovered session tabs reserve only standard 1-icon close width (~28px) and hide pin.
+ * - Hover/focus expands the absolute .tab-actions overlay with a matching background + left fade
+ *   so pin + close never overlap text and never trigger horizontal tab-bar jitter/reflow. */
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky) > .tab-label {
 	min-width: 0;
 }
 
-/* Reserve full two-icon action width in Modern UI / connected tabs so quick-pin never overlaps tab text */
-.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off),
-.modern-ui-tabs.modern-ui-connected-editor-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container:not(.wrapping) .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):not(.connected-tab-upper-row) {
-	--modern-ui-tab-action-padding: 54px;
-}
-
 .monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin > .tab-actions .actions-container {
 	gap: 2px;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky):not(:hover):not(:focus-within) > .tab-actions .action-label.codicon-pin {
+	display: none;
+}
+
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky):is(:hover, :focus-within) > .tab-actions .action-label.codicon-pin {
+	display: flex;
+}
+
+/* Classic (non-Modern-UI) tabs: expand action container only on hover/focus */
+.monaco-workbench:not(.modern-ui-tabs) .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky):is(:hover, :focus-within) > .tab-actions,
+.monaco-workbench:not(.modern-ui-tabs) .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:not(.sticky):is(:hover, :focus-within) > .tab-actions > .monaco-action-bar {
+	width: 44px;
+	flex-shrink: 0;
+}
+
+/* Modern UI: inactive clean non-sticky session tabs ALWAYS keep 8px right inset (even on hover/focus)
+ * so .sizing-fit tabs never jump +20px horizontally; .tab-actions overlays right-aligned with opaque bg + fade. */
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.active):not(.dirty):not(.sticky):not(.tab-actions-left):not(.close-action-off) {
+	padding-right: var(--vscode-spacing-size80) !important;
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.active):not(.dirty):not(.sticky):not(:hover):not(:focus-within):not(.close-action-off) > .tab-actions {
+	pointer-events: none;
+}
+
+/* Modern UI: hovered/focused non-sticky session tabs expand absolute overlay cleanly with opaque tab-fill bg + left fade */
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):is(:hover, :focus-within) {
+	--ade-tab-action-fade-bg: var(--modern-ui-editor-tab-hover-background, var(--vscode-tab-hoverBackground, var(--vscode-tab-inactiveBackground, var(--vscode-editorGroupHeader-tabsBackground))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container:not(.active) > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):is(:hover, :focus-within) {
+	--ade-tab-action-fade-bg: var(--modern-ui-editor-tab-unfocused-hover-background, var(--vscode-tab-unfocusedHoverBackground, var(--vscode-tab-unfocusedInactiveBackground, var(--vscode-editorGroupHeader-tabsBackground))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin.active:not(.sticky):not(.close-action-off):focus-within {
+	--ade-tab-action-fade-bg: var(--modern-ui-connected-tab-active-background, var(--modern-ui-editor-tab-active-background, var(--vscode-tab-activeBackground, var(--vscode-editor-background))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container:not(.active) > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin.active:not(.sticky):not(.close-action-off):focus-within {
+	--ade-tab-action-fade-bg: var(--modern-ui-connected-tab-active-background, var(--modern-ui-editor-tab-unfocused-active-background, var(--vscode-tab-unfocusedActiveBackground, var(--vscode-editor-background))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin.active:not(.sticky):not(.close-action-off):hover {
+	--ade-tab-action-fade-bg: var(--modern-ui-connected-tab-active-hover-background, var(--modern-ui-editor-tab-active-hover-background, var(--modern-ui-editor-tab-active-background, var(--vscode-tab-activeBackground, var(--vscode-editor-background)))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container:not(.active) > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin.active:not(.sticky):not(.close-action-off):hover {
+	--ade-tab-action-fade-bg: var(--modern-ui-connected-tab-active-hover-background, var(--modern-ui-editor-tab-unfocused-active-hover-background, var(--modern-ui-editor-tab-unfocused-active-background, var(--vscode-tab-unfocusedActiveBackground, var(--vscode-editor-background)))));
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):is(:hover, :focus-within) > .tab-actions {
+	width: 44px;
+	pointer-events: auto;
+	background-color: var(--ade-tab-action-fade-bg);
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):is(:hover, :focus-within) > .tab-actions > .monaco-action-bar {
+	width: 44px;
+}
+
+.modern-ui-tabs.monaco-workbench .part.editor > .content .editor-group-container > .title.tabs > .tabs-and-actions-container .tabs-container > .tab.has-quick-pin:not(.sticky):not(.close-action-off):not(.tab-actions-left):is(:hover, :focus-within) > .tab-actions::before {
+	content: '';
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: -14px;
+	width: 14px;
+	pointer-events: none;
+	background: linear-gradient(to right, transparent, var(--ade-tab-action-fade-bg));
 }
 
 .monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin > .tab-actions .action-label.codicon-pin,
@@ -550,8 +613,8 @@
 	opacity: 0;
 }
 
-.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin,
-.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:hover > .tab-actions .action-label.codicon-pin,
+.monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin:is(:hover, :focus-within) > .tab-actions .action-label.codicon-pin,
+.monaco-workbench .part.editor > .content .editor-group-container > .title .tabs-container > .tab.has-quick-pin:is(:hover, :focus-within) > .tab-actions .action-label.codicon-pin,
 .monaco-workbench .part.editor > .content .editor-group-container.active > .title .tabs-container > .tab.has-quick-pin > .tab-actions .action-label.codicon-pin:focus {
 	opacity: 0.65;
 }

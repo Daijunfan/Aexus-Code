@@ -390,4 +390,128 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		const serialized = JSON.parse(serializer.serialize(tab));
 		assert.strictEqual(serialized.label, '启动GPU工厂圆桌规划');
 	});
+
+	test('binds Codex /extension/panel/new tabs on paginated thread RPCs, prewarm-start, Cap\'n RPC setConversationPresented, direct tab messages, and chunked responses while ignoring multi-thread RPCs', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const mockWv = createMockOverlayWebview(store);
+		const codexInput = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#49dd551f-9df7-4e23-bec7-fdc31be87ec7'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: undefined,
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, mockWv.webview, {}));
+
+		const titles = new Map<string, string>();
+		const sessionsStub = {
+			getSessionTitle: (res: URI) => titles.get(res.toString()),
+			getEngineName: () => 'Codex',
+			applyExternalTitleUpdate: (res: URI, title: string) => { titles.set(res.toString(), title); },
+			notifySessionBound: () => { },
+			syncTitles: () => { },
+			refreshSessionTitle: async () => undefined,
+		} as unknown as IAdeSessionsService;
+		inst.stub(IAdeSessionsService, sessionsStub);
+		const group = { id: 1, editors: [codexInput] } as unknown as IEditorGroup;
+		inst.stub(IEditorGroupsService, {
+			groups: [group],
+			onDidAddGroup: Event.None,
+		} as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			onDidEditorsChange: Event.None as unknown as IEditorService['onDidEditorsChange'],
+			onDidVisibleEditorsChange: Event.None,
+		} as unknown as IEditorService);
+		store.add(inst.createInstance(AdeNativeSessionBinder));
+
+		const fireFromWebview = (message: unknown) => mockWv.onMessage.fire({ message, transfer: [] });
+		const fireToWebview = (message: unknown) => mockWv.onDidPostMessage.fire(message);
+		const boundUri = () => (codexInput as WebviewInput).agentSessionResource?.toString();
+
+		const pvzId = '01a2b090-3658-78f0-894f-47f4e6bac0a0';
+		const prewarmId = '11b2c090-3658-78f0-894f-47f4e6bac111';
+		const capnId = '22c3d090-3658-78f0-894f-47f4e6bac222';
+		const diffId = '33d4e090-3658-78f0-894f-47f4e6bac333';
+		const chunkedId = '44e5f090-3658-78f0-894f-47f4e6bac444';
+		const ignoredId = '55f60090-3658-78f0-894f-47f4e6bac555';
+
+		titles.set(`aexus-codex:/${pvzId}`, '重构植物大战僵尸续版');
+		titles.set(`aexus-codex:/${capnId}`, 'Cached Switch Thread');
+		titles.set(`aexus-codex:/${diffId}`, 'Plan Summary Thread');
+
+		// Multi-thread/background admin RPCs must NEVER falsely bind an unbound tab.
+		fireFromWebview({ type: 'mcp-request', request: { id: 'adm-1', method: 'thread/list', params: { threadId: ignoredId } } });
+		fireFromWebview({ type: 'mcp-request', request: { id: 'adm-2', method: 'thread/archive', params: { threadId: ignoredId } } });
+		assert.strictEqual(boundUri(), undefined);
+
+		// 1. Paginated Codex 26.1209 RPC (thread/turns/list & thread/items/list) binds immediately and resolves real title.
+		fireFromWebview({ type: 'mcp-request', request: { id: 'req-turns', method: 'thread/turns/list', params: { threadId: pvzId } } });
+		assert.strictEqual(boundUri(), `aexus-codex:/${pvzId}`);
+		assert.strictEqual(codexInput.getName(), '重构植物大战僵尸续版');
+
+		// 2. thread-prewarm-start tracks its request ID so subsequent mcp-response binds thread.id + title.
+		fireFromWebview({ type: 'thread-prewarm-start', request: { id: 'prewarm-1', method: 'thread/start', params: {} } });
+		fireToWebview({ type: 'mcp-response', message: { id: 'prewarm-1', result: { thread: { id: prewarmId, name: 'Prewarmed Session' } } } });
+		assert.strictEqual(boundUri(), `aexus-codex:/${prewarmId}`);
+		assert.strictEqual(titles.get(`aexus-codex:/${prewarmId}`), 'Prewarmed Session');
+
+		// 3. Real Cap'n Web pipeline frames (array & JSON-stringified) for setConversationPresented(surfaceId, uuid, true/false).
+		const capnId2 = '66f70090-3658-78f0-894f-47f4e6bac666';
+		titles.set(`aexus-codex:/${capnId2}`, 'Stringified Capn Thread');
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 0, ['setConversationPresented'], [['surface-1', ignoredId, false]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${prewarmId}`);
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 0, ['setConversationPresented'], [['surface-1', capnId, true]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${capnId}`);
+		assert.strictEqual(codexInput.getName(), 'Cached Switch Thread');
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: JSON.stringify(['push', ['pipeline', 0, ['setConversationPresented'], [['surface-1', ignoredId, false]]]]),
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${capnId}`);
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: JSON.stringify(['push', ['pipeline', 0, ['setConversationPresented'], [['surface-1', capnId2, true]]]]),
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${capnId2}`);
+		assert.strictEqual(codexInput.getName(), 'Stringified Capn Thread');
+
+		// 4. Direct per-tab messages (show-diff / show-plan-summary / update-diff-if-open) bind conversationId.
+		fireFromWebview({ type: 'show-diff', conversationId: diffId });
+		assert.strictEqual(boundUri(), `aexus-codex:/${diffId}`);
+		assert.strictEqual(codexInput.getName(), 'Plan Summary Thread');
+
+		// 5. navigate-in-new-editor-tab with replaceCurrentEditor=true binds /local/<uuid>; false does not.
+		fireFromWebview({ type: 'navigate-in-new-editor-tab', replaceCurrentEditor: false, path: `/local/${ignoredId}` });
+		assert.strictEqual(boundUri(), `aexus-codex:/${diffId}`);
+		fireFromWebview({ type: 'navigate-in-new-editor-tab', replaceCurrentEditor: true, path: `/local/${pvzId}` });
+		assert.strictEqual(boundUri(), `aexus-codex:/${pvzId}`);
+
+		// 6. Real codex-host-chunked-message-v1 token envelope ({ marker, kind: 'chunk', sequence: 1, tokens }) extracts thread.id + name without buffering multi-MB transcripts.
+		fireFromWebview({ type: 'mcp-request', request: { id: 'chunk-req-1', method: 'thread/resume', params: {} } });
+		fireToWebview({
+			marker: 'codex-host-chunked-message-v1',
+			kind: 'chunk',
+			transferId: 'tx-1',
+			sequence: 1,
+			tokens: [
+				{ type: 'object-start' },
+				{ type: 'key', value: 'type' }, { type: 'value', value: 'mcp-response' },
+				{ type: 'key', value: 'message' }, { type: 'object-start' },
+				{ type: 'key', value: 'id' }, { type: 'value', value: 'chunk-req-1' },
+				{ type: 'key', value: 'result' }, { type: 'object-start' },
+				{ type: 'key', value: 'thread' }, { type: 'object-start' },
+				{ type: 'key', value: 'id' }, { type: 'value', value: chunkedId },
+				{ type: 'key', value: 'name' }, { type: 'value', value: 'Large Rollout Session' },
+				{ type: 'key', value: 'turns' }, { type: 'array-start' },
+			],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${chunkedId}`);
+		assert.strictEqual(titles.get(`aexus-codex:/${chunkedId}`), 'Large Rollout Session');
+	});
 });

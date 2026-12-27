@@ -17,11 +17,21 @@ export const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
 export const CLAUDE_PANEL_VIEW_TYPE = 'mainThreadWebview-claudeVSCodePanel';
 
 const CODEX_BIND_REQUEST_METHODS = new Set(['thread/start', 'thread/startAeon', 'thread/fork', 'thread/resume']);
-const CODEX_IMMEDIATE_BIND_METHODS = new Set(['turn/start', 'turn/steer', 'thread/resume', 'thread/read']);
+const CODEX_MULTI_THREAD_METHODS = new Set(['thread/list', 'thread/archive', 'thread/unarchive', 'thread/search', 'thread/delete']);
+const CODEX_DIRECT_CONVERSATION_MESSAGE_TYPES = new Set(['show-diff', 'show-plan-summary', 'update-diff-if-open']);
+const CODEX_LOCAL_ROUTE_UUID_RE = /\/local\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+const CODEX_CHUNK_INSPECT_MAX_BYTES = 16_384;
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
 const PASSIVE_STREAMING_STALE_MS = 10 * 60 * 1000;
 const TITLE_RETRY_DELAY_MS = 5_000;
+
+export function isCodexSingleThreadMethod(method: string): boolean {
+	if (CODEX_MULTI_THREAD_METHODS.has(method)) {
+		return false;
+	}
+	return method.startsWith('thread/') || method.startsWith('turn/');
+}
 
 const CODEX_STREAM_START_METHODS = new Set(['turn/start', 'turn/steer']);
 const CODEX_STREAM_END_NOTIFICATIONS = new Set(['turn/completed', 'turn/failed', 'turn/aborted', 'turn/interrupted']);
@@ -131,6 +141,232 @@ export function extractCodexThreadIdFromState(rawState: string | undefined): str
 	} catch {
 		return undefined;
 	}
+}
+
+export function extractCodexPresentedConversationId(raw: unknown): string | undefined {
+	let root: unknown = raw;
+	if (typeof root === 'string') {
+		const rawText = root;
+		if (!rawText.includes('setConversationPresented')) {
+			return undefined;
+		}
+		try {
+			root = JSON.parse(rawText);
+		} catch {
+			// Fall back to bounded regex extraction on serialized Cap'n RPC frames (allowing nested array brackets).
+			const match = /"setConversationPresented"[\s\S]{0,160}?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"\s*,\s*(true|false)/i.exec(rawText);
+			return match && match[2].toLowerCase() === 'true' ? match[1] : undefined;
+		}
+	}
+
+	const extractFromArgList = (rawArgs: unknown): string | undefined => {
+		let args: unknown = rawArgs;
+		// Unwrap Cap'n Web's [[...args]] double-wrapped array literal escape (up to 2 layers).
+		for (let unwrap = 0; unwrap < 2; unwrap++) {
+			if (Array.isArray(args) && args.length === 1 && Array.isArray(args[0])) {
+				args = args[0];
+			}
+		}
+		if (!Array.isArray(args)) {
+			return undefined;
+		}
+		for (let i = 0; i < args.length; i++) {
+			if (isUuid(args[i])) {
+				const presented = args[i + 1];
+				if (presented === true) {
+					return args[i].trim();
+				}
+				if (presented === false) {
+					return undefined;
+				}
+			}
+		}
+		return undefined;
+	};
+
+	let visited = 0;
+	const walk = (node: unknown, depth: number): string | undefined => {
+		if (depth > 6 || visited >= 64 || node === null || node === undefined || typeof node !== 'object') {
+			return undefined;
+		}
+		visited++;
+
+		if (Array.isArray(node)) {
+			// Real Cap'n Web pipeline wire frame: ["pipeline", importId, ["setConversationPresented"], [[surfaceId, conversationId, presented]]]
+			if (node[0] === 'pipeline' && Array.isArray(node[2]) && node[2].includes('setConversationPresented')) {
+				return extractFromArgList(node[3]);
+			}
+			const idx = node.indexOf('setConversationPresented');
+			if (idx >= 0 && idx + 1 < node.length) {
+				const foundDirect = extractFromArgList(node.slice(idx + 1));
+				if (foundDirect) {
+					return foundDirect;
+				}
+			}
+			for (const item of node) {
+				const found = walk(item, depth + 1);
+				if (found) {
+					return found;
+				}
+			}
+			return undefined;
+		}
+
+		const rec = node as Record<string, unknown>;
+		if (rec.method === 'setConversationPresented' || rec.name === 'setConversationPresented') {
+			const args = Array.isArray(rec.args) ? rec.args : Array.isArray(rec.params) ? rec.params : undefined;
+			if (args) {
+				return extractFromArgList(args);
+			}
+			const cid = rec.conversationId ?? rec.threadId;
+			if (isUuid(cid)) {
+				return rec.presented === true ? cid.trim() : undefined;
+			}
+			return undefined;
+		}
+		for (const val of Object.values(rec)) {
+			const found = walk(val, depth + 1);
+			if (found) {
+				return found;
+			}
+		}
+		return undefined;
+	};
+
+	return walk(root, 0);
+}
+
+function extractChunkedTokensMcpResponseHint(
+	tokens: readonly unknown[],
+	pendingRequests: ReadonlyMap<string, number>,
+): { readonly id: string; readonly threadId: string; readonly title?: string } | undefined {
+	if (tokens.length === 0 || pendingRequests.size === 0) {
+		return undefined;
+	}
+	const limit = Math.min(tokens.length, 256);
+	let isMcpResponse = false;
+	let responseId: string | undefined;
+	let threadId: string | undefined;
+	let title: string | undefined;
+	let pendingKey: string | undefined;
+	let threadDepth: number | undefined;
+	let depth = 0;
+
+	for (let i = 0; i < limit; i++) {
+		const tok = asRecord(tokens[i]);
+		if (!tok || typeof tok.type !== 'string') {
+			continue;
+		}
+		if (tok.type === 'key' && typeof tok.value === 'string') {
+			pendingKey = tok.value;
+			continue;
+		}
+		if (tok.type === 'object-start' || tok.type === 'array-start') {
+			depth++;
+			if (pendingKey === 'thread' && tok.type === 'object-start' && threadDepth === undefined) {
+				threadDepth = depth;
+			}
+			pendingKey = undefined;
+			continue;
+		}
+		if (tok.type === 'container-end') {
+			if (threadDepth !== undefined && depth === threadDepth) {
+				threadDepth = undefined;
+			}
+			depth = Math.max(0, depth - 1);
+			pendingKey = undefined;
+			continue;
+		}
+		if (tok.type === 'value' && pendingKey !== undefined) {
+			const k = pendingKey;
+			pendingKey = undefined;
+			const v = tok.value;
+			if (k === 'type' && v === 'mcp-response') {
+				isMcpResponse = true;
+			} else if (k === 'id' && threadDepth === undefined && !responseId && (typeof v === 'string' || typeof v === 'number')) {
+				const candidate = String(v);
+				if (pendingRequests.has(candidate)) {
+					responseId = candidate;
+				}
+			} else if (((k === 'id' && threadDepth !== undefined) || k === 'threadId' || k === 'conversationId') && !threadId && isUuid(v)) {
+				threadId = v.trim();
+			} else if ((k === 'name' || k === 'title') && !title && typeof v === 'string') {
+				const trimmed = v.trim();
+				if (trimmed) {
+					title = trimmed;
+				}
+			}
+		}
+	}
+
+	if (!isMcpResponse || !responseId || !threadId) {
+		return undefined;
+	}
+	return { id: responseId, threadId, title };
+}
+
+function extractChunkedMcpResponseHint(
+	rawChunkText: string,
+	pendingRequests: ReadonlyMap<string, number>,
+): { readonly id: string; readonly threadId: string; readonly title?: string } | undefined {
+	if (!rawChunkText || pendingRequests.size === 0) {
+		return undefined;
+	}
+	const head = rawChunkText.length > CODEX_CHUNK_INSPECT_MAX_BYTES
+		? rawChunkText.slice(0, CODEX_CHUNK_INSPECT_MAX_BYTES)
+		: rawChunkText;
+	if (!head.includes('mcp-response') && !head.includes('"result"')) {
+		return undefined;
+	}
+	try {
+		const parsed = asRecord(JSON.parse(head));
+		if (parsed && parsed.type === 'mcp-response') {
+			const body = asRecord(parsed.message) ?? asRecord(parsed.response) ?? parsed;
+			const id = (typeof body.id === 'string' || typeof body.id === 'number') ? String(body.id) : undefined;
+			if (!id || !pendingRequests.has(id)) {
+				return undefined;
+			}
+			const result = asRecord(body.result);
+			const thread = asRecord(result?.thread);
+			const threadId = thread?.id ?? result?.threadId;
+			if (!isUuid(threadId)) {
+				return undefined;
+			}
+			const title = typeof thread?.name === 'string'
+				? thread.name
+				: typeof thread?.title === 'string'
+					? thread.title
+					: typeof result?.title === 'string'
+						? result.title
+						: typeof result?.name === 'string'
+							? result.name
+							: undefined;
+			return { id, threadId: threadId.trim(), title: title?.trim() || undefined };
+		}
+	} catch {
+		// Multi-chunk truncated JSON prefix: inspect bounded header fields safely without buffering full payload.
+	}
+
+	const idMatch = /"id"\s*:\s*(?:"([^"\\]+)"|(\d+))/.exec(head);
+	const id = idMatch?.[1] ?? idMatch?.[2];
+	if (!id || !pendingRequests.has(id)) {
+		return undefined;
+	}
+	const threadMatch = /"thread"\s*:\s*\{[^{}]{0,512}"id"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(head)
+		?? /"(?:threadId|conversationId)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i.exec(head);
+	if (!threadMatch?.[1]) {
+		return undefined;
+	}
+	const titleMatch = /"(?:name|title)"\s*:\s*"((?:[^"\\]|\\.){1,160})"/.exec(head);
+	let title: string | undefined;
+	if (titleMatch?.[1]) {
+		try {
+			title = JSON.parse(`"${titleMatch[1]}"`) as string;
+		} catch {
+			title = titleMatch[1];
+		}
+	}
+	return { id, threadId: threadMatch[1], title: title?.trim() || undefined };
 }
 
 /**
@@ -300,9 +536,85 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			}
 		};
 
+		const recordPendingRequest = (rawId: unknown) => {
+			if (typeof rawId === 'string' || typeof rawId === 'number') {
+				const now = Date.now();
+				prunePending(now);
+				pendingRequests.set(String(rawId), now);
+			}
+		};
+
+		const handleMcpResponseBody = (body: Record<string, unknown>) => {
+			const id = (typeof body.id === 'string' || typeof body.id === 'number') ? String(body.id) : undefined;
+			if (!id || !pendingRequests.has(id)) {
+				return;
+			}
+			const sentAt = pendingRequests.get(id)!;
+			pendingRequests.delete(id);
+			if (Date.now() - sentAt > PENDING_REQUEST_TTL_MS) {
+				return;
+			}
+			const result = asRecord(body.result);
+			const thread = asRecord(result?.thread);
+			const threadId = thread?.id ?? result?.threadId ?? result?.conversationId;
+			if (isUuid(threadId)) {
+				const resource = URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() });
+				const rawTitle = typeof thread?.name === 'string'
+					? thread.name
+					: typeof thread?.title === 'string'
+						? thread.title
+						: typeof result?.title === 'string'
+							? result.title
+							: typeof result?.name === 'string'
+								? result.name
+								: undefined;
+				const trimmedTitle = rawTitle?.trim();
+				if (trimmedTitle && !isGenericSessionTitle(trimmedTitle)) {
+					this.sessions.applyExternalTitleUpdate?.(resource, trimmedTitle, false);
+				}
+				this.bindInput(input, resource);
+			}
+		};
+
 		store.add(input.webview.onMessage(({ message }) => {
 			const msg = asRecord(message);
-			if (!msg || msg.type !== 'mcp-request') {
+			if (!msg || typeof msg.type !== 'string') {
+				return;
+			}
+			if (msg.type === 'thread-prewarm-start') {
+				const req = asRecord(msg.request) ?? msg;
+				recordPendingRequest(req.id);
+				const params = asRecord(req.params);
+				const threadId = params?.threadId ?? params?.conversationId;
+				if (isUuid(threadId)) {
+					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() }));
+				}
+				return;
+			}
+			if (CODEX_DIRECT_CONVERSATION_MESSAGE_TYPES.has(msg.type)) {
+				const cid = msg.conversationId ?? msg.threadId;
+				if (isUuid(cid)) {
+					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + cid.trim() }));
+				}
+				return;
+			}
+			if (msg.type === 'navigate-in-new-editor-tab') {
+				if (msg.replaceCurrentEditor === true && typeof msg.path === 'string') {
+					const routeMatch = CODEX_LOCAL_ROUTE_UUID_RE.exec(msg.path);
+					if (routeMatch?.[1]) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + routeMatch[1] }));
+					}
+				}
+				return;
+			}
+			if (msg.type === 'vscode-capn-rpc-message') {
+				const presentedId = extractCodexPresentedConversationId(msg.message ?? msg);
+				if (presentedId) {
+					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + presentedId }));
+				}
+				return;
+			}
+			if (msg.type !== 'mcp-request') {
 				return;
 			}
 			const req = asRecord(msg.request) ?? msg;
@@ -311,26 +623,25 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 			if (!method) {
 				return;
 			}
-			if (CODEX_BIND_REQUEST_METHODS.has(method) && (typeof req.id === 'string' || typeof req.id === 'number')) {
-				const now = Date.now();
-				prunePending(now);
-				pendingRequests.set(String(req.id), now);
+			if (CODEX_BIND_REQUEST_METHODS.has(method)) {
+				recordPendingRequest(req.id);
 			}
-			if (CODEX_IMMEDIATE_BIND_METHODS.has(method) && isUuid(params?.threadId)) {
-				this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }));
+			const targetThreadId = params?.threadId ?? params?.conversationId;
+			if (isCodexSingleThreadMethod(method) && isUuid(targetThreadId)) {
+				this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + targetThreadId.trim() }));
 			}
 			if (CODEX_STREAM_START_METHODS.has(method)) {
-				const targetRes = isUuid(params?.threadId)
-					? URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() })
+				const targetRes = isUuid(targetThreadId)
+					? URI.from({ scheme: 'aexus-codex', path: '/' + targetThreadId.trim() })
 					: input.agentSessionResource;
 				this.setStreaming(input, targetRes, true);
 			}
-			if (method === 'thread/name/set' && isUuid(params?.threadId)) {
-				const rawName = typeof params.name === 'string' ? params.name : (typeof params.threadName === 'string' ? params.threadName : undefined);
+			if (method === 'thread/name/set' && isUuid(targetThreadId)) {
+				const rawName = typeof params?.name === 'string' ? params.name : (typeof params?.threadName === 'string' ? params.threadName : undefined);
 				const trimmed = rawName?.trim();
 				if (trimmed) {
 					this.sessions.applyExternalTitleUpdate?.(
-						URI.from({ scheme: 'aexus-codex', path: '/' + params.threadId.trim() }),
+						URI.from({ scheme: 'aexus-codex', path: '/' + targetThreadId.trim() }),
 						trimmed,
 						true,
 					);
@@ -344,35 +655,49 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				return;
 			}
 			if (msg.type === 'mcp-response') {
-				const body = asRecord(msg.message) ?? asRecord(msg.response) ?? msg;
-				const id = (typeof body.id === 'string' || typeof body.id === 'number') ? String(body.id) : undefined;
-				if (!id || !pendingRequests.has(id)) {
-					return;
-				}
-				const sentAt = pendingRequests.get(id)!;
-				pendingRequests.delete(id);
-				if (Date.now() - sentAt > PENDING_REQUEST_TTL_MS) {
-					return;
-				}
-				const result = asRecord(body.result);
-				const thread = asRecord(result?.thread);
-				const threadId = thread?.id ?? result?.threadId;
-				if (isUuid(threadId)) {
-					const resource = URI.from({ scheme: 'aexus-codex', path: '/' + threadId.trim() });
-					const rawTitle = typeof thread?.name === 'string'
-						? thread.name
-						: typeof thread?.title === 'string'
-							? thread.title
-							: typeof result?.title === 'string'
-								? result.title
-								: typeof result?.name === 'string'
-									? result.name
-									: undefined;
-					const trimmedTitle = rawTitle?.trim();
-					if (trimmedTitle && !isGenericSessionTitle(trimmedTitle)) {
-						this.sessions.applyExternalTitleUpdate?.(resource, trimmedTitle, false);
+				handleMcpResponseBody(asRecord(msg.message) ?? asRecord(msg.response) ?? msg);
+				return;
+			}
+			if ((msg.marker === 'codex-host-chunked-message-v1' || msg.type === 'codex-host-chunked-message-v1') && pendingRequests.size > 0) {
+				const applyChunkHint = (hint: { readonly id: string; readonly threadId: string; readonly title?: string } | undefined) => {
+					if (!hint) {
+						return;
 					}
-					this.bindInput(input, resource);
+					const sentAt = pendingRequests.get(hint.id);
+					if (sentAt === undefined) {
+						return;
+					}
+					pendingRequests.delete(hint.id);
+					if (Date.now() - sentAt <= PENDING_REQUEST_TTL_MS) {
+						const resource = URI.from({ scheme: 'aexus-codex', path: '/' + hint.threadId });
+						if (hint.title && !isGenericSessionTitle(hint.title)) {
+							this.sessions.applyExternalTitleUpdate?.(resource, hint.title, false);
+						}
+						this.bindInput(input, resource);
+					}
+				};
+				const rawInner = asRecord(msg.message);
+				if (rawInner && rawInner.type === 'mcp-response') {
+					handleMcpResponseBody(asRecord(rawInner.message) ?? asRecord(rawInner.response) ?? rawInner);
+					return;
+				}
+				// Real Codex host chunked envelope: { marker: 'codex-host-chunked-message-v1', kind: 'chunk', transferId, sequence: 1, tokens }
+				if (msg.kind === 'chunk' && msg.sequence === 1 && Array.isArray(msg.tokens)) {
+					applyChunkHint(extractChunkedTokensMcpResponseHint(msg.tokens, pendingRequests));
+					return;
+				}
+				const chunkIndex = typeof msg.chunkIndex === 'number' ? msg.chunkIndex : typeof msg.index === 'number' ? msg.index : 0;
+				const chunkText = typeof msg.chunk === 'string'
+					? msg.chunk
+					: typeof msg.data === 'string'
+						? msg.data
+						: typeof msg.payload === 'string'
+							? msg.payload
+							: typeof msg.text === 'string'
+								? msg.text
+								: undefined;
+				if (chunkIndex === 0 && chunkText) {
+					applyChunkHint(extractChunkedMcpResponseHint(chunkText, pendingRequests));
 				}
 				return;
 			}
