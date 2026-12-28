@@ -9,8 +9,7 @@ import { Emitter, Event } from '../../../../base/common/event.js';
 import { DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { isWeb } from '../../../../base/common/platform.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
-import * as nls from '../../../../nls.js';
-import { IContextKeyService, IScopedContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+import { IContextKeyService, IScopedContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
@@ -21,6 +20,7 @@ import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IOverlayWebview } from '../../webview/browser/webview.js';
 import { WebviewWindowDragMonitor } from '../../webview/browser/webviewWindowDragMonitor.js';
 import { WebviewInput } from './webviewEditorInput.js';
+import { CONTEXT_ACTIVE_WEBVIEW_PANEL_ID, IWebviewWorkbenchService } from './webviewWorkbenchService.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IHostService } from '../../../services/host/browser/host.js';
@@ -28,13 +28,7 @@ import { Part } from '../../../browser/part.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { isHTMLElement } from '../../../../base/browser/dom.js';
 
-/**
- * Tracks the id of the actively focused webview.
- */
-export const CONTEXT_ACTIVE_WEBVIEW_PANEL_ID = new RawContextKey<string>('activeWebviewPanelId', '', {
-	type: 'string',
-	description: nls.localize('context.activeWebviewId', "The viewType of the currently active webview panel."),
-});
+export { CONTEXT_ACTIVE_WEBVIEW_PANEL_ID };
 
 export class WebviewEditor extends EditorPane {
 
@@ -44,6 +38,7 @@ export class WebviewEditor extends EditorPane {
 	private _visible = false;
 	private _isDisposed = false;
 	private _clippingContainer?: HTMLElement;
+	private _deferredResolveInput?: WebviewInput;
 
 	private readonly _webviewVisibleDisposables = this._register(new DisposableStore());
 	private readonly _onFocusWindowHandler = this._register(new MutableDisposable());
@@ -63,6 +58,7 @@ export class WebviewEditor extends EditorPane {
 		@IWorkbenchLayoutService private readonly _workbenchLayoutService: IWorkbenchLayoutService,
 		@IHostService private readonly _hostService: IHostService,
 		@IContextKeyService private readonly _contextKeyService: IContextKeyService,
+		@IWebviewWorkbenchService private readonly _webviewWorkbenchService: IWebviewWorkbenchService,
 	) {
 		super(WebviewEditor.ID, group, telemetryService, themeService, storageService);
 	}
@@ -90,6 +86,7 @@ export class WebviewEditor extends EditorPane {
 
 	public override dispose(): void {
 		this._isDisposed = true;
+		this._deferredResolveInput = undefined;
 
 		this._element?.remove();
 		this._element = undefined;
@@ -126,7 +123,18 @@ export class WebviewEditor extends EditorPane {
 		this._visible = visible;
 		if (this.input instanceof WebviewInput && this.webview) {
 			if (visible) {
-				this.claimWebview(this.input);
+				const input = this.input;
+				if (this._deferredResolveInput === input) {
+					this._deferredResolveInput = undefined;
+					void Promise.resolve(input.resolve()).then(() => {
+						if (!this._isDisposed && this._visible && this.input === input) {
+							this.claimWebview(input);
+						}
+					}).catch(() => { /* ignore */ });
+				} else {
+					this.claimWebview(input);
+				}
+				this._webviewWorkbenchService.revivePendingWebview?.(input);
 			} else {
 				this.webview.release(this);
 			}
@@ -135,6 +143,7 @@ export class WebviewEditor extends EditorPane {
 	}
 
 	public override clearInput() {
+		this._deferredResolveInput = undefined;
 		if (this.webview) {
 			this.webview.release(this);
 			this._webviewVisibleDisposables.clear();
@@ -155,6 +164,14 @@ export class WebviewEditor extends EditorPane {
 		}
 
 		await super.setInput(input, options, context, token);
+
+		if (input instanceof WebviewInput && Boolean((this.group as { readonly pageHidden?: boolean }).pageHidden)) {
+			this._deferredResolveInput = input;
+			input.updateGroup(this.group.id);
+			return;
+		}
+
+		this._deferredResolveInput = undefined;
 		await input.resolve();
 
 		if (token.isCancellationRequested || this._isDisposed) {

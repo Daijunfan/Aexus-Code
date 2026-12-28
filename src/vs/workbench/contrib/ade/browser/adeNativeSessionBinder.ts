@@ -8,7 +8,7 @@ import { Disposable, DisposableStore, IDisposable } from '../../../../base/commo
 import { isEqual } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
-import { IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { IAdeSessionsService, isGenericSessionTitle } from './adeSessionsService.js';
@@ -25,6 +25,17 @@ const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
 const PASSIVE_STREAMING_STALE_MS = 3 * 60 * 1000;
 const TITLE_RETRY_DELAYS_MS = [5_000, 10_000] as const; // Retries at +5s and +15s after bind
+const CODEX_RECOVERY_COOLDOWN_MS = 15_000;
+const CODEX_RECOVERY_WINDOW_MS = 60_000;
+const CODEX_RECOVERY_MAX_PER_WINDOW = 2;
+
+export function isCodexStartupErrorHtml(html: string | undefined): boolean {
+	if (typeof html !== 'string' || !html) {
+		return false;
+	}
+	return html.includes('<title>Codex could not start</title>')
+		|| (html.includes('Codex could not start') && html.includes('could not start its user interface'));
+}
 
 const CODEX_CAPN_TURN_BIND_METHODS = new Set([
 	'startTurn',
@@ -460,6 +471,8 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 
 	private readonly tracked = new Map<WebviewInput, DisposableStore>();
 	private readonly pendingTitleRetries = new Map<WebviewInput, IDisposable>();
+	private readonly inFlightRecoveries = new WeakSet<WebviewInput>();
+	private readonly recoveryHistory = new Map<string, number[]>();
 
 	constructor(
 		@IEditorService private readonly editors: IEditorService,
@@ -469,9 +482,25 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		super();
 
 		this._register(this.editors.onDidEditorsChange(() => this.scanAllEditors()));
-		this._register(this.editors.onDidVisibleEditorsChange(() => this.scanAllEditors()));
+		this._register(this.editors.onDidVisibleEditorsChange(() => {
+			this.scanAllEditors();
+			this.checkVisibleCodexStartupErrors();
+		}));
+		if (this.editors.onDidActiveEditorChange) {
+			this._register(this.editors.onDidActiveEditorChange(() => {
+				this.scanAllEditors();
+				this.checkVisibleCodexStartupErrors();
+			}));
+		}
+		if (this.groups.onDidChangeActiveGroup) {
+			this._register(this.groups.onDidChangeActiveGroup(() => {
+				this.scanAllEditors();
+				this.checkVisibleCodexStartupErrors();
+			}));
+		}
 		this._register(this.groups.onDidAddGroup(() => this.scanAllEditors()));
 		this.scanAllEditors();
+		this.checkVisibleCodexStartupErrors();
 	}
 
 	override dispose(): void {
@@ -610,8 +639,123 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		}
 	}
 
+	private findVisibleActiveGroup(input: WebviewInput): IEditorGroup | undefined {
+		for (const group of this.groups.groups) {
+			const pageHidden = Boolean((group as { readonly pageHidden?: boolean }).pageHidden);
+			if (!pageHidden && group.activeEditor === input) {
+				return group;
+			}
+		}
+		return undefined;
+	}
+
+	private checkVisibleCodexStartupErrors(): void {
+		for (const group of this.groups.groups) {
+			const pageHidden = Boolean((group as { readonly pageHidden?: boolean }).pageHidden);
+			if (pageHidden) {
+				continue;
+			}
+			const active = group.activeEditor;
+			if (active instanceof WebviewInput && active.viewType === CODEX_EDITOR_VIEW_TYPE) {
+				this.maybeRecoverCodexStartupError(active);
+			}
+		}
+	}
+
+	private maybeRecoverCodexStartupError(input: WebviewInput): void {
+		if (this._store.isDisposed || input.isDisposed() || input.viewType !== CODEX_EDITOR_VIEW_TYPE) {
+			return;
+		}
+		if (!isCodexStartupErrorHtml(input.webview.currentHtml)) {
+			return;
+		}
+		const group = this.findVisibleActiveGroup(input);
+		if (!group || this.inFlightRecoveries.has(input)) {
+			return;
+		}
+
+		const boundSession = input.agentSessionResource;
+		const targetUri = boundSession?.scheme === 'aexus-codex' && boundSession.path.length > 1
+			? URI.from({ scheme: 'openai-codex', authority: 'route', path: '/local' + boundSession.path })
+			: input.resource;
+		if (!targetUri) {
+			return;
+		}
+
+		const recoveryKey = boundSession?.toString() ?? targetUri.toString();
+		const now = Date.now();
+		if (this.recoveryHistory.size > 128) {
+			for (const [k, list] of this.recoveryHistory) {
+				if (!list.length || now - list[list.length - 1] >= CODEX_RECOVERY_WINDOW_MS) {
+					this.recoveryHistory.delete(k);
+				}
+			}
+		}
+		const recent = (this.recoveryHistory.get(recoveryKey) ?? []).filter(ts => now - ts < CODEX_RECOVERY_WINDOW_MS);
+		if (recent.length >= CODEX_RECOVERY_MAX_PER_WINDOW) {
+			this.recoveryHistory.set(recoveryKey, recent);
+			return;
+		}
+		if (recent.length > 0 && now - recent[recent.length - 1] < CODEX_RECOVERY_COOLDOWN_MS) {
+			this.recoveryHistory.set(recoveryKey, recent);
+			return;
+		}
+		recent.push(now);
+		this.recoveryHistory.set(recoveryKey, recent);
+
+		this.inFlightRecoveries.add(input);
+		void this.recoverPoisonedCodexTab(group, input, targetUri, boundSession);
+	}
+
+	private async recoverPoisonedCodexTab(
+		group: IEditorGroup,
+		input: WebviewInput,
+		targetUri: URI,
+		boundSession: URI | undefined,
+	): Promise<void> {
+		try {
+			if (this._store.isDisposed || input.isDisposed()) {
+				return;
+			}
+			const index = group.getIndexOfEditor(input);
+			if (index < 0) {
+				return;
+			}
+			const pinned = group.isPinned(input);
+			const sticky = group.isSticky(input);
+			const closed = await group.closeEditor(input, { preserveFocus: false });
+			if (!closed || this._store.isDisposed) {
+				return;
+			}
+			const pane = await this.editors.openEditor({
+				resource: targetUri,
+				options: {
+					index,
+					pinned,
+					sticky,
+					override: CODEX_EDITOR_VIEW_TYPE,
+				},
+			}, group);
+			if (pane?.input instanceof WebviewInput && boundSession && !pane.input.agentSessionResource) {
+				this.bindInput(pane.input, boundSession);
+			}
+		} catch {
+			// Best-effort self-healing; never throw unhandled rejections on recovery failure.
+		} finally {
+			this.inFlightRecoveries.delete(input);
+		}
+	}
+
 	private attachCodex(input: WebviewInput, store: DisposableStore): void {
 		const pendingRequests = new Map<string, number>();
+
+		if (input.webview.onDidChangeHtml) {
+			store.add(input.webview.onDidChangeHtml(html => {
+				if (isCodexStartupErrorHtml(html)) {
+					this.maybeRecoverCodexStartupError(input);
+				}
+			}));
+		}
 
 		const bindFromState = (rawState: string | undefined) => {
 			const stateId = extractCodexThreadIdFromState(rawState);

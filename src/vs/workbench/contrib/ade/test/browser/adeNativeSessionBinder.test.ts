@@ -27,6 +27,7 @@ import {
 	extractCodexCapnRpcCall,
 	extractCodexCapnRpcCreatedConversationId,
 	extractCodexThreadIdFromState,
+	isCodexStartupErrorHtml,
 	isNativeWebviewStreaming,
 } from '../../browser/adeNativeSessionBinder.js';
 import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
@@ -36,19 +37,27 @@ function createMockOverlayWebview(store: ReturnType<typeof ensureNoDisposablesAr
 	const onMessage = store.add(new Emitter<WebviewMessageReceivedEvent>());
 	const onDidPostMessage = store.add(new Emitter<unknown>());
 	const onDidUpdateState = store.add(new Emitter<string | undefined>());
+	const onDidChangeHtml = store.add(new Emitter<string>());
+	let currentHtml = '';
 	const webview = new class extends mock<IOverlayWebview>() {
 		override origin = 'test-origin';
 		override options = {};
 		override contentOptions = {};
 		override extension = undefined;
 		override state = initialState;
+		override get currentHtml() { return currentHtml; }
 		override onMessage = onMessage.event;
 		override onDidPostMessage = onDidPostMessage.event;
 		override onDidUpdateState = onDidUpdateState.event;
+		override onDidChangeHtml = onDidChangeHtml.event;
+		override setHtml(html: string) {
+			currentHtml = html;
+			onDidChangeHtml.fire(html);
+		}
 		override setTitle() { }
 		override dispose() { }
 	}();
-	return { webview, onMessage, onDidPostMessage, onDidUpdateState };
+	return { webview, onMessage, onDidPostMessage, onDidUpdateState, onDidChangeHtml };
 }
 
 suite('AdeNativeSessionBinder & Webview titleOverride', () => {
@@ -667,5 +676,134 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 			title: '调研视频场景复刻方案-手动改名',
 			custom: true,
 		});
+	});
+
+	test('auto-recovers poisoned "Codex could not start" tabs on reveal preserving index/pinned/sticky and enforces cooldown', async () => {
+		const poisonedHtml = '<!doctype html><html><head><title>Codex could not start</title></head><body><h1>Codex could not start</h1><p>The extension could not start its user interface.</p></body></html>';
+		assert.strictEqual(isCodexStartupErrorHtml(poisonedHtml), true);
+		assert.strictEqual(isCodexStartupErrorHtml('<h1>Codex could not start</h1><p>The extension could not start its user interface.</p>'), true);
+		assert.strictEqual(isCodexStartupErrorHtml('<html><title>Codex</title><body>OK</body></html>'), false);
+		assert.strictEqual(isCodexStartupErrorHtml(undefined), false);
+
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+
+		const threadId = '01a2b535-1111-2222-3333-444455556666';
+		const sessionRes = URI.from({ scheme: 'aexus-codex', path: '/' + threadId });
+		const mockWv1 = createMockOverlayWebview(store);
+		const mockWv2 = createMockOverlayWebview(store);
+
+		const poisonedInput = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${threadId}`),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'PVZ-PM',
+			webviewTitle: 'PVZ-PM',
+			iconPath: undefined,
+		}, mockWv1.webview, {}));
+		poisonedInput.agentSessionResource = sessionRes;
+
+		const reopenedInput = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${threadId}`),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'PVZ-PM',
+			webviewTitle: 'PVZ-PM',
+			iconPath: undefined,
+		}, mockWv2.webview, {}));
+
+		const otherTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/local/99999999-1111-2222-3333-444455556666'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Other',
+			webviewTitle: 'Other',
+			iconPath: undefined,
+		}, createMockOverlayWebview(store).webview, {}));
+
+		let pageHidden = true;
+		const groupEditors: WebviewInput[] = [otherTab, poisonedInput];
+		let activeEditor: WebviewInput | undefined = poisonedInput;
+		const closedEditors: WebviewInput[] = [];
+		const reopenedCalls: Array<{ resource?: URI; options?: { index?: number; pinned?: boolean; sticky?: boolean; override?: string }; group?: IEditorGroup }> = [];
+
+		const group = {
+			id: 4,
+			get pageHidden() { return pageHidden; },
+			get editors() { return groupEditors; },
+			get activeEditor() { return activeEditor; },
+			getIndexOfEditor: (ed: WebviewInput) => groupEditors.indexOf(ed),
+			isPinned: () => true,
+			isSticky: () => true,
+			closeEditor: async (ed: WebviewInput) => {
+				closedEditors.push(ed);
+				const idx = groupEditors.indexOf(ed);
+				if (idx >= 0) {
+					groupEditors.splice(idx, 1);
+				}
+				if (activeEditor === ed) {
+					activeEditor = undefined;
+				}
+				return true;
+			},
+		} as unknown as IEditorGroup;
+
+		const onDidActiveEditorChange = store.add(new Emitter<void>());
+		const onDidVisibleEditorsChange = store.add(new Emitter<void>());
+		const onDidChangeActiveGroup = store.add(new Emitter<IEditorGroup>());
+		inst.stub(IEditorGroupsService, {
+			groups: [group],
+			onDidAddGroup: Event.None,
+			onDidChangeActiveGroup: onDidChangeActiveGroup.event,
+		} as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			onDidEditorsChange: Event.None as unknown as IEditorService['onDidEditorsChange'],
+			onDidVisibleEditorsChange: onDidVisibleEditorsChange.event,
+			onDidActiveEditorChange: onDidActiveEditorChange.event,
+			openEditor: async (
+				input: { resource?: URI; options?: { index?: number; pinned?: boolean; sticky?: boolean; override?: string } },
+				targetGroup?: IEditorGroup,
+			) => {
+				reopenedCalls.push({ resource: input.resource, options: input.options, group: targetGroup });
+				const idx = input.options?.index ?? groupEditors.length;
+				groupEditors.splice(idx, 0, reopenedInput);
+				activeEditor = reopenedInput;
+				return { input: reopenedInput };
+			},
+		} as unknown as IEditorService);
+		inst.stub(IAdeSessionsService, {
+			getSessionTitle: () => 'PVZ-PM',
+			getEngineName: () => 'Codex',
+			notifySessionBound: () => { },
+			syncTitles: () => { },
+		} as unknown as IAdeSessionsService);
+
+		store.add(inst.createInstance(AdeNativeSessionBinder));
+
+		// 1. Poisoned HTML arriving while group is pageHidden MUST NOT trigger recovery.
+		mockWv1.webview.setHtml(poisonedHtml);
+		await Promise.resolve();
+		assert.strictEqual(closedEditors.length, 0);
+		assert.strictEqual(reopenedCalls.length, 0);
+
+		// 2. Revealing the hidden page immediately recovers the tab at exact index=1, pinned=true, sticky=true.
+		pageHidden = false;
+		onDidChangeActiveGroup.fire(group);
+		await new Promise(resolve => setTimeout(resolve, 10));
+
+		assert.deepStrictEqual(closedEditors, [poisonedInput]);
+		assert.strictEqual(reopenedCalls.length, 1);
+		assert.strictEqual(reopenedCalls[0].resource?.toString(), `openai-codex://route/local/${threadId}`);
+		assert.deepStrictEqual(reopenedCalls[0].options, {
+			index: 1,
+			pinned: true,
+			sticky: true,
+			override: CODEX_EDITOR_VIEW_TYPE,
+		});
+		assert.strictEqual(reopenedCalls[0].group, group);
+		assert.strictEqual((reopenedInput as WebviewInput).agentSessionResource?.toString(), sessionRes.toString());
+
+		// 3. Cooldown guard: if reopened tab immediately hits startup error again within 15s, do NOT infinite-loop.
+		onDidVisibleEditorsChange.fire();
+		mockWv2.webview.setHtml(poisonedHtml);
+		await new Promise(resolve => setTimeout(resolve, 10));
+		assert.strictEqual(reopenedCalls.length, 1, '15s cooldown must prevent rapid retry loops');
 	});
 });

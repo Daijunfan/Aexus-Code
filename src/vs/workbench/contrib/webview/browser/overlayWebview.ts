@@ -34,6 +34,9 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 	private readonly _webviewEvents = this._register(new DisposableStore());
 
 	private _html = '';
+	private readonly _onDidChangeHtml = this._register(new Emitter<string>());
+	public readonly onDidChangeHtml = this._onDidChangeHtml.event;
+	public get currentHtml(): string { return this._html; }
 	private _title: string | undefined;
 	private _initialScrollProgress: number = 0;
 	private _state: string | undefined = undefined;
@@ -381,6 +384,7 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 	public setHtml(html: string) {
 		this._html = html;
 		this._withWebview(webview => webview.setHtml(html));
+		this._onDidChangeHtml.fire(html);
 	}
 
 	public setTitle(title: string) {

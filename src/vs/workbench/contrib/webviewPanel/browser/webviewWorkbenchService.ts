@@ -12,14 +12,23 @@ import { combinedDisposable, Disposable, IDisposable, toDisposable } from '../..
 import { EditorActivation } from '../../../../platform/editor/common/editor.js';
 import { createDecorator, IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
+import * as nls from '../../../../nls.js';
 import { GroupIdentifier } from '../../../common/editor.js';
 import { DiffEditorInput } from '../../../common/editor/diffEditorInput.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { ACTIVE_GROUP_TYPE, IEditorService, SIDE_GROUP_TYPE } from '../../../services/editor/common/editorService.js';
 import { IOverlayWebview, IWebviewService, WebviewInitInfo } from '../../webview/browser/webview.js';
-import { CONTEXT_ACTIVE_WEBVIEW_PANEL_ID } from './webviewEditor.js';
 import { WebviewIconPath, WebviewInput, WebviewInputInitInfo } from './webviewEditorInput.js';
+
+/**
+ * Tracks the id of the actively focused webview.
+ */
+export const CONTEXT_ACTIVE_WEBVIEW_PANEL_ID = new RawContextKey<string>('activeWebviewPanelId', '', {
+	type: 'string',
+	description: nls.localize('context.activeWebviewId', "The viewType of the currently active webview panel."),
+});
 
 export interface IWebViewShowOptions {
 	readonly group?: IEditorGroup | GroupIdentifier | ACTIVE_GROUP_TYPE | SIDE_GROUP_TYPE;
@@ -89,6 +98,12 @@ export interface IWebviewWorkbenchService {
 	 * Try to resolve a webview. This will block until a resolver is registered for the webview.
 	 */
 	resolveWebview(webview: WebviewInput, token: CancellationToken): Promise<void>;
+
+	/**
+	 * Try to revive a specific webview if it is currently parked in the revival pool
+	 * (for example, after its editor group transitions from `pageHidden` to visible).
+	 */
+	revivePendingWebview?(webview: WebviewInput): void;
 }
 
 /**
@@ -164,12 +179,14 @@ export class LazilyResolvedWebviewEditorInput extends WebviewInput {
 }
 
 
+interface IRevivalEntry {
+	readonly input: WebviewInput;
+	readonly promise: DeferredPromise<void>;
+	readonly disposable: IDisposable;
+}
+
 class RevivalPool {
-	private _awaitingRevival: Array<{
-		readonly input: WebviewInput;
-		readonly promise: DeferredPromise<void>;
-		readonly disposable: IDisposable;
-	}> = [];
+	private _awaitingRevival: IRevivalEntry[] = [];
 
 	public enqueueForRestoration(input: WebviewInput, token: CancellationToken): Promise<void> {
 		const promise = new DeferredPromise<void>();
@@ -177,7 +194,8 @@ class RevivalPool {
 		const remove = () => {
 			const index = this._awaitingRevival.findIndex(entry => input === entry.input);
 			if (index >= 0) {
-				this._awaitingRevival.splice(index, 1);
+				const [removed] = this._awaitingRevival.splice(index, 1);
+				removed.disposable.dispose();
 			}
 		};
 
@@ -194,15 +212,59 @@ class RevivalPool {
 		return promise.p;
 	}
 
-	public reviveFor(reviver: WebviewResolver, token: CancellationToken) {
-		const toRevive = this._awaitingRevival.filter(({ input }) => canRevive(reviver, input));
-		this._awaitingRevival = this._awaitingRevival.filter(({ input }) => !canRevive(reviver, input));
+	public reviveFor(reviver: WebviewResolver, token: CancellationToken, shouldDefer?: (input: WebviewInput) => boolean) {
+		const toRevive: IRevivalEntry[] = [];
+		const remaining: IRevivalEntry[] = [];
+		for (const entry of this._awaitingRevival) {
+			if (canRevive(reviver, entry.input) && !shouldDefer?.(entry.input)) {
+				toRevive.push(entry);
+			} else {
+				remaining.push(entry);
+			}
+		}
+		this._awaitingRevival = remaining;
 
 		for (const { input, promise: resolve, disposable } of toRevive) {
 			reviver.resolveWebview(input, token).then(x => resolve.complete(x), err => resolve.error(err)).finally(() => {
 				disposable.dispose();
 			});
 		}
+	}
+
+	public reviveMatching(revivers: Iterable<WebviewResolver>, shouldRevive: (input: WebviewInput) => boolean): void {
+		if (!this._awaitingRevival.length) {
+			return;
+		}
+		const reviverList = Array.from(revivers);
+		if (!reviverList.length) {
+			return;
+		}
+		const toRevive: Array<{ entry: IRevivalEntry; reviver: WebviewResolver }> = [];
+		const remaining: IRevivalEntry[] = [];
+		for (const entry of this._awaitingRevival) {
+			if (shouldRevive(entry.input)) {
+				const reviver = reviverList.find(r => canRevive(r, entry.input));
+				if (reviver) {
+					toRevive.push({ entry, reviver });
+					continue;
+				}
+			}
+			remaining.push(entry);
+		}
+		this._awaitingRevival = remaining;
+
+		for (const { entry: { input, promise: resolve, disposable }, reviver } of toRevive) {
+			reviver.resolveWebview(input, CancellationToken.None).then(x => resolve.complete(x), err => resolve.error(err)).finally(() => {
+				disposable.dispose();
+			});
+		}
+	}
+
+	public dispose(): void {
+		for (const entry of this._awaitingRevival) {
+			entry.disposable.dispose();
+		}
+		this._awaitingRevival = [];
 	}
 }
 
@@ -214,16 +276,22 @@ export class WebviewEditorService extends Disposable implements IWebviewWorkbenc
 	private readonly _revivalPool = new RevivalPool();
 
 	constructor(
-		@IEditorGroupsService editorGroupsService: IEditorGroupsService,
+		@IEditorGroupsService private readonly _editorGroupsService: IEditorGroupsService,
 		@IEditorService private readonly _editorService: IEditorService,
 		@IInstantiationService private readonly _instantiationService: IInstantiationService,
 		@IWebviewService private readonly _webviewService: IWebviewService,
 	) {
 		super();
 
-		this._register(editorGroupsService.registerContextKeyProvider({
+		this._register(toDisposable(() => this._revivalPool.dispose()));
+
+		this._register(this._editorGroupsService.registerContextKeyProvider({
 			contextKey: CONTEXT_ACTIVE_WEBVIEW_PANEL_ID,
 			getGroupContextKeyValue: (group) => this.getWebviewId(group.activeEditor),
+		}));
+
+		this._register(this._editorGroupsService.onDidChangeActiveGroup(() => {
+			this.reviveVisiblePending();
 		}));
 
 		this._register(_editorService.onDidActiveEditorChange(() => {
@@ -350,11 +418,28 @@ export class WebviewEditorService extends Disposable implements IWebviewWorkbenc
 		return webviewInput;
 	}
 
+	private isInputInPageHiddenGroup(webview: WebviewInput): boolean {
+		const group = this._editorGroupsService.groups.find(g => g.editors.includes(webview))
+			?? (typeof webview.group === 'number' ? this._editorGroupsService.getGroup(webview.group) : undefined);
+		return Boolean((group as { readonly pageHidden?: boolean } | undefined)?.pageHidden);
+	}
+
+	private reviveVisiblePending(): void {
+		this._revivalPool.reviveMatching(this._revivers, input => !input.isDisposed() && !this.isInputInPageHiddenGroup(input));
+	}
+
+	public revivePendingWebview(webview: WebviewInput): void {
+		if (webview.isDisposed() || this.isInputInPageHiddenGroup(webview)) {
+			return;
+		}
+		this._revivalPool.reviveMatching(this._revivers, input => input === webview);
+	}
+
 	public registerResolver(reviver: WebviewResolver): IDisposable {
 		this._revivers.add(reviver);
 
 		const cts = new CancellationTokenSource();
-		this._revivalPool.reviveFor(reviver, cts.token);
+		this._revivalPool.reviveFor(reviver, cts.token, input => this.isInputInPageHiddenGroup(input));
 
 		return toDisposable(() => {
 			this._revivers.delete(reviver);
@@ -383,6 +468,12 @@ export class WebviewEditorService extends Disposable implements IWebviewWorkbenc
 	}
 
 	public async resolveWebview(webview: WebviewInput, token: CancellationToken): Promise<void> {
+		if (this.isInputInPageHiddenGroup(webview)) {
+			if (!token.isCancellationRequested) {
+				return this._revivalPool.enqueueForRestoration(webview, token);
+			}
+			return;
+		}
 		const didRevive = await this.tryRevive(webview, token);
 		if (!didRevive && !token.isCancellationRequested) {
 			// A reviver may not be registered yet. Put into pool and resolve promise when we can revive

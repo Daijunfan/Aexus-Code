@@ -344,6 +344,16 @@ export interface IOverlayWebview extends IWebview {
 	release(claimant: any): void;
 
 	/**
+	 * The last HTML string set on this overlay webview.
+	 */
+	readonly currentHtml?: string;
+
+	/**
+	 * Fired whenever {@link setHtml} updates the overlay webview's HTML content.
+	 */
+	readonly onDidChangeHtml?: Event<string>;
+
+	/**
 	 * Sets the webview to be absolutely positioned on top of another element in the DOM.
 	 *
 	 * @param element Element to position the webview on top of. This element should
