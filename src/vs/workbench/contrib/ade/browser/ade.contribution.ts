@@ -139,6 +139,7 @@ import {
 	ADE_MEMORY_MAX_REMOTE_VIEWS_CONFIG_KEY,
 	ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY,
 	AdeSessionHibernationService,
+	DEFAULT_MAX_RESIDENT_WEBVIEWS,
 } from './adeSessionHibernation.js';
 import { registerAdeInspectorMultiDiffContributions } from './adeProjectMultiDiffSourceResolver.js';
 import { registerAdeTelemetryHudContribution } from './adeTelemetryHudContribution.js';
@@ -561,7 +562,7 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 		},
 		[ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY]: {
 			type: 'number',
-			default: 2,
+			default: DEFAULT_MAX_RESIDENT_WEBVIEWS,
 			minimum: 0,
 			maximum: 32,
 			scope: ConfigurationScope.APPLICATION,

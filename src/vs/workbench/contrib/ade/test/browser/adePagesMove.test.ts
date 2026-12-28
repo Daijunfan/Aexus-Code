@@ -37,7 +37,13 @@ import '../../browser/adeControl.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
 import { ADE_MAIN_PAGES_BACKUP_KEY, AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
-import { AdeSessionHibernationService, DEFAULT_MAX_RESIDENT_WEBVIEWS, HIDDEN_PAGE_IDLE_EVICT_MS } from '../../browser/adeSessionHibernation.js';
+import {
+	ACTIVE_PAGE_IDLE_EVICT_MS,
+	AdeSessionHibernationService,
+	DEFAULT_MAX_RESIDENT_WEBVIEWS,
+	HIDDEN_PAGE_IDLE_EVICT_MS,
+	MRU_GRACE_PERIOD_MS,
+} from '../../browser/adeSessionHibernation.js';
 import { CODEX_EDITOR_VIEW_TYPE } from '../../browser/adeNativeSessionBinder.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
@@ -648,9 +654,11 @@ suite('AdePages', () => {
 		assert.strictEqual(group.editors[0], blankCodex);
 	});
 
-	test('AdeSessionHibernationService uses tightened defaults (2 / 60s) and counts unbound Codex drafts toward the webview cap', async () => {
-		assert.strictEqual(DEFAULT_MAX_RESIDENT_WEBVIEWS, 2);
-		assert.strictEqual(HIDDEN_PAGE_IDLE_EVICT_MS, 60_000);
+	test('AdeSessionHibernationService uses warm defaults (5 / 3m / 5m active / 10m hidden), isolates Antigravity from Codex cap, and keeps last warm hidden tab', async () => {
+		assert.strictEqual(DEFAULT_MAX_RESIDENT_WEBVIEWS, 5);
+		assert.strictEqual(MRU_GRACE_PERIOD_MS, 180_000);
+		assert.strictEqual(ACTIVE_PAGE_IDLE_EVICT_MS, 5 * 60_000);
+		assert.strictEqual(HIDDEN_PAGE_IDLE_EVICT_MS, 10 * 60_000);
 
 		const store = suiteStore.add(new DisposableStore());
 		const inst = workbenchInstantiationService(undefined, store);
@@ -668,7 +676,11 @@ suite('AdePages', () => {
 		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
 		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
 		inst.stub(IWebviewWorkbenchService, { shouldPersist: () => false });
-		store.add(registerTestEditor('adeHibernateCodexCap', [new SyncDescriptor(CustomEditorInput), new SyncDescriptor(AdePageTab)]));
+		store.add(registerTestEditor('adeHibernateCodexCap', [
+			new SyncDescriptor(CustomEditorInput),
+			new SyncDescriptor(AdePageTab),
+			new SyncDescriptor(AdeExtensionWebviewEditorInput),
+		]));
 		const part = await createEditorPart(inst, store);
 		inst.stub(IEditorGroupsService, part);
 
@@ -687,32 +699,138 @@ suite('AdePages', () => {
 		};
 
 		const group = part.activeGroup;
-		const boundOld = makeCodex('/local/11111111-1111-1111-1111-111111111111', '11111111-1111-1111-1111-111111111111');
-		const boundNew = makeCodex('/local/22222222-2222-2222-2222-222222222222', '22222222-2222-2222-2222-222222222222');
+		const codexTabs = [
+			makeCodex('/local/11111111-1111-1111-1111-111111111111', '11111111-1111-1111-1111-111111111111'),
+			makeCodex('/local/22222222-2222-2222-2222-222222222222', '22222222-2222-2222-2222-222222222222'),
+			makeCodex('/local/33333333-3333-3333-3333-333333333333', '33333333-3333-3333-3333-333333333333'),
+			makeCodex('/local/44444444-4444-4444-4444-444444444444', '44444444-4444-4444-4444-444444444444'),
+			makeCodex('/local/55555555-5555-5555-5555-555555555555', '55555555-5555-5555-5555-555555555555'),
+		];
 		const unboundDraft = makeCodex('/extension/panel/new#draft-cap');
+		// Lightweight Antigravity extension webviews must live in their own bucket and never consume Codex slots.
+		const agTabs = [
+			store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+				projectId: projectUri.toString(), session: 'aexus-antigravity:/ag-1', nativeId: 'ag-1', label: 'AG-1',
+			})),
+			store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+				projectId: projectUri.toString(), session: 'aexus-antigravity:/ag-2', nativeId: 'ag-2', label: 'AG-2',
+			})),
+		];
+		for (const ag of agTabs) {
+			ag.surface.overlay = new class extends mock<IOverlayWebview>() { override dispose() { } };
+		}
 		const activeTab = store.add(new SessionInput('ActiveTab'));
 
-		await group.openEditor(boundOld, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
-		await group.openEditor(boundNew, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
-		await group.openEditor(unboundDraft, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		for (const ed of [...codexTabs, unboundDraft, ...agTabs]) {
+			await group.openEditor(ed, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		}
 		await group.openEditor(activeTab, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
 
 		const hibernation = store.add(inst.createInstance(AdeSessionHibernationService));
-		// Mark boundOld older than boundNew so LRU evicts boundOld first (2 bound + 1 unbound = 3 > default cap 2).
 		const timestamps = (hibernation as unknown as { lastVisibleAt: WeakMap<EditorInput, number> }).lastVisibleAt;
-		timestamps.set(boundOld, Date.now() - 120_000);
-		timestamps.set(boundNew, Date.now() - 60_000);
-		timestamps.set(unboundDraft, Date.now() - 90_000);
+		const now = Date.now();
+
+		// 1. Active-page inactive Codex tabs idle < 5 min must stay protected even when total > 5.
+		for (const ed of [...codexTabs, unboundDraft, ...agTabs]) {
+			timestamps.set(ed, now - 4 * 60_000);
+		}
+		assert.strictEqual(await hibernation.runSweep(false), 0, 'Active-page tabs idle < 5 min must not be auto-evicted');
+
+		// 2. Once idle >= 5 min, 5 bound + 1 unbound Codex = 6 > cap 5 -> evicts ONLY oldest Codex tab;
+		//    the 2 Antigravity tabs live in separate extensionWebview bucket (cap 4) and are NOT evicted nor steal Codex slots.
+		codexTabs.forEach((ed, idx) => timestamps.set(ed, now - (10 - idx) * 60_000));
+		timestamps.set(unboundDraft, now - 7 * 60_000);
+		agTabs.forEach(ed => timestamps.set(ed, now - 12 * 60_000));
 
 		const hibernated = await hibernation.runSweep(false);
-		assert.strictEqual(hibernated, 1, 'Unbound Codex draft must count toward the 2-webview cap and trigger eviction of oldest idle bound Codex tab');
-		assert.ok(boundOld.isDisposed(), 'Oldest idle bound Codex tab must be hibernated');
-		assert.ok(!boundNew.isDisposed(), 'Newer idle bound Codex tab must stay within cap');
-		assert.ok(!unboundDraft.isDisposed(), 'Unbound blank Codex draft must stay protected from placeholder swap');
-		for (const ed of group.editors) {
-			if (ed instanceof AdePageTab) {
-				store.add(ed);
+		assert.strictEqual(hibernated, 1, 'Only oldest bound Codex tab above 5-webview cap should be evicted (Antigravity isolated)');
+		assert.ok(codexTabs[0].isDisposed(), 'Oldest idle bound Codex tab must be hibernated');
+		assert.ok(codexTabs.slice(1).every(ed => !ed.isDisposed()), 'Remaining 4 bound Codex tabs must stay warm');
+		assert.ok(!unboundDraft.isDisposed(), 'Unbound blank Codex draft must stay protected');
+		assert.ok(agTabs.every(ed => ed.hasLiveOverlay), 'Antigravity tabs must stay warm in their own bucket');
+
+		// 3. Hidden-page staleHidden (>= 10 min) evicts excess hidden tabs while preserving the last warm tab (remaining > 1).
+		const hiddenGroup = part.addGroup(group, GroupDirection.RIGHT);
+		(hiddenGroup as unknown as { pageHidden: boolean }).pageHidden = true;
+		const hiddenOld = makeCodex('/local/aaaaaaaa-1111-1111-1111-111111111111', 'aaaaaaaa-1111-1111-1111-111111111111');
+		const hiddenNew = makeCodex('/local/bbbbbbbb-2222-2222-2222-222222222222', 'bbbbbbbb-2222-2222-2222-222222222222');
+		await hiddenGroup.openEditor(hiddenOld, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await hiddenGroup.openEditor(hiddenNew, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		// Move active-page codex tabs back within <5m grace so only hiddenGroup tabs are eligible for staleHidden.
+		codexTabs.slice(1).forEach(ed => timestamps.set(ed, now - 60_000));
+		timestamps.set(hiddenOld, now - 15 * 60_000);
+		timestamps.set(hiddenNew, now - 12 * 60_000);
+		// Remove unboundDraft so remaining count is strictly the 2 hidden tabs (2 -> 1).
+		await group.closeEditor(unboundDraft, { preserveFocus: true });
+
+		const staleEvicted = await hibernation.runSweep(false);
+		assert.strictEqual(staleEvicted, 1, 'staleHidden should evict oldest hidden tab while keeping last warm tab (remaining > 1)');
+		assert.ok(hiddenOld.isDisposed(), 'Older hidden-page tab idle >= 10m should be evicted');
+		assert.ok(!hiddenNew.isDisposed(), 'Last warm hidden-page tab must not be evicted by staleHidden');
+
+		for (const g of [group, hiddenGroup]) {
+			for (const ed of g.editors) {
+				if (ed instanceof AdePageTab) {
+					store.add(ed);
+				}
 			}
 		}
+	});
+
+	test('AdePages wakes hibernated AdePageTab at 0ms on normal switch and debounces 120ms during EDITOR_CLOSE burst', async () => {
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		let openCalls = 0;
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			openNativeEditor: async () => {
+				openCalls++;
+				return true;
+			},
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, {});
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		store.add(registerTestEditor('adeWakeDebounce', [new SyncDescriptor(AdePageTab)]));
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+		const group = part.activeGroup;
+		const tab1 = store.add(new SessionInput('Tab1'));
+		const placeholderA = store.add(inst.createInstance(AdePageTab, {
+			resource: URI.parse('aexus-codex:/11111111-1111-1111-1111-111111111111'),
+			engineId: 'aexus-codex',
+			projectUri,
+			label: 'PlaceholderA',
+			hibernated: true,
+		}));
+		const placeholderB = store.add(inst.createInstance(AdePageTab, {
+			resource: URI.parse('aexus-codex:/22222222-2222-2222-2222-222222222222'),
+			engineId: 'aexus-codex',
+			projectUri,
+			label: 'PlaceholderB',
+			hibernated: true,
+		}));
+		await group.openEditor(tab1, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(placeholderA, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.openEditor(placeholderB, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+
+		store.add(inst.createInstance(AdePages));
+		await timeout(10);
+
+		// 1. Normal user click on hibernated tab wakes immediately (0ms schedule, well under 50ms).
+		await group.openEditor(placeholderA, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await timeout(30);
+		assert.strictEqual(openCalls, 1, 'Normal click on hibernated tab must wake immediately at 0ms');
+
+		// 2. Closing active tab so adjacent placeholderB activates enters 120ms close-burst debounce.
+		await group.openEditor(tab1, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await group.closeEditor(tab1, { preserveFocus: true });
+		await timeout(40);
+		assert.strictEqual(openCalls, 1, 'Adjacent placeholder activated by EDITOR_CLOSE must wait 120ms close-burst debounce');
+		await timeout(120);
+		assert.strictEqual(openCalls, 2, 'Debounced placeholder should wake once close burst settles');
 	});
 });

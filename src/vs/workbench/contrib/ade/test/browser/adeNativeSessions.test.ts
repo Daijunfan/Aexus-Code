@@ -595,7 +595,7 @@ suite('Native session tabs', () => {
 		assert.deepStrictEqual(openedInGroup, [fallbackChat]);
 	});
 
-	test('openNativeEditor opens Codex immediately past 150ms timeout even when prepareCodexImages stalls on large rollouts', async () => {
+	test('openNativeEditor opens Codex immediately without awaiting prepareCodexImages on large rollouts', async () => {
 		const inst = workbenchInstantiationService(undefined, store);
 		const folder = URI.file('/qa/large-codex');
 		const id = '01a2b165-bd45-7d50-bc16-e901eb86594d';
@@ -637,7 +637,7 @@ suite('Native session tabs', () => {
 		assert.strictEqual(opened, true);
 		assert.strictEqual(prepareCalls, 1);
 		assert.deepStrictEqual(openedResources, [codexEditorResource(id).toString()]);
-		assert.ok(elapsedMs < 1000, `Expected openNativeEditor to bypass stalled prepareCodexImages quickly, took ${elapsedMs}ms`);
+		assert.ok(elapsedMs < 100, `Expected fire-and-forget prepareCodexImages not to block openNativeEditor, took ${elapsedMs}ms`);
 
 		// Cleanly resolve background prepare promise after editor already opened.
 		resolvePrepare();

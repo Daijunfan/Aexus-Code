@@ -36,11 +36,13 @@ export const ADE_MEMORY_MAX_WEBVIEWS_CONFIG_KEY = 'aexus.ade.memory.maxResidentW
 export const ADE_MEMORY_MAX_CHAT_MODELS_CONFIG_KEY = 'aexus.ade.memory.maxResidentChatModels';
 
 export const DEFAULT_MAX_RESIDENT_REMOTE_VIEWS = 2;
-export const DEFAULT_MAX_RESIDENT_WEBVIEWS = 2;
+export const DEFAULT_MAX_RESIDENT_WEBVIEWS = 5;
+export const DEFAULT_MAX_RESIDENT_EXTENSION_WEBVIEWS = 4;
 export const DEFAULT_MAX_RESIDENT_CHAT_MODELS = 6;
 
-const MRU_GRACE_PERIOD_MS = 30_000;
-export const HIDDEN_PAGE_IDLE_EVICT_MS = 60_000;
+export const MRU_GRACE_PERIOD_MS = 180_000;
+export const ACTIVE_PAGE_IDLE_EVICT_MS = 5 * 60_000;
+export const HIDDEN_PAGE_IDLE_EVICT_MS = 10 * 60_000;
 const SWEEP_DEBOUNCE_MS = 2_000;
 const PERIODIC_SWEEP_INTERVAL_MS = 60_000;
 
@@ -67,7 +69,7 @@ function evictParkedWarmRemoteViews(): number {
 	return evicted;
 }
 
-type CandidateBucket = 'remote' | 'webview' | 'chat';
+type CandidateBucket = 'remote' | 'webview' | 'extensionWebview' | 'chat';
 
 interface IHibernationCandidate {
 	readonly bucket: CandidateBucket;
@@ -243,7 +245,7 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 			return remote.hasLiveView ? 'remote' : undefined;
 		}
 		if (editor instanceof AdeExtensionWebviewEditorInput) {
-			return editor.hasLiveOverlay ? 'webview' : undefined;
+			return editor.hasLiveOverlay ? 'extensionWebview' : undefined;
 		}
 		if (editor instanceof ChatEditorInput) {
 			return editor.hasResolvedModel ? 'chat' : undefined;
@@ -327,10 +329,14 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 			}
 		}
 
-		// Invariant 4: MRU grace period (skipped only when user explicitly invokes Hibernate).
+		// Invariant 4: MRU grace period + active-page idle protection (skipped only when user explicitly invokes Hibernate).
 		if (!forceManual) {
 			const lastSeen = this.lastVisibleAt.get(editor) ?? 0;
-			if (now - lastSeen < MRU_GRACE_PERIOD_MS) {
+			const idleMs = now - lastSeen;
+			if (idleMs < MRU_GRACE_PERIOD_MS) {
+				return true;
+			}
+			if (isGroupOnCurrentPage(group) && idleMs < ACTIVE_PAGE_IDLE_EVICT_MS) {
 				return true;
 			}
 		}
@@ -489,6 +495,7 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 			const byBucket: Record<CandidateBucket, IHibernationCandidate[]> = {
 				remote: [],
 				webview: [],
+				extensionWebview: [],
 				chat: [],
 			};
 			let protectedUnboundWebviews = 0;
@@ -523,6 +530,7 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 			);
 			sortCandidates(byBucket.remote);
 			sortCandidates(byBucket.webview);
+			sortCandidates(byBucket.extensionWebview);
 			sortCandidates(byBucket.chat);
 
 			const toEvict: IHibernationCandidate[] = [];
@@ -536,7 +544,7 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 				let remaining = list.length + extraResidentCount;
 				for (const item of list) {
 					const overCap = remaining > limit;
-					const staleHidden = evictIdleHidden && item.hiddenPage && (now - item.lastVisibleAt >= HIDDEN_PAGE_IDLE_EVICT_MS);
+					const staleHidden = evictIdleHidden && remaining > 1 && item.hiddenPage && (now - item.lastVisibleAt >= HIDDEN_PAGE_IDLE_EVICT_MS);
 					if (forceManual || overCap || staleHidden) {
 						toEvict.push(item);
 						remaining--;
@@ -546,6 +554,7 @@ export class AdeSessionHibernationService extends Disposable implements IWorkben
 
 			selectForBucket(byBucket.remote, maxRemote, true);
 			selectForBucket(byBucket.webview, maxWebview, true, protectedUnboundWebviews);
+			selectForBucket(byBucket.extensionWebview, DEFAULT_MAX_RESIDENT_EXTENSION_WEBVIEWS, true);
 			selectForBucket(byBucket.chat, maxChat, false);
 
 			for (const candidate of toEvict) {

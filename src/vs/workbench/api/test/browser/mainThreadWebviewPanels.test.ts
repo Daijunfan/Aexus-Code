@@ -5,7 +5,7 @@
 
 import assert from 'assert';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
-import { Event } from '../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../base/common/event.js';
 import { Disposable } from '../../../../base/common/lifecycle.js';
 import { extUriIgnorePathCase } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -24,10 +24,11 @@ import { IOverlayWebview, WebviewContentOptions, WebviewExtensionDescription } f
 import { WebviewInput } from '../../../contrib/webviewPanel/browser/webviewEditorInput.js';
 import { IWebviewWorkbenchService } from '../../../contrib/webviewPanel/browser/webviewWorkbenchService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { TestEditorGroupsService, TestEditorService } from '../../../test/browser/workbenchTestServices.js';
 import { MainThreadWebviewPanels } from '../../browser/mainThreadWebviewPanels.js';
 import { MainThreadWebviews } from '../../browser/mainThreadWebviews.js';
-import { ExtHostWebviewPanelsShape, IWebviewContentOptions } from '../../common/extHost.protocol.js';
+import { ExtHostWebviewPanelsShape, IWebviewContentOptions, WebviewPanelViewStateData } from '../../common/extHost.protocol.js';
 import { SingleProxyRPCProtocol } from '../common/testRPCProtocol.js';
 
 suite('MainThreadWebviewPanels', () => {
@@ -181,5 +182,81 @@ suite('MainThreadWebviewPanels', () => {
 		const roots = [URI.joinPath(oldLocation, 'dist')];
 		const { webview } = await restore(roots, { id: extensionId });
 		assert.strictEqual(webview.contentOptions.localResourceRoots, roots);
+	});
+
+	test('reports visible: false and active: false for pageHidden groups and updates on onDidChangeActiveGroup', () => {
+		const webview = new class extends mock<IOverlayWebview>() {
+			override options = {};
+			override contentOptions: WebviewContentOptions = { allowScripts: true };
+			override onDidDispose = Event.None;
+			override dispose() { }
+		};
+		const input = store.add(new WebviewInput({
+			viewType: 'chatgpt.conversationEditor',
+			providedId: 'codex',
+			name: 'Codex',
+			iconPath: undefined,
+		}, webview, new TestThemeService()));
+
+		let pageHidden = true;
+		const group = {
+			id: 1,
+			editors: [input],
+			activeEditor: input,
+			get pageHidden() { return pageHidden; },
+		} as unknown as IEditorGroup;
+
+		const onDidChangeActiveGroup = store.add(new Emitter<IEditorGroup>());
+		const editorGroupsService = new class extends mock<IEditorGroupsService>() {
+			override readonly groups = [group];
+			override readonly onDidAddGroup = Event.None;
+			override readonly onDidRemoveGroup = Event.None;
+			override readonly onDidMoveGroup = Event.None;
+			override readonly onDidChangeActiveGroup = onDidChangeActiveGroup.event;
+			override getGroup(id: number) { return id === group.id ? group : undefined; }
+			override getGroups() { return [group]; }
+		}();
+		const editorService = store.add(new class extends TestEditorService {
+			override get activeEditor() { return input; }
+		}());
+
+		const reportedStates: WebviewPanelViewStateData[] = [];
+		const panels = store.add(new MainThreadWebviewPanels(
+			SingleProxyRPCProtocol(new class extends mock<ExtHostWebviewPanelsShape>() {
+				override $onDidChangeWebviewPanelViewStates(newStates: WebviewPanelViewStateData) {
+					reportedStates.push(newStates);
+				}
+			}),
+			new class extends mock<MainThreadWebviews>() {
+				override addWebview() { }
+			},
+			new TestConfigurationService(),
+			editorGroupsService,
+			editorService,
+			new class extends mock<IExtensionService>() {
+				override async activateByEvent() { }
+			},
+			store.add(new InMemoryStorageService()),
+			new class extends mock<IWebviewWorkbenchService>() {
+				override onDidChangeActiveWebviewEditor = Event.None;
+				override registerResolver() { return Disposable.None; }
+			},
+			store.add(new UriIdentityService(store.add(new FileService(new NullLogService())))),
+		));
+
+		panels.addWebviewInput('handle-codex', input, { serializeBuffersForPostMessage: false });
+
+		// Page switch hides group -> must report visible: false & active: false even though input === group.activeEditor.
+		onDidChangeActiveGroup.fire(group);
+		assert.strictEqual(reportedStates.length, 1);
+		assert.strictEqual(reportedStates[0]['handle-codex'].visible, false);
+		assert.strictEqual(reportedStates[0]['handle-codex'].active, false);
+
+		// Switching back to the page unhides group -> must report visible: true & active: true.
+		pageHidden = false;
+		onDidChangeActiveGroup.fire(group);
+		assert.strictEqual(reportedStates.length, 2);
+		assert.strictEqual(reportedStates[1]['handle-codex'].visible, true);
+		assert.strictEqual(reportedStates[1]['handle-codex'].active, true);
 	});
 });

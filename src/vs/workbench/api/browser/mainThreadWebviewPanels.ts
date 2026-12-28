@@ -114,6 +114,7 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 			_editorGroupService.onDidAddGroup,
 			_editorGroupService.onDidRemoveGroup,
 			_editorGroupService.onDidMoveGroup,
+			_editorGroupService.onDidChangeActiveGroup,
 		)(() => {
 			this.updateWebviewViewStates(this._editorService.activeEditor);
 		}));
@@ -343,9 +344,10 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 
 			const handle = this._webviewInputs.getHandleForInput(editorInput);
 			if (handle) {
+				const pageHidden = Boolean((group as { readonly pageHidden?: boolean }).pageHidden);
 				viewStates[handle] = {
-					visible: topLevelInput === group.activeEditor,
-					active: editorInput === activeEditorInput,
+					visible: !pageHidden && topLevelInput === group.activeEditor,
+					active: !pageHidden && editorInput === activeEditorInput,
 					position: editorGroupToColumn(this._editorGroupService, group.id),
 				};
 			}

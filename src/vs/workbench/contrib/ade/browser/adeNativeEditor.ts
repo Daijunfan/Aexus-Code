@@ -68,7 +68,6 @@ interface NativeTarget {
 }
 
 const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
-const CODEX_PREPARE_IMAGES_TIMEOUT_MS = 150;
 const remoteNativeUnsupportedUntil = new Map<string, number>();
 const explicitBuiltInChatFallbacks = new WeakSet<EditorInput>();
 const inFlightNativeOpens = new Map<string, { readonly promise: Promise<boolean>; readonly cancellable: boolean }>();
@@ -261,19 +260,8 @@ async function doOpenNativeEditor(
 		// Use the same custom editor route as the built-in "New Codex Panel"
 		// action and the extension's local conversation links.
 		if (id && folder?.scheme !== Schemas.vscodeRemote) {
-			const prepare = Promise.resolve(commands.executeCommand('aexus.agentEngines.prepareCodexImages', id))
+			void Promise.resolve(commands.executeCommand('aexus.agentEngines.prepareCodexImages', id))
 				.catch(error => console.warn('Unable to recover Codex clipboard images', error));
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			try {
-				await Promise.race([
-					prepare,
-					new Promise<void>(resolve => { timer = setTimeout(resolve, CODEX_PREPARE_IMAGES_TIMEOUT_MS); }),
-				]);
-			} finally {
-				if (timer !== undefined) {
-					clearTimeout(timer);
-				}
-			}
 		}
 		if (isCurrent && !isCurrent()) { return true; }
 		const pane = await editors.openEditor({ resource: codexEditorResource(id), options: { ...reveal, override: 'chatgpt.conversationEditor' } });

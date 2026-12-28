@@ -165,7 +165,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private creating = false;
 	private closingPage = false;
 	private readonly renderSoon = this._register(new RunOnceScheduler(() => this.render(), 0));
-	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 120));
+	private readonly loadSoon = this._register(new RunOnceScheduler(() => this.loadTab(), 0));
+	private lastEditorCloseAt = 0;
 	private readonly backupSoon = this._register(new RunOnceScheduler(() => this.flushProfileBackup(), PROFILE_BACKUP_DEBOUNCE_MS));
 	private readonly categories = new Sequencer();
 	private readonly deduplicate = this._register(new RunOnceScheduler(() => this.removeDuplicates(), 0));
@@ -240,7 +241,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			page.active = group.id;
 			if (changed) { this.show(); }
 			this.save();
-			this.loadSoon.schedule();
+			this.scheduleLoadTab();
 		}));
 		this._register(part.onDidRemoveGroup(group => {
 			const page = this.owner(group.id);
@@ -286,8 +287,13 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				this.scheduleProfileBackup();
 			}
 			this.deduplicate.schedule();
-			this.loadSoon.schedule();
+			this.scheduleLoadTab();
 		});
+	}
+
+	private scheduleLoadTab(): void {
+		const inCloseBurst = (Date.now() - this.lastEditorCloseAt) < 300;
+		this.loadSoon.schedule(inCloseBurst ? 120 : 0);
 	}
 
 	private watch(group: IEditorGroup): void {
@@ -296,8 +302,13 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_LABEL) {
 				this.deduplicate.schedule();
 			}
-			if (e.kind === GroupModelChangeKind.EDITOR_CLOSE && this.backupReady && !this.restoringFromBackup) {
-				this.userClosedAfterBoot = true;
+			if (e.kind === GroupModelChangeKind.EDITOR_CLOSE) {
+				if (!e.editor || !this.opening.has(e.editor)) {
+					this.lastEditorCloseAt = Date.now();
+				}
+				if (this.backupReady && !this.restoringFromBackup) {
+					this.userClosedAfterBoot = true;
+				}
 			}
 			if (e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_CLOSE) { this.renderSoon.schedule(); }
 			if (
@@ -311,7 +322,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			}
 		}));
 		store.add(group.onDidActiveEditorChange(() => {
-			this.loadSoon.schedule();
+			this.scheduleLoadTab();
 			this.scheduleProfileBackup();
 		}));
 		store.add(group.onWillDispose(() => store.dispose()));
