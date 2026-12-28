@@ -6,6 +6,7 @@
 import assert from 'assert';
 import { $ } from '../../../../../base/browser/dom.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
+import { Event } from '../../../../../base/common/event.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { BrowserOverlayManager, BrowserOverlayType } from '../../electron-browser/overlayManager.js';
 
@@ -148,5 +149,77 @@ suite('BrowserOverlayManager', () => {
 		const overlays = manager.getOverlappingOverlays(browserContainer);
 
 		assert.deepStrictEqual(overlays.map(o => o.type), [BrowserOverlayType.Dialog]);
+	});
+
+	test('detects ADE floating popovers (including top-layer popover="manual") and clears on removal', async () => {
+		const workbench = addElement('monaco-workbench', {
+			position: 'fixed', left: '0px', top: '0px', width: '600px', height: '400px'
+		});
+		const browserContainer = addElement('browser-container', {
+			position: 'absolute', left: '160px', top: '0px', width: '400px', height: '400px'
+		}, workbench);
+
+		const adePopoverClasses = [
+			'ade-tag-picker-popover',
+			'ade-tag-filter-popover',
+			'ade-tag-create-popover',
+			'ade-page-rename-popover',
+		] as const;
+
+		// Keep a persistent listener so the structural MutationObserver stays connected across add/remove cycles.
+		store.add(manager.onDidChangeOverlayState(() => { }));
+
+		for (const className of adePopoverClasses) {
+			const onAdded = Event.toPromise(manager.onDidChangeOverlayState);
+			const popover = $(`.${className}`);
+			Object.assign(popover.style, {
+				position: 'fixed',
+				inset: 'auto',
+				margin: '0px',
+				left: '120px',
+				top: '40px',
+				width: '272px',
+				height: '220px',
+				zIndex: '100000',
+			});
+			const useManualTopLayer = className !== 'ade-page-rename-popover';
+			if (useManualTopLayer) {
+				popover.setAttribute('popover', 'manual');
+			}
+			workbench.appendChild(popover);
+			elements.push(popover);
+			if (useManualTopLayer) {
+				try {
+					(popover as HTMLElement & { showPopover?: () => void }).showPopover?.();
+				} catch {
+					// Ignore if Popover API is unavailable in the test environment.
+				}
+			}
+
+			await onAdded;
+			const detected = manager.getOverlappingOverlays(browserContainer);
+			assert.deepStrictEqual(
+				detected.map(o => o.type),
+				[BrowserOverlayType.Menu],
+				`Expected ${className} to be detected as an overlapping Menu overlay`,
+			);
+
+			const onRemoved = Event.toPromise(manager.onDidChangeOverlayState);
+			if (useManualTopLayer) {
+				try {
+					(popover as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+				} catch {
+					// Ignore if already closed.
+				}
+			}
+			popover.remove();
+
+			await onRemoved;
+			assert.deepStrictEqual(
+				manager.getOverlappingOverlays(browserContainer),
+				[],
+				`Expected ${className} overlap to clear immediately after removal`,
+			);
+		}
 	});
 });
