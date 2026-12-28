@@ -207,6 +207,50 @@ suite('Extension Gallery Service', () => {
 		});
 	});
 
+	test('getExtensions resolves latest pre-release with hasReleaseVersion false when gallery only has pre-release versions', async () => {
+		const rawExtension = rawLatestExtension([
+			rawVersion('26.51218.51550', undefined, true),
+			rawVersion('26.1209.41427', undefined, true),
+		]);
+		const requestService = new RecordingRequestService(options =>
+			options.type === 'POST' ? requestContext(200, galleryQueryResponse([rawExtension])) : requestContext(404, {})
+		);
+		const galleryService = createExtensionGalleryService(requestService);
+
+		const extensions = await galleryService.getExtensions(
+			[{ id: 'publisher.extension', preRelease: false }],
+			{ compatible: true },
+			CancellationToken.None
+		);
+
+		assert.strictEqual(extensions.length, 1);
+		assert.strictEqual(extensions[0].version, '26.51218.51550');
+		assert.strictEqual(extensions[0].hasReleaseVersion, false);
+		assert.strictEqual(extensions[0].properties.isPreReleaseVersion, true);
+	});
+
+	test('getExtensions resolves stable release with hasReleaseVersion true when both release and pre-release exist', async () => {
+		const rawExtension = rawLatestExtension([
+			rawVersion('2.0.0', undefined, true),
+			rawVersion('1.5.0', undefined, false),
+		]);
+		const requestService = new RecordingRequestService(options =>
+			options.type === 'POST' ? requestContext(200, galleryQueryResponse([rawExtension])) : requestContext(404, {})
+		);
+		const galleryService = createExtensionGalleryService(requestService);
+
+		const extensions = await galleryService.getExtensions(
+			[{ id: 'publisher.extension', preRelease: false }],
+			{ compatible: true },
+			CancellationToken.None
+		);
+
+		assert.strictEqual(extensions.length, 1);
+		assert.strictEqual(extensions[0].version, '1.5.0');
+		assert.strictEqual(extensions[0].hasReleaseVersion, true);
+		assert.strictEqual(extensions[0].properties.isPreReleaseVersion, false);
+	});
+
 	test('getExtensions authenticates a same-origin query API', async () => {
 		const requestService = new RecordingRequestService(options => options.type === 'POST' ? requestContext(200, galleryQueryResponse([])) : requestContext(404, {}));
 		const manifestService = new TestExtensionGalleryManifestService();

@@ -571,7 +571,7 @@ export function getGalleryLinkTemplate(manifest: IExtensionGalleryManifest, link
 	return (linkType ? getExtensionGalleryManifestResourceUri(manifest, linkType) : undefined) ?? getExtensionGalleryManifestResourceUri(manifest, defaultType);
 }
 
-function toExtension(galleryExtension: IRawGalleryExtension, version: IRawGalleryExtensionVersion, allTargetPlatforms: TargetPlatform[], extensionGalleryManifest: IExtensionGalleryManifest, productService: IProductService, queryContext?: IStringDictionary<unknown>): IGalleryExtension {
+function toExtension(galleryExtension: IRawGalleryExtension, version: IRawGalleryExtensionVersion, allTargetPlatforms: TargetPlatform[], extensionGalleryManifest: IExtensionGalleryManifest, productService: IProductService, queryContext?: IStringDictionary<unknown>, hasReleaseVersion: boolean = true): IGalleryExtension {
 	const latestVersion = galleryExtension.versions[0];
 	const assets: IGalleryExtensionAssets = {
 		manifest: getVersionAsset(version, AssetType.Manifest),
@@ -625,7 +625,7 @@ function toExtension(galleryExtension: IRawGalleryExtension, version: IRawGaller
 			executesCode: executesCode(version)
 		},
 		hasPreReleaseVersion: hasPreReleaseForExtension(id, productService) ?? isPreReleaseVersion(latestVersion),
-		hasReleaseVersion: true,
+		hasReleaseVersion,
 		private: isPrivateExtension(latestVersion),
 		blockingInfo: getBlockingInfo(galleryExtension, version),
 		preview: getIsPreview(galleryExtension.flags),
@@ -931,7 +931,8 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 			return 'NOT_COMPATIBLE';
 		}
 
-		return toExtension(rawGalleryExtension, rawGalleryExtensionVersion, allTargetPlatforms, extensionGalleryManifest, this.productService);
+		const hasReleaseVersion = rawGalleryExtension.versions.some(v => !isPreReleaseVersion(v));
+		return toExtension(rawGalleryExtension, rawGalleryExtensionVersion, allTargetPlatforms, extensionGalleryManifest, this.productService, undefined, hasReleaseVersion);
 	}
 
 	private async getValidRawGalleryExtensionVersionFromLatestVersions(rawGalleryExtension: IRawGalleryExtension, latestVersions: IRawGalleryExtensionVersion[], extensionInfo: IExtensionInfo, options: IExtensionQueryOptions, allTargetPlatforms: TargetPlatform[]): Promise<IRawGalleryExtensionVersion | null> {
@@ -1280,21 +1281,38 @@ export abstract class AbstractExtensionGalleryService implements IExtensionGalle
 				const allTargetPlatforms = getAllTargetPlatforms(rawGalleryExtension);
 				const extensionIdentifier = { id: getGalleryExtensionId(rawGalleryExtension.publisher.publisherName, rawGalleryExtension.extensionName), uuid: rawGalleryExtension.extensionId };
 				const includePreRelease = isBoolean(criteria.includePreRelease) ? criteria.includePreRelease : !!criteria.includePreRelease.find(extensionIdentifierWithPreRelease => areSameExtensions(extensionIdentifierWithPreRelease, extensionIdentifier))?.includePreRelease;
-				const rawGalleryExtensionVersion = await this.getValidRawGalleryExtensionVersion(
+				const requestedVersion = criteria.versions?.find(extensionIdentifierWithVersion => areSameExtensions(extensionIdentifierWithVersion, extensionIdentifier))?.version;
+				const hasReleaseVersion = rawGalleryExtension.versions.some(v => !isPreReleaseVersion(v));
+				let rawGalleryExtensionVersion = await this.getValidRawGalleryExtensionVersion(
 					rawGalleryExtension,
 					rawGalleryExtension.versions,
 					{
 						compatible: criteria.compatible,
 						targetPlatform: criteria.targetPlatform,
 						productVersion: criteria.productVersion,
-						version: criteria.versions?.find(extensionIdentifierWithVersion => areSameExtensions(extensionIdentifierWithVersion, extensionIdentifier))?.version
-							?? (includePreRelease ? VersionKind.Latest : VersionKind.Release),
+						version: requestedVersion ?? (includePreRelease ? VersionKind.Latest : VersionKind.Release),
 						includeBlockedVersions: criteria.includeBlockedVersions
 					},
 					allTargetPlatforms
 				);
+				// Pre-release-only extensions (0 stable releases on gallery, e.g. openai.chatgpt on Open VSX)
+				// should still resolve their latest compatible pre-release when checked for updates.
+				if (!rawGalleryExtensionVersion && !requestedVersion && !includePreRelease && !hasReleaseVersion) {
+					rawGalleryExtensionVersion = await this.getValidRawGalleryExtensionVersion(
+						rawGalleryExtension,
+						rawGalleryExtension.versions,
+						{
+							compatible: criteria.compatible,
+							targetPlatform: criteria.targetPlatform,
+							productVersion: criteria.productVersion,
+							version: VersionKind.Latest,
+							includeBlockedVersions: criteria.includeBlockedVersions
+						},
+						allTargetPlatforms
+					);
+				}
 				if (rawGalleryExtensionVersion) {
-					extensions.push(toExtension(rawGalleryExtension, rawGalleryExtensionVersion, allTargetPlatforms, extensionGalleryManifest, this.productService, context));
+					extensions.push(toExtension(rawGalleryExtension, rawGalleryExtensionVersion, allTargetPlatforms, extensionGalleryManifest, this.productService, context, hasReleaseVersion));
 				}
 			}
 			return { extensions, total };

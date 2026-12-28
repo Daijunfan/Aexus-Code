@@ -82,6 +82,16 @@ suite('Extension Test', () => {
 		assert.strictEqual(extension.outdated, false);
 	});
 
+	test('extension IS outdated when local is not pre-release but gallery is pre-release-only (hasReleaseVersion=false)', () => {
+		const extension = instantiationService.createInstance(Extension, () => ExtensionState.Installed, () => undefined, undefined, aLocalExtension('chatgpt', { version: '26.1209.41427' }, { source: 'vsix' }), aGalleryExtension('chatgpt', { version: '26.51218.51550', hasReleaseVersion: false }, { isPreReleaseVersion: true }), undefined);
+		assert.strictEqual(extension.outdated, true);
+	});
+
+	test('extension is NOT outdated when local is not pre-release and gallery has stable releases (hasReleaseVersion=true)', () => {
+		const extension = instantiationService.createInstance(Extension, () => ExtensionState.Installed, () => undefined, undefined, aLocalExtension('somext', { version: '1.0.0' }), aGalleryExtension('somext', { version: '1.0.1', hasReleaseVersion: true }, { isPreReleaseVersion: true }), undefined);
+		assert.strictEqual(extension.outdated, false);
+	});
+
 	test('extension is outdated when local and gallery are pre-releases', () => {
 		const extension = instantiationService.createInstance(Extension, () => ExtensionState.Installed, () => undefined, undefined, aLocalExtension('somext', { version: '1.0.0' }, { preRelease: true, isPreReleaseVersion: true }), aGalleryExtension('somext', { version: '1.0.1' }, { isPreReleaseVersion: true }), undefined);
 		assert.strictEqual(extension.outdated, true);

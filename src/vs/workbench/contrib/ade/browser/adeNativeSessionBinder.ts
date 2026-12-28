@@ -24,7 +24,33 @@ const CODEX_CHUNK_INSPECT_MAX_BYTES = 16_384;
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
 const PASSIVE_STREAMING_STALE_MS = 3 * 60 * 1000;
-const TITLE_RETRY_DELAY_MS = 5_000;
+const TITLE_RETRY_DELAYS_MS = [5_000, 10_000] as const; // Retries at +5s and +15s after bind
+
+const CODEX_CAPN_TURN_BIND_METHODS = new Set([
+	'startTurn',
+	'startTurnWithOutcome',
+	'sendFollowUpMessage',
+	'editLastUserTurn',
+	'startEmptyTurn',
+	'interruptConversation',
+	'interruptConversationWithOutcome',
+	'compactThread',
+]);
+const CODEX_CAPN_STREAM_START_METHODS = new Set([
+	'startTurn',
+	'startTurnWithOutcome',
+	'sendFollowUpMessage',
+	'editLastUserTurn',
+	'startConversation',
+]);
+const CODEX_CAPN_STREAM_END_METHODS = new Set([
+	'interruptConversation',
+	'interruptConversationWithOutcome',
+]);
+const CODEX_CAPN_TITLE_SET_METHODS = new Set([
+	'setThreadTitle',
+	'setThreadTitleWithResult',
+]);
 
 export function isCodexSingleThreadMethod(method: string): boolean {
 	if (CODEX_MULTI_THREAD_METHODS.has(method)) {
@@ -143,65 +169,59 @@ export function extractCodexThreadIdFromState(rawState: string | undefined): str
 	}
 }
 
-export function extractCodexPresentedConversationId(raw: unknown): string | undefined {
+export interface ICodexCapnRpcCall {
+	readonly method: string;
+	readonly args: readonly unknown[];
+}
+
+function unwrapCapnArgs(rawArgs: unknown): unknown[] {
+	let args: unknown = rawArgs;
+	// Unwrap Cap'n Web's [[...args]] double-wrapped array literal escape (up to 2 layers).
+	for (let unwrap = 0; unwrap < 2; unwrap++) {
+		if (Array.isArray(args) && args.length === 1 && Array.isArray(args[0])) {
+			args = args[0];
+		}
+	}
+	return Array.isArray(args) ? args : [];
+}
+
+function extractCapnConversationIdArg(arg0: unknown): string | undefined {
+	if (isUuid(arg0)) {
+		return arg0.trim();
+	}
+	const rec = asRecord(arg0);
+	const cid = rec?.conversationId ?? rec?.threadId;
+	return isUuid(cid) ? cid.trim() : undefined;
+}
+
+export function extractCodexCapnRpcCall(raw: unknown): ICodexCapnRpcCall | undefined {
 	let root: unknown = raw;
 	if (typeof root === 'string') {
-		const rawText = root;
-		if (!rawText.includes('setConversationPresented')) {
-			return undefined;
-		}
 		try {
-			root = JSON.parse(rawText);
+			root = JSON.parse(root);
 		} catch {
-			// Fall back to bounded regex extraction on serialized Cap'n RPC frames (allowing nested array brackets).
-			const match = /"setConversationPresented"[\s\S]{0,160}?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"\s*,\s*(true|false)/i.exec(rawText);
-			return match && match[2].toLowerCase() === 'true' ? match[1] : undefined;
+			return undefined;
 		}
 	}
 
-	const extractFromArgList = (rawArgs: unknown): string | undefined => {
-		let args: unknown = rawArgs;
-		// Unwrap Cap'n Web's [[...args]] double-wrapped array literal escape (up to 2 layers).
-		for (let unwrap = 0; unwrap < 2; unwrap++) {
-			if (Array.isArray(args) && args.length === 1 && Array.isArray(args[0])) {
-				args = args[0];
-			}
-		}
-		if (!Array.isArray(args)) {
-			return undefined;
-		}
-		for (let i = 0; i < args.length; i++) {
-			if (isUuid(args[i])) {
-				const presented = args[i + 1];
-				if (presented === true) {
-					return args[i].trim();
-				}
-				if (presented === false) {
-					return undefined;
-				}
-			}
-		}
-		return undefined;
-	};
-
 	let visited = 0;
-	const walk = (node: unknown, depth: number): string | undefined => {
+	const walk = (node: unknown, depth: number): ICodexCapnRpcCall | undefined => {
 		if (depth > 6 || visited >= 64 || node === null || node === undefined || typeof node !== 'object') {
 			return undefined;
 		}
 		visited++;
 
 		if (Array.isArray(node)) {
-			// Real Cap'n Web pipeline wire frame: ["pipeline", importId, ["setConversationPresented"], [[surfaceId, conversationId, presented]]]
-			if (node[0] === 'pipeline' && Array.isArray(node[2]) && node[2].includes('setConversationPresented')) {
-				return extractFromArgList(node[3]);
-			}
-			const idx = node.indexOf('setConversationPresented');
-			if (idx >= 0 && idx + 1 < node.length) {
-				const foundDirect = extractFromArgList(node.slice(idx + 1));
-				if (foundDirect) {
-					return foundDirect;
+			// Real Cap'n Web pipeline wire frame: ["pipeline", importId, [methodName], [[...args]]]
+			if (node[0] === 'pipeline' && Array.isArray(node[2]) && node[2].length > 0) {
+				const method = node[2][node[2].length - 1];
+				if (typeof method === 'string' && method.length > 0) {
+					return { method, args: unwrapCapnArgs(node[3]) };
 				}
+			}
+			// Envelopes: ["push", ["pipeline", ...]] or ["stream", ["pipeline", ...]]
+			if ((node[0] === 'push' || node[0] === 'stream') && Array.isArray(node[1])) {
+				return walk(node[1], depth + 1);
 			}
 			for (const item of node) {
 				const found = walk(item, depth + 1);
@@ -213,16 +233,14 @@ export function extractCodexPresentedConversationId(raw: unknown): string | unde
 		}
 
 		const rec = node as Record<string, unknown>;
-		if (rec.method === 'setConversationPresented' || rec.name === 'setConversationPresented') {
-			const args = Array.isArray(rec.args) ? rec.args : Array.isArray(rec.params) ? rec.params : undefined;
-			if (args) {
-				return extractFromArgList(args);
-			}
-			const cid = rec.conversationId ?? rec.threadId;
-			if (isUuid(cid)) {
-				return rec.presented === true ? cid.trim() : undefined;
-			}
-			return undefined;
+		const method = typeof rec.method === 'string' ? rec.method : typeof rec.name === 'string' ? rec.name : undefined;
+		if (method) {
+			const args = Array.isArray(rec.args)
+				? unwrapCapnArgs(rec.args)
+				: Array.isArray(rec.params)
+					? unwrapCapnArgs(rec.params)
+					: [rec];
+			return { method, args };
 		}
 		for (const val of Object.values(rec)) {
 			const found = walk(val, depth + 1);
@@ -234,6 +252,67 @@ export function extractCodexPresentedConversationId(raw: unknown): string | unde
 	};
 
 	return walk(root, 0);
+}
+
+export function extractCodexCapnRpcCreatedConversationId(raw: unknown): string | undefined {
+	let root: unknown = raw;
+	if (typeof root === 'string') {
+		if (!root.includes('"resolve"') || !root.includes('"created"')) {
+			return undefined;
+		}
+		try {
+			root = JSON.parse(root);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!Array.isArray(root) || root[0] !== 'resolve' || root.length < 3) {
+		return undefined;
+	}
+	const result = asRecord(root[2]);
+	if (!result || result.status !== 'created') {
+		return undefined;
+	}
+	const cid = result.conversationId ?? result.threadId;
+	return isUuid(cid) ? cid.trim() : undefined;
+}
+
+export function extractCodexPresentedConversationId(raw: unknown): string | undefined {
+	const extractFromArgList = (args: readonly unknown[]): string | undefined => {
+		for (let i = 0; i < args.length; i++) {
+			const candidate = args[i];
+			if (isUuid(candidate)) {
+				const presented = args[i + 1];
+				if (presented === true) {
+					return candidate.trim();
+				}
+				if (presented === false) {
+					return undefined;
+				}
+			}
+		}
+		const rec = asRecord(args[0]);
+		if (rec) {
+			const cid = rec.conversationId ?? rec.threadId;
+			if (isUuid(cid)) {
+				return rec.presented === true ? cid.trim() : undefined;
+			}
+		}
+		return undefined;
+	};
+
+	const call = extractCodexCapnRpcCall(raw);
+	if (call) {
+		return call.method === 'setConversationPresented' ? extractFromArgList(call.args) : undefined;
+	}
+
+	if (typeof raw === 'string' && raw.includes('setConversationPresented')) {
+		// Fall back to bounded regex extraction on partially serialized Cap'n RPC frames.
+		const match = /"setConversationPresented"[\s\S]{0,160}?"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"\s*,\s*(true|false)/i.exec(raw);
+		return match && match[2].toLowerCase() === 'true' ? match[1] : undefined;
+	}
+
+	return undefined;
 }
 
 function extractChunkedTokensMcpResponseHint(
@@ -436,8 +515,11 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		}
 	}
 
-	private scheduleTitleRetry(input: WebviewInput, resource: URI): void {
+	private scheduleTitleRetry(input: WebviewInput, resource: URI, step = 0): void {
 		this.clearTitleRetry(input);
+		if (step >= TITLE_RETRY_DELAYS_MS.length) {
+			return;
+		}
 		const scheduler = new RunOnceScheduler(() => {
 			if (this.pendingTitleRetries.get(input) === scheduler) {
 				this.pendingTitleRetries.delete(input);
@@ -450,10 +532,29 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				return;
 			}
 			const current = this.sessions.getSessionTitle?.(resource);
-			if (!current || isGenericSessionTitle(current)) {
-				void this.sessions.refreshSessionTitle?.(resource);
+			if (current && !isGenericSessionTitle(current)) {
+				input.setTitleOverride(current);
+				return;
 			}
-		}, TITLE_RETRY_DELAY_MS);
+			const refreshPromise = this.sessions.refreshSessionTitle?.(resource);
+			const nextStep = step + 1;
+			if (nextStep < TITLE_RETRY_DELAYS_MS.length) {
+				void Promise.resolve(refreshPromise).then(resolved => {
+					if (this._store.isDisposed || input.isDisposed()) {
+						return;
+					}
+					if (!input.agentSessionResource || !isEqual(input.agentSessionResource, resource)) {
+						return;
+					}
+					const latest = resolved ?? this.sessions.getSessionTitle?.(resource);
+					if (latest && !isGenericSessionTitle(latest)) {
+						input.setTitleOverride(latest);
+					} else {
+						this.scheduleTitleRetry(input, resource, nextStep);
+					}
+				}).catch(() => { /* ignore */ });
+			}
+		}, TITLE_RETRY_DELAYS_MS[step]);
 		this.pendingTitleRetries.set(input, scheduler);
 		scheduler.schedule();
 	}
@@ -608,9 +709,74 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				return;
 			}
 			if (msg.type === 'vscode-capn-rpc-message') {
-				const presentedId = extractCodexPresentedConversationId(msg.message ?? msg);
-				if (presentedId) {
-					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + presentedId }));
+				const rawCapn = msg.message ?? msg;
+				const call = extractCodexCapnRpcCall(rawCapn);
+				if (!call) {
+					const presentedId = extractCodexPresentedConversationId(rawCapn);
+					if (presentedId) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + presentedId }));
+					}
+					return;
+				}
+				if (call.method === 'setConversationPresented') {
+					const presentedId = extractCodexPresentedConversationId(rawCapn);
+					if (presentedId) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + presentedId }));
+					}
+					return;
+				}
+				if (call.method === 'retainActiveConversation') {
+					const cid = extractCapnConversationIdArg(call.args[0]);
+					if (cid) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + cid }));
+					}
+					return;
+				}
+				if (call.method === 'resumeConversation') {
+					const arg0 = asRecord(call.args[0]);
+					const intent = typeof arg0?.intent === 'string' ? arg0.intent : undefined;
+					const cid = extractCapnConversationIdArg(call.args[0]);
+					if (cid && (intent === undefined || intent === 'open' || intent === 'view')) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + cid }));
+					}
+					return;
+				}
+				if (CODEX_CAPN_TURN_BIND_METHODS.has(call.method)) {
+					const cid = extractCapnConversationIdArg(call.args[0]);
+					const targetRes = cid
+						? URI.from({ scheme: 'aexus-codex', path: '/' + cid })
+						: input.agentSessionResource;
+					if (cid) {
+						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + cid }));
+					}
+					if (CODEX_CAPN_STREAM_START_METHODS.has(call.method)) {
+						this.setStreaming(input, targetRes, true);
+					} else if (CODEX_CAPN_STREAM_END_METHODS.has(call.method)) {
+						this.setStreaming(input, targetRes, false);
+					}
+					return;
+				}
+				if (CODEX_CAPN_STREAM_START_METHODS.has(call.method)) {
+					const cid = extractCapnConversationIdArg(call.args[0]);
+					const targetRes = cid
+						? URI.from({ scheme: 'aexus-codex', path: '/' + cid })
+						: input.agentSessionResource;
+					this.setStreaming(input, targetRes, true);
+					return;
+				}
+				if (CODEX_CAPN_TITLE_SET_METHODS.has(call.method)) {
+					const cid = extractCapnConversationIdArg(call.args[0]);
+					const rawTitle = typeof call.args[1] === 'string' ? call.args[1].trim() : '';
+					const opts = asRecord(call.args[2]);
+					const isManual = opts?.source === 'manual';
+					if (cid && rawTitle && (isManual || !isGenericSessionTitle(rawTitle))) {
+						this.sessions.applyExternalTitleUpdate?.(
+							URI.from({ scheme: 'aexus-codex', path: '/' + cid }),
+							rawTitle,
+							isManual,
+						);
+					}
+					return;
 				}
 				return;
 			}
@@ -652,6 +818,13 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		store.add(input.webview.onDidPostMessage(raw => {
 			const msg = asRecord(raw);
 			if (!msg) {
+				return;
+			}
+			if (msg.type === 'vscode-capn-rpc-message') {
+				const createdId = extractCodexCapnRpcCreatedConversationId(msg.message);
+				if (createdId) {
+					this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + createdId }));
+				}
 				return;
 			}
 			if (msg.type === 'mcp-response') {

@@ -403,7 +403,7 @@ export class Extension implements IExtension {
 			if (this.type === ExtensionType.System && this.productService.quality === 'stable' && !this.productService.builtInExtensionsEnabledWithAutoUpdates?.some(id => id.toLowerCase() === this.identifier.id.toLowerCase())) {
 				return false;
 			}
-			if (!this.local.preRelease && this.gallery.properties.isPreReleaseVersion) {
+			if (!this.local.preRelease && this.gallery.properties.isPreReleaseVersion && this.gallery.hasReleaseVersion !== false) {
 				return false;
 			}
 			if (semver.gt(this.latestVersion, this.version)) {
@@ -2220,7 +2220,7 @@ export class ExtensionsWorkbenchService extends Disposable implements IExtension
 					extension: extension.gallery,
 					options: {
 						operation: InstallOperation.Update,
-						installPreReleaseVersion: extension.local?.isPreReleaseVersion,
+						installPreReleaseVersion: extension.local?.isPreReleaseVersion || (extension.gallery.hasReleaseVersion === false && extension.gallery.properties.isPreReleaseVersion),
 						profileLocation: this.userDataProfileService.currentProfile.extensionsResource,
 						isApplicationScoped: extension.local?.isApplicationScoped,
 						context: { [EXTENSION_INSTALL_SKIP_PUBLISHER_TRUST_CONTEXT]: true }
@@ -2379,7 +2379,7 @@ export class ExtensionsWorkbenchService extends Disposable implements IExtension
 		}
 		await this.checkForUpdates(undefined, true);
 		const toUpdate = this.outdated.filter(e => e.isBuiltin);
-		await Promises.settled(toUpdate.map(e => this.install(e, e.local?.preRelease ? { installPreReleaseVersion: true } : undefined)));
+		await Promises.settled(toUpdate.map(e => this.install(e, (e.local?.preRelease || (e.gallery?.hasReleaseVersion === false && e.gallery.properties.isPreReleaseVersion)) ? { installPreReleaseVersion: true } : undefined)));
 	}
 
 	private async syncPinnedBuiltinExtensions(): Promise<void> {
@@ -2439,7 +2439,7 @@ export class ExtensionsWorkbenchService extends Disposable implements IExtension
 		}
 
 		const productVersion = this.getProductVersion();
-		await Promises.settled(toUpdate.map(e => this.install(e, e.local?.preRelease ? { installPreReleaseVersion: true, productVersion } : { productVersion })));
+		await Promises.settled(toUpdate.map(e => this.install(e, (e.local?.preRelease || (e.gallery?.hasReleaseVersion === false && e.gallery.properties.isPreReleaseVersion)) ? { installPreReleaseVersion: true, productVersion } : { productVersion })));
 	}
 
 	private getProductVersion(): IProductVersion {
@@ -3216,6 +3216,9 @@ export class ExtensionsWorkbenchService extends Disposable implements IExtension
 	private installFromGallery(extension: IExtension, gallery: IGalleryExtension, installOptions: InstallExtensionOptions, servers: IExtensionManagementServer[] | undefined): Promise<ILocalExtension> {
 		installOptions = installOptions ?? {};
 		installOptions.pinned = installOptions.pinned ?? (extension.local?.pinned || !this.shouldAutoUpdateExtension(extension));
+		if (installOptions.installPreReleaseVersion === undefined && gallery.hasReleaseVersion === false && gallery.properties.isPreReleaseVersion) {
+			installOptions.installPreReleaseVersion = true;
+		}
 		if (extension.local && !servers) {
 			installOptions.productVersion = this.getProductVersion();
 			installOptions.operation = InstallOperation.Update;

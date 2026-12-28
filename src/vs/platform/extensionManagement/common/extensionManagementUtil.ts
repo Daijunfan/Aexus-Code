@@ -223,3 +223,44 @@ export function getExtensionBlockedMessage(blockingInfo: IExtensionBlockingInfo)
 		? nls.localize('blocked by organization policy', "This extension is not allowed by your organization.")
 		: nls.localize('blocked by marketplace', "This extension has been blocked by the Extension Marketplace and must not be used."));
 }
+
+/**
+ * `@vscode/vsce-sign` only verifies Microsoft Marketplace CMS signatures and fails with
+ * `UnhandledException (Internal Code: 6)` on Open VSX `.sigzip` archives. Enable signature
+ * verification by default only for Microsoft Marketplace, while honoring explicit user overrides.
+ */
+export function resolveDefaultVerifyExtensionSignature(serviceUrl?: string): boolean {
+	if (!serviceUrl) {
+		return false;
+	}
+	try {
+		const hostname = new URL(serviceUrl).hostname.toLowerCase();
+		return hostname === 'marketplace.visualstudio.com' || hostname.endsWith('.marketplace.visualstudio.com');
+	} catch {
+		return false;
+	}
+}
+
+export interface IVerifySignatureConfigInspect {
+	readonly policyValue?: unknown;
+	readonly userLocalValue?: unknown;
+	readonly userRemoteValue?: unknown;
+	readonly userValue?: unknown;
+	readonly workspaceValue?: unknown;
+	readonly workspaceFolderValue?: unknown;
+	readonly memoryValue?: unknown;
+}
+
+export function resolveEffectiveVerifyExtensionSignature(inspected: IVerifySignatureConfigInspect | undefined, serviceUrl?: string): boolean {
+	const explicitValue = inspected?.policyValue
+		?? inspected?.memoryValue
+		?? inspected?.workspaceFolderValue
+		?? inspected?.workspaceValue
+		?? inspected?.userRemoteValue
+		?? inspected?.userLocalValue
+		?? inspected?.userValue;
+	if (typeof explicitValue === 'boolean') {
+		return explicitValue;
+	}
+	return resolveDefaultVerifyExtensionSignature(serviceUrl);
+}

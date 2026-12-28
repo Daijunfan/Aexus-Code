@@ -1084,7 +1084,7 @@ export class UpdateAction extends ExtensionAction {
 		if (this.extension.local?.source === 'vsix' && this.extension.local.pinned) {
 			installOptions.pinned = false;
 		}
-		if (this.extension.local?.preRelease) {
+		if (this.extension.local?.preRelease || (this.extension.gallery?.hasReleaseVersion === false && this.extension.gallery.properties.isPreReleaseVersion)) {
 			installOptions.installPreReleaseVersion = true;
 		}
 		try {

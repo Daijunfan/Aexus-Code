@@ -10,7 +10,7 @@ import { IConfirmation, IDialogService } from '../../../../../platform/dialogs/c
 import { ShutdownReason } from '../../../../services/lifecycle/common/lifecycle.js';
 import { AgentSessionProviders } from '../../browser/agentSessions/agentSessions.js';
 import { AgentSessionStatus } from '../../browser/agentSessions/agentSessionsModel.js';
-import { hasActiveAexusSession, confirmSessionShutdown, getChatUnattendedRestartBlocker, getEffectiveSessionShutdownReason, shouldWarnForInFlightSessionShutdown, shouldWarnForSessionShutdown } from '../../electron-browser/chatLifecycle.js';
+import { createDetachedSessionWillStopPredicate, hasActiveAexusSession, confirmSessionShutdown, getChatUnattendedRestartBlocker, getEffectiveSessionShutdownReason, shouldWarnForInFlightSessionShutdown, shouldWarnForSessionShutdown } from '../../electron-browser/chatLifecycle.js';
 
 suite('ChatLifecycle', () => {
 	type TestSession = Parameters<typeof shouldWarnForSessionShutdown>[0];
@@ -38,6 +38,29 @@ suite('ChatLifecycle', () => {
 		assert.strictEqual(hasActiveAexusSession(['aexus-claude'], new Set(), []), true);
 		assert.strictEqual(hasActiveAexusSession([], open, ['aexus-codex:/other']), false);
 		assert.strictEqual(hasActiveAexusSession([], open, []), false);
+	});
+
+	test('exempts detached Codex and Antigravity sessions from quit warnings while still protecting host-bound engines', () => {
+		const detachedBoth = createDetachedSessionWillStopPredicate(true, true);
+		assert.strictEqual(detachedBoth('aexus-codex'), false);
+		assert.strictEqual(detachedBoth('openai-codex'), false);
+		assert.strictEqual(detachedBoth('chatgpt'), false);
+		assert.strictEqual(detachedBoth('aexus-antigravity'), false);
+		assert.strictEqual(detachedBoth('antigravity'), false);
+		assert.strictEqual(detachedBoth('aexus-claude'), true);
+		assert.strictEqual(detachedBoth(AgentSessionProviders.Local), true);
+
+		const detachedNone = createDetachedSessionWillStopPredicate(false, false);
+		assert.strictEqual(detachedNone('aexus-codex'), true);
+		assert.strictEqual(detachedNone('openai-codex'), true);
+		assert.strictEqual(detachedNone('chatgpt'), true);
+		assert.strictEqual(detachedNone('aexus-antigravity'), true);
+
+		// Pending request filtering with detached daemons leaves host-bound engines protected
+		const filteredPending = ['aexus-codex', 'aexus-antigravity'].filter(detachedBoth);
+		assert.strictEqual(hasActiveAexusSession(filteredPending, new Set(), []), false);
+		const mixedPending = ['aexus-codex', 'aexus-claude'].filter(detachedBoth);
+		assert.strictEqual(hasActiveAexusSession(mixedPending, new Set(), []), true);
 	});
 
 	test('shouldWarnForSessionShutdown', () => {

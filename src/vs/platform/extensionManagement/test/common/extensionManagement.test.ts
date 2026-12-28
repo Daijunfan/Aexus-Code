@@ -15,7 +15,7 @@ import { IUriIdentityService } from '../../../uriIdentity/common/uriIdentity.js'
 import { IUserDataProfilesService } from '../../../userDataProfile/common/userDataProfile.js';
 import { AbstractExtensionManagementService } from '../../common/abstractExtensionManagementService.js';
 import { EXTENSION_IDENTIFIER_PATTERN, EXTENSION_PUBLISHER_IDENTIFIER_PATTERN, ExtensionBlockingOrigin, ExtensionBlockingScope, ExtensionManagementError, ExtensionManagementErrorCode, IAllowedExtensionsService, IExtensionBlockingInfo, IExtensionGalleryService, IGalleryExtension, IExtensionsControlManifest } from '../../common/extensionManagement.js';
-import { ExtensionKey, getExtensionBlockedMessage } from '../../common/extensionManagementUtil.js';
+import { ExtensionKey, getExtensionBlockedMessage, resolveDefaultVerifyExtensionSignature, resolveEffectiveVerifyExtensionSignature } from '../../common/extensionManagementUtil.js';
 import { TargetPlatform } from '../../../extensions/common/extensions.js';
 
 suite('Extension Identifier Pattern', () => {
@@ -193,4 +193,28 @@ suite('Extension Blocked Message', () => {
 			blockingInfo,
 		}) as IGalleryExtension;
 	}
+});
+
+suite('Extension Signature Verification Defaults', () => {
+	ensureNoDisposablesAreLeakedInTestSuite();
+
+	test('defaults to true only for Microsoft Marketplace and false for Open VSX or custom galleries', () => {
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature('https://marketplace.visualstudio.com/_apis/public/gallery'), true);
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature('https://open-vsx.org/vscode/gallery'), false);
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature('https://open-vsx.org/vscode/gallery/extensionquery'), false);
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature('https://custom.example.com/gallery'), false);
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature(undefined), false);
+		assert.strictEqual(resolveDefaultVerifyExtensionSignature('not-a-url'), false);
+	});
+
+	test('honors explicit user, workspace, or policy overrides over gallery defaults', () => {
+		const openVsx = 'https://open-vsx.org/vscode/gallery';
+		const msMarketplace = 'https://marketplace.visualstudio.com/_apis/public/gallery';
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({}, openVsx), false);
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({}, msMarketplace), true);
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({ userValue: true }, openVsx), true);
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({ userLocalValue: false }, msMarketplace), false);
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({ policyValue: false, userValue: true }, msMarketplace), false);
+		assert.strictEqual(resolveEffectiveVerifyExtensionSignature({ policyValue: true, userValue: false }, openVsx), true);
+	});
 });

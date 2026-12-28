@@ -2745,6 +2745,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 				return (await findSessionById(runtime('pi'), id, token.token))?.file;
 			} finally { token.dispose(); }
 		}),
+		vscode.commands.registerCommand('_aexus.isPersistentCodexDaemonActive', async () => {
+			const sock = process.env.AEXUS_CODEX_DAEMON_SOCK?.trim();
+			if (!sock) { return false; }
+			try {
+				const st = await fs.stat(sock);
+				if (!st.isSocket()) { return false; }
+				let pid = Number(process.env.AEXUS_CODEX_DAEMON_PID || 0);
+				if (!Number.isInteger(pid) || pid <= 1) {
+					const meta = JSON.parse(await fs.readFile(path.join(path.dirname(sock), 'daemon.json'), 'utf8')) as { pid?: unknown };
+					pid = typeof meta?.pid === 'number' ? meta.pid : 0;
+				}
+				if (!Number.isInteger(pid) || pid <= 1) { return false; }
+				try {
+					process.kill(pid, 0);
+					return true;
+				} catch (err) {
+					return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+				}
+			} catch {
+				return false;
+			}
+		}),
 		(() => {
 			const prepareCodexImages = createCodexImagePreparer();
 			context.subscriptions.push({ dispose: () => prepareCodexImages.clear() });

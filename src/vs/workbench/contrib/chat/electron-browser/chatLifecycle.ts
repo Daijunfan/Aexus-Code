@@ -43,6 +43,22 @@ export async function confirmSessionShutdown(dialogService: IDialogService, reas
 	return (await dialogService.confirm({ message, detail, custom: true })).confirmed;
 }
 
+const DETACHED_CODEX_PROVIDER_TYPES = new Set(['aexus-codex', 'openai-codex', 'chatgpt']);
+const DETACHED_ANTIGRAVITY_PROVIDER_TYPES = new Set(['aexus-antigravity', 'antigravity']);
+
+export function createDetachedSessionWillStopPredicate(detachedAntigravity: boolean, detachedCodex: boolean): (type: string) => boolean {
+	return (type: string) => {
+		const normalized = type.toLowerCase();
+		if (detachedCodex && DETACHED_CODEX_PROVIDER_TYPES.has(normalized)) {
+			return false;
+		}
+		if (detachedAntigravity && DETACHED_ANTIGRAVITY_PROVIDER_TYPES.has(normalized)) {
+			return false;
+		}
+		return true;
+	};
+}
+
 export function hasActiveAexusSession(pendingTypes: readonly string[], openTabs: ReadonlySet<string>, active: readonly string[]): boolean {
 	return pendingTypes.some(type => ADE_REGISTERED_ENGINES.some(engine => type === 'aexus-' + engine))
 		|| active.some(resource => openTabs.has(resource));

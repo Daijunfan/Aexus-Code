@@ -472,9 +472,25 @@ def stop_owned_sessions_for_interrupt(interrupted_sessions):
             pass
 
 
+class PreSwapAbortError(RuntimeError):
+    """Raised when the update aborts before touching the installed bundle."""
+
+
+def cleanup_stale_previous_bundles():
+    try:
+        for entry in STATE.glob('previous-or-pending-*'):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def wait_for_exit(allow_interrupt=False):
     previous = None
     last_blocked = None
+    quit_attempts = 0
     print('Checking all application windows for host-bound sessions and unsent drafts.', flush=True)
     while True:
         main, windows = processes()
@@ -513,6 +529,7 @@ def wait_for_exit(allow_interrupt=False):
                 continue
             (STATE / 'pages.json').write_text(json.dumps(pages, ensure_ascii=False, indent=2))
             wrote_handoff = False
+            zero_blockers = (not final_reasons and not interrupted)
             if allow_interrupt and interrupted:
                 wrote_handoff = write_interrupted_handoff(interrupted)
                 print(f'Allow-interrupt enabled: recorded {len(interrupted)} interrupted session(s) for red-dot restore.', flush=True)
@@ -527,23 +544,37 @@ def wait_for_exit(allow_interrupt=False):
                 cli(windows[0], 'command', 'run', 'workbench.action.quit')
             except (subprocess.SubprocessError, ValueError, KeyError):
                 pass  # The extension host may close its socket during quit.
-            if allow_interrupt:
-                for _ in range(30):
+            if allow_interrupt or zero_blockers:
+                normal_wait_ticks = 30 if allow_interrupt else 40  # 6s under --allow-interrupt, 8s when 0 blockers
+                for _ in range(normal_wait_ticks):
                     if not processes()[0]:
                         return pages
                     time.sleep(0.2)
-                remaining = processes()[0]
+                remaining, rem_windows = processes()
                 if remaining:
-                    print(f'Normal quit prevented under --allow-interrupt; sending SIGTERM to main PID(s): {sorted(remaining)}', flush=True)
-                    for pid in sorted(remaining):
+                    # Strictly re-verify 0 blockers before SIGTERM when not under --allow-interrupt.
+                    safe_to_sigterm = allow_interrupt
+                    if not safe_to_sigterm and zero_blockers:
                         try:
-                            os.kill(int(pid), signal.SIGTERM)
-                        except (ProcessLookupError, ValueError):
-                            pass
-                    for _ in range(75):
-                        if not processes()[0]:
-                            return pages
-                        time.sleep(0.2)
+                            recheck_reasons, _, recheck_interrupted = window_blockers(remaining, rem_windows) if rem_windows else ([], 0, [])
+                            safe_to_sigterm = (not recheck_reasons and not recheck_interrupted)
+                        except (subprocess.SubprocessError, ValueError, KeyError):
+                            # Extension host already shutting down or modal blocking IPC; prior pre-quit check had 0 blockers.
+                            safe_to_sigterm = True
+                    if safe_to_sigterm:
+                        if allow_interrupt:
+                            print(f'Normal quit prevented under --allow-interrupt; sending SIGTERM to main PID(s): {sorted(remaining)}', flush=True)
+                        else:
+                            print(f'Normal quit vetoed/delayed despite 0 blockers; sending SIGTERM to main PID(s): {sorted(remaining)}', flush=True)
+                        for pid in sorted(remaining):
+                            try:
+                                os.kill(int(pid), signal.SIGTERM)
+                            except (ProcessLookupError, ValueError):
+                                pass
+                        for _ in range(75):
+                            if not processes()[0]:
+                                return pages
+                            time.sleep(0.2)
             else:
                 for _ in range(150):
                     if not processes()[0]:
@@ -551,7 +582,13 @@ def wait_for_exit(allow_interrupt=False):
                     time.sleep(0.2)
             if wrote_handoff:
                 clear_interrupted_handoff()
-            raise RuntimeError('Quit cancelled or delayed. Application not replaced.')
+            quit_attempts += 1
+            if quit_attempts < 3:
+                print(f'Quit attempt {quit_attempts}/3 did not complete; retrying after 5s backoff.', flush=True)
+                previous = None
+                time.sleep(5)
+                continue
+            raise PreSwapAbortError('Quit cancelled or delayed. Application not replaced.')
         previous = (main, windows, pages)
         time.sleep(3)
 
@@ -614,7 +651,7 @@ def install(source, allow_interrupt=False):
     pages = wait_for_exit(allow_interrupt=allow_interrupt)
     if processes()[0] or (TARGET.stat().st_ino if TARGET.exists() else None) != old:
         clear_interrupted_handoff()
-        raise RuntimeError('Application changed while waiting, stopping update')
+        raise PreSwapAbortError('Application changed while waiting, stopping update')
     if existing:
         exchange(source)
     else:
@@ -661,11 +698,39 @@ def install(source, allow_interrupt=False):
             raise RuntimeError(f'Restore mismatch. See {STATE / "pages.json"}')
     if existing:
         shutil.rmtree(source)
+    cleanup_stale_previous_bundles()
     print(f'Installed: {TARGET}', flush=True)
 
 
 def reopen():
     subprocess.run(['/usr/bin/open', '-g', TARGET], check=True)
+
+
+def is_update_job_running(domain, label):
+    try:
+        res = subprocess.run(
+            ['/bin/launchctl', 'print', f'{domain}/{label}'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0 and 'state = running' in (res.stdout or '')
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def prepare_pending_slot(pending, domain, label):
+    if not pending.exists() and not pending.is_symlink():
+        return
+    if is_update_job_running(domain, label):
+        raise RuntimeError(f'An update is already staged. See {STATE / "update.log"}')
+    print('Removing stale inactive pending bundle before queueing new update.', flush=True)
+    if pending.is_dir() and not pending.is_symlink():
+        shutil.rmtree(pending)
+    else:
+        pending.unlink(missing_ok=True)
 
 
 def parse_cli_args(argv):
@@ -705,6 +770,8 @@ if __name__ == '__main__':
         NODE = parsed['node']
         try:
             install(pending, allow_interrupt=parsed['allow_interrupt'])
+        except PreSwapAbortError:
+            raise
         except Exception:
             if pending.exists():
                 pending.rename(STATE / f'previous-or-pending-{time.time_ns()}')
@@ -716,8 +783,9 @@ if __name__ == '__main__':
             raise RuntimeError('The installed app cannot be used as the staging bundle')
         lock = (STATE / 'install.lock').open('a')
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if pending.exists():
-            raise RuntimeError(f'An update is already staged. See {STATE / "update.log"}')
+        domain = f'gui/{os.getuid()}'
+        label = 'local.aexus.code.update'
+        prepare_pending_slot(pending, domain, label)
         if not processes()[0]:
             install(source, allow_interrupt=parsed['allow_interrupt'])
         else:
@@ -729,8 +797,6 @@ if __name__ == '__main__':
             shutil.copyfile(__file__, worker)
             log = str(STATE / 'update.log')
             Path(log).write_text('')
-            domain = f'gui/{os.getuid()}'
-            label = 'local.aexus.code.update'
             job = STATE / 'update.plist'
             job.write_bytes(plistlib.dumps(build_update_plist(
                 label, worker, NODE, log, allow_interrupt=parsed['allow_interrupt'])))

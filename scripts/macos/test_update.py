@@ -409,6 +409,111 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
         self.assertEqual(len(interrupted2), 2)
         self.assertEqual(surviving2, [])
 
+    def test_wait_for_exit_zero_blockers_falls_back_to_sigterm_when_normal_quit_vetoed(self):
+        import signal
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o700)
+            sample_pages = [{'pages': [{'name': 'Main', 'active': True, 'sessions': ['aexus-codex:/c1']}], 'selected': 'aexus-codex:/c1'}]
+            killed = []
+            sigterm_sent = [False]
+
+            def fake_processes():
+                if sigterm_sent[0]:
+                    return set(), []
+                return {'13626'}, ['14000']
+
+            def fake_kill(pid, sig):
+                killed.append((pid, sig))
+                if sig == signal.SIGTERM:
+                    sigterm_sent[0] = True
+
+            with mock.patch.object(update, 'STATE', state_dir), \
+                 mock.patch.object(update, 'processes', side_effect=fake_processes), \
+                 mock.patch.object(update, 'snapshot', return_value=sample_pages), \
+                 mock.patch.object(update, 'window_blockers', return_value=([], 7, [])), \
+                 mock.patch.object(update, 'cli', return_value=None), \
+                 mock.patch.object(update.os, 'kill', side_effect=fake_kill), \
+                 mock.patch.object(update.time, 'sleep', return_value=None):
+                result = update.wait_for_exit(allow_interrupt=False)
+
+            self.assertEqual(result, sample_pages)
+            self.assertEqual(killed, [(13626, signal.SIGTERM)])
+
+    def test_wait_for_exit_never_sends_sigterm_when_blocker_appears_and_retries_before_preswap_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o700)
+            sample_pages = [{'pages': [{'name': 'Main', 'active': True, 'sessions': []}], 'selected': None}]
+            killed = []
+            # Poll 1 & 2 & final check report 0 blockers; during 8s quit wait a dirty-editor blocker appears -> MUST NOT send SIGTERM!
+            blocker_seq = [
+                ([], 0, []),  # poll 1
+                ([], 0, []),  # poll 2
+                ([], 0, []),  # final pre-quit check
+                (['dirty-editor'], 0, []),  # re-check before SIGTERM -> refuses SIGTERM!
+                ([], 0, []),  # retry 2 poll 1
+                ([], 0, []),  # retry 2 poll 2
+                ([], 0, []),  # retry 2 final
+                (['chat-draft'], 0, []),  # refuses SIGTERM!
+                ([], 0, []),  # retry 3 poll 1
+                ([], 0, []),  # retry 3 poll 2
+                ([], 0, []),  # retry 3 final
+                (['active-owned-session:claude'], 0, [{'uri': 'aexus-claude:/1'}]),  # refuses SIGTERM!
+            ]
+            idx = [0]
+
+            def fake_blockers(_m, _w):
+                i = idx[0]
+                idx[0] += 1
+                return blocker_seq[min(i, len(blocker_seq) - 1)]
+
+            with mock.patch.object(update, 'STATE', state_dir), \
+                 mock.patch.object(update, 'processes', return_value=({'13626'}, ['14000'])), \
+                 mock.patch.object(update, 'snapshot', return_value=sample_pages), \
+                 mock.patch.object(update, 'window_blockers', side_effect=fake_blockers), \
+                 mock.patch.object(update, 'cli', return_value=None), \
+                 mock.patch.object(update.os, 'kill', side_effect=lambda p, s: killed.append((p, s))), \
+                 mock.patch.object(update.time, 'sleep', return_value=None):
+                with self.assertRaises(update.PreSwapAbortError):
+                    update.wait_for_exit(allow_interrupt=False)
+
+            self.assertEqual(killed, [])
+
+    def test_cleanup_stale_previous_bundles_removes_only_previous_or_pending_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o700)
+            stale_dir = state_dir / 'previous-or-pending-12345'
+            stale_dir.mkdir()
+            (stale_dir / 'file.txt').write_text('old')
+            keep_file = state_dir / 'pages.json'
+            keep_file.write_text('[]')
+            with mock.patch.object(update, 'STATE', state_dir):
+                update.cleanup_stale_previous_bundles()
+            self.assertFalse(stale_dir.exists())
+            self.assertTrue(keep_file.is_file())
+
+    def test_prepare_pending_slot_guards_running_job_and_clears_dead_leftover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'state'
+            state_dir.mkdir(mode=0o700)
+            pending = state_dir / 'Aexus Code.app'
+            pending.mkdir()
+            (pending / 'marker').write_text('staged')
+
+            with mock.patch.object(update, 'STATE', state_dir):
+                # Active running launchd watcher -> must guard and keep pending intact
+                with mock.patch.object(update, 'is_update_job_running', return_value=True):
+                    with self.assertRaisesRegex(RuntimeError, 'An update is already staged'):
+                        update.prepare_pending_slot(pending, 'gui/501', 'local.aexus.code.update')
+                self.assertTrue(pending.is_dir())
+
+                # Dead/inactive watcher (e.g. after PreSwapAbortError) -> removes stale pending cleanly
+                with mock.patch.object(update, 'is_update_job_running', return_value=False):
+                    update.prepare_pending_slot(pending, 'gui/501', 'local.aexus.code.update')
+                self.assertFalse(pending.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

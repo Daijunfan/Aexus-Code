@@ -56,7 +56,7 @@ import { IEditorService } from '../../../services/editor/common/editorService.js
 import { adeBi } from '../../ade/common/adeLocalization.js';
 import { IAdeSessionsService } from '../../ade/browser/adeSessionsService.js';
 import { nativeSessionResource } from '../../ade/browser/adeNativeEditor.js';
-import { hasActiveAexusSession,confirmSessionShutdown,getChatUnattendedRestartBlocker,getEffectiveSessionShutdownReason,shouldWarnForInFlightSessionShutdown,shouldWarnForSessionShutdown } from './chatLifecycle.js';
+import { createDetachedSessionWillStopPredicate,hasActiveAexusSession,confirmSessionShutdown,getChatUnattendedRestartBlocker,getEffectiveSessionShutdownReason,shouldWarnForInFlightSessionShutdown,shouldWarnForSessionShutdown } from './chatLifecycle.js';
 import { HoldToVoiceChatInChatViewAction,InlineVoiceChatAction,KeywordActivationContribution,QuickVoiceChatAction,ReadChatResponseAloud,StartVoiceChatAction,StopListeningAction,StopListeningAndSubmitAction,StopReadAloud,StopReadChatItemAloud,VoiceChatInChatViewAction } from './actions/voiceChatActions.js';
 import { OpenWorkspaceInAgentsWindowAction,OpenWorkspaceInAgentsContribution,OpenAgentsWindowAction,OpenChatSessionInAgentsWindowAction,CopilotHarnessIntroductionContribution,ToggleOpenInAgentsWindowTitleBarAction,OpenWorkspaceInAgentsWindowChatTitleAction,OpenWorkspaceInAgentsWindowTitleBarAction,ResetCopilotHarnessIntroductionAction } from './agentSessions/agentSessionsActions.js';
 import { AgentsWindowInvitationContribution } from './agentSessions/agentsWindowInvitation.js';
@@ -247,26 +247,37 @@ class ChatLifecycleHandler extends Disposable {
 
 		const windowCount = reason === ShutdownReason.CLOSE ? await this.nativeHostService.getWindowCount() : 0;
 		const effectiveReason = getEffectiveSessionShutdownReason(reason, windowCount, isMacintosh);
+		let detachedAntigravity = false;
+		let detachedCodex = false;
 		if (effectiveReason === ShutdownReason.QUIT) {
 			const open = new Set<string>();
 			for (const editor of this.editors.editors) {
 				const resource = nativeSessionResource(editor);
 				if (resource) { open.add(resource.toString()); }
 			}
-			const live = open.size ? await this.adeSessions.getLiveStatus?.() : undefined;
-			const detachedAntigravity = open.size
-				? await this.commandService.executeCommand<boolean>('_aexus.isPersistentAntigravityHubActive').catch(() => false)
-				: false;
+			const [live, agyDetached, codexDetached] = await Promise.all([
+				open.size ? this.adeSessions.getLiveStatus?.() : Promise.resolve(undefined),
+				this.commandService.executeCommand<boolean>('_aexus.isPersistentAntigravityHubActive').catch(() => false),
+				this.commandService.executeCommand<boolean>('_aexus.isPersistentCodexDaemonActive').catch(() => false),
+			]);
+			detachedAntigravity = Boolean(agyDetached);
+			detachedCodex = Boolean(codexDetached);
 			const surviving = new Set<string>();
 			for (const session of [...(live?.runningSessions ?? []), ...(live?.waitingSessions ?? [])]) {
 				if (session.projectUri?.scheme === 'aexus-ssh'
-					|| (detachedAntigravity && session.resource.scheme === 'aexus-antigravity')) {
+					|| (detachedAntigravity && session.resource.scheme === 'aexus-antigravity')
+					|| (detachedCodex && session.resource.scheme === 'aexus-codex')) {
 					surviving.add(session.resource.toString());
 				}
 			}
 			const active = [...(live?.runningResources ?? []), ...(live?.waitingResources ?? [])]
 				.filter(uri => !surviving.has(uri));
-			if (hasActiveAexusSession(this.chatService.getPendingRequestSessionTypes(), open, active)) {
+			const pendingTypes = this.chatService.getPendingRequestSessionTypes().filter(type => {
+				if (detachedCodex && type === 'aexus-codex') { return false; }
+				if (detachedAntigravity && type === 'aexus-antigravity') { return false; }
+				return true;
+			});
+			if (hasActiveAexusSession(pendingTypes, open, active)) {
 				const { confirmed } = await this.dialogService.confirm({
 					message: adeBi(localize('ade.quitActive', "A session is still active. Quitting may interrupt it."), '会话仍在进行，退出可能会中断任务。'),
 					primaryButton: adeBi(localize('ade.quitAnyway', "Quit Anyway"), '仍要退出'),
@@ -276,7 +287,8 @@ class ChatLifecycleHandler extends Disposable {
 				return !confirmed;
 			}
 		}
-		if (!this.hasSessionThatWillStop(effectiveReason)) {
+		const willStopType = createDetachedSessionWillStopPredicate(detachedAntigravity, detachedCodex);
+		if (!this.hasSessionThatWillStop(effectiveReason, willStopType)) {
 			return false;
 		}
 

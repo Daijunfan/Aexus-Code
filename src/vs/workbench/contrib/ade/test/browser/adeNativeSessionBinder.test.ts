@@ -19,7 +19,16 @@ import { ICustomEditorService } from '../../../customEditor/common/customEditor.
 import { IOverlayWebview, IWebviewService, WebviewMessageReceivedEvent } from '../../../webview/browser/webview.js';
 import { WebviewInput } from '../../../webviewPanel/browser/webviewEditorInput.js';
 import { IWebviewWorkbenchService } from '../../../webviewPanel/browser/webviewWorkbenchService.js';
-import { AdeNativeSessionBinder, CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE, extractClaudeSessionIdFromState, extractCodexThreadIdFromState } from '../../browser/adeNativeSessionBinder.js';
+import {
+	AdeNativeSessionBinder,
+	CLAUDE_PANEL_VIEW_TYPE,
+	CODEX_EDITOR_VIEW_TYPE,
+	extractClaudeSessionIdFromState,
+	extractCodexCapnRpcCall,
+	extractCodexCapnRpcCreatedConversationId,
+	extractCodexThreadIdFromState,
+	isNativeWebviewStreaming,
+} from '../../browser/adeNativeSessionBinder.js';
 import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
 import { AdeSessionsService, IAdeSessionsService, isGenericSessionTitle } from '../../browser/adeSessionsService.js';
 
@@ -513,5 +522,150 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		});
 		assert.strictEqual(boundUri(), `aexus-codex:/${chunkedId}`);
 		assert.strictEqual(titles.get(`aexus-codex:/${chunkedId}`), 'Large Rollout Session');
+	});
+
+	test('binds Codex /extension/panel/new tabs on Cap\'n Web retainActiveConversation, resumeConversation, startTurnWithOutcome, resolve created, syncs setThreadTitleWithResult, and ignores sidebar methods', () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const mockWv = createMockOverlayWebview(store);
+		const codexInput = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#845a9457-7ddf-4711-9aa8-38a70f1654a8'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: undefined,
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, mockWv.webview, {}));
+
+		const titles = new Map<string, string>();
+		const externalUpdates: Array<{ resource: string; title: string; custom?: boolean }> = [];
+		const streamingUpdates: Array<{ resource: string; streaming: boolean }> = [];
+		const sessionsStub = {
+			getSessionTitle: (res: URI) => titles.get(res.toString()),
+			getEngineName: () => 'Codex',
+			applyExternalTitleUpdate: (res: URI, title: string, custom?: boolean) => {
+				titles.set(res.toString(), title);
+				externalUpdates.push({ resource: res.toString(), title, custom });
+			},
+			setPassiveStreaming: (res: URI, streaming: boolean) => {
+				streamingUpdates.push({ resource: res.toString(), streaming });
+			},
+			notifySessionBound: () => { },
+			syncTitles: () => { },
+			refreshSessionTitle: async () => undefined,
+		} as unknown as IAdeSessionsService;
+		inst.stub(IAdeSessionsService, sessionsStub);
+		const group = { id: 1, editors: [codexInput] } as unknown as IEditorGroup;
+		inst.stub(IEditorGroupsService, {
+			groups: [group],
+			onDidAddGroup: Event.None,
+		} as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			onDidEditorsChange: Event.None as unknown as IEditorService['onDidEditorsChange'],
+			onDidVisibleEditorsChange: Event.None,
+		} as unknown as IEditorService);
+		store.add(inst.createInstance(AdeNativeSessionBinder));
+
+		const fireFromWebview = (message: unknown) => mockWv.onMessage.fire({ message, transfer: [] });
+		const fireToWebview = (message: unknown) => mockWv.onDidPostMessage.fire(message);
+		const boundUri = () => (codexInput as WebviewInput).agentSessionResource?.toString();
+
+		const newId = '01a2baee-a53a-7d71-bca9-402a526adfd9';
+		const resumedId = '01a2baee-1111-7d71-bca9-402a526a0002';
+		const turnId = '01a2baee-2222-7d71-bca9-402a526a0003';
+		const createdId = '01a2baee-3333-7d71-bca9-402a526a0004';
+		const otherId = '01a2baee-9999-7d71-bca9-402a526a9999';
+
+		titles.set(`aexus-codex:/${newId}`, '调研视频场景复刻方案');
+		titles.set(`aexus-codex:/${resumedId}`, 'Resumed Capn Thread');
+		titles.set(`aexus-codex:/${createdId}`, 'Created Via Resolve');
+
+		// Pure parser sanity checks.
+		assert.deepStrictEqual(
+			extractCodexCapnRpcCall(['push', ['pipeline', 1, ['retainActiveConversation'], [[newId, { followSavedHistory: true }]]]]),
+			{ method: 'retainActiveConversation', args: [newId, { followSavedHistory: true }] },
+		);
+		assert.strictEqual(
+			extractCodexCapnRpcCreatedConversationId(['resolve', 7, { status: 'created', conversationId: createdId }]),
+			createdId,
+		);
+		assert.strictEqual(
+			extractCodexCapnRpcCreatedConversationId(JSON.stringify(['resolve', 7, { status: 'created', conversationId: createdId }])),
+			createdId,
+		);
+		assert.strictEqual(
+			extractCodexCapnRpcCreatedConversationId(['resolve', 7, { status: 'ok', conversationId: createdId }]),
+			undefined,
+		);
+
+		// Negative tests: sidebar/list Cap'n Web RPCs MUST NOT bind the tab.
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['archiveConversation'], [[otherId]]]],
+		});
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['markConversationsAsRead'], [[[otherId]]]]],
+		});
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['discardConversationFromCache'], [[otherId]]]],
+		});
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['resumeConversation'], [[{ conversationId: otherId, intent: 'background' }]]]],
+		});
+		assert.strictEqual(boundUri(), undefined);
+
+		// 1. ExtHost -> Webview resolve { status: 'created', conversationId } binds immediately.
+		fireToWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['resolve', 7, { status: 'created', conversationId: createdId }],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${createdId}`);
+		assert.strictEqual(codexInput.getName(), 'Created Via Resolve');
+
+		// 2. Webview -> ExtHost retainActiveConversation binds and applies real title immediately.
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['retainActiveConversation'], [[newId, { followSavedHistory: true }]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${newId}`);
+		assert.strictEqual(codexInput.getName(), '调研视频场景复刻方案');
+
+		// 3. resumeConversation with intent 'open' binds immediately.
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['resumeConversation'], [[{ conversationId: resumedId, intent: 'open' }]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${resumedId}`);
+		assert.strictEqual(codexInput.getName(), 'Resumed Capn Thread');
+
+		// 4. startTurnWithOutcome binds AND marks tab streaming; interruptConversationWithOutcome clears streaming.
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['startTurnWithOutcome'], [[turnId, { request: {} }]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${turnId}`);
+		assert.strictEqual(isNativeWebviewStreaming(codexInput), true);
+		assert.deepStrictEqual(streamingUpdates[streamingUpdates.length - 1], { resource: `aexus-codex:/${turnId}`, streaming: true });
+
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['interruptConversationWithOutcome'], [[turnId]]]],
+		});
+		assert.strictEqual(isNativeWebviewStreaming(codexInput), false);
+		assert.deepStrictEqual(streamingUpdates[streamingUpdates.length - 1], { resource: `aexus-codex:/${turnId}`, streaming: false });
+
+		// 5. setThreadTitleWithResult syncs title for another thread WITHOUT hijacking the current tab's binding.
+		fireFromWebview({
+			type: 'vscode-capn-rpc-message',
+			message: ['push', ['pipeline', 1, ['setThreadTitleWithResult'], [[otherId, '调研视频场景复刻方案-手动改名', { source: 'manual' }]]]],
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${turnId}`, 'Renaming another thread must not hijack current tab');
+		assert.deepStrictEqual(externalUpdates[externalUpdates.length - 1], {
+			resource: `aexus-codex:/${otherId}`,
+			title: '调研视频场景复刻方案-手动改名',
+			custom: true,
+		});
 	});
 });
