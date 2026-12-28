@@ -12,7 +12,7 @@ import { memoize } from '../../../base/common/decorators.js';
 import { Emitter, Event } from '../../../base/common/event.js';
 import { Disposable, DisposableMap, DisposableStore, toDisposable } from '../../../base/common/lifecycle.js';
 import { matchesSomeScheme, Schemas } from '../../../base/common/network.js';
-import { dirname, isAbsolute, join, posix, resolve, win32 } from '../../../base/common/path.js';
+import { dirname, extname, isAbsolute, join, posix, resolve, win32 } from '../../../base/common/path.js';
 import { isLinux, isMacintosh, isWindows } from '../../../base/common/platform.js';
 import { AddFirstParameterToFunctions, hasKey } from '../../../base/common/types.js';
 import { URI, UriComponents } from '../../../base/common/uri.js';
@@ -54,6 +54,9 @@ import { CancellationToken, CancellationTokenSource } from '../../../base/common
 import { GPUCompositingState } from './gpuCompositingState.js';
 import { AgentHostEditorUpdate, AgentsWindowInvitationState, IAgentHostEditorState, IAgentsWindowInvitation } from '../../chat/common/agentsWindowInvitation.js';
 import { IApplicationStorageMainService } from '../../storage/electron-main/storageMainService.js';
+
+const DRAG_PREVIEW_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const DRAG_PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
 
 export interface INativeHostMainService extends AddFirstParameterToFunctions<ICommonNativeHostService, Promise<unknown> /* only methods, not events */, number | undefined /* window ID */> { }
 
@@ -708,14 +711,49 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
 		shell.showItemInFolder(path);
 	}
 
-	async startFileDrag(windowId: number | undefined, path: string, options?: INativeHostOptions): Promise<void> {
+	async startFileDrag(windowId: number | undefined, pathOrPaths: string | readonly string[], options?: INativeHostOptions): Promise<void> {
 		const window = this.windowById(options?.targetWindowId, windowId);
-		if (!window?.win || !isAbsolute(path) || !await Promises.exists(path)) {
+		if (!window?.win) {
 			return;
 		}
-		// macOS requires an image under the cursor; the file's own icon shows what the drop adds.
-		const icon = await app.getFileIcon(path, { size: 'normal' });
-		window.win.webContents.startDrag({ file: path, icon });
+		const rawPaths = typeof pathOrPaths === 'string' ? [pathOrPaths] : pathOrPaths;
+		const seen = new Set<string>();
+		const paths: string[] = [];
+		for (const candidate of rawPaths) {
+			if (typeof candidate !== 'string' || !isAbsolute(candidate) || seen.has(candidate)) {
+				continue;
+			}
+			seen.add(candidate);
+			if (await Promises.exists(candidate)) {
+				paths.push(candidate);
+			}
+		}
+		if (paths.length === 0) {
+			return;
+		}
+		// macOS requires a non-empty image under the cursor; use a fast thumbnail for single images and fall back to the file icon.
+		let icon: ReturnType<typeof nativeImage.createFromPath> | undefined;
+		if (paths.length === 1 && DRAG_PREVIEW_IMAGE_EXTENSIONS.has(extname(paths[0]).toLowerCase())) {
+			try {
+				const stat = await fs.promises.stat(paths[0]);
+				if (stat.isFile() && stat.size > 0 && stat.size <= DRAG_PREVIEW_MAX_BYTES) {
+					const preview = nativeImage.createFromPath(paths[0]);
+					if (!preview.isEmpty()) {
+						icon = preview.resize({ width: 64 });
+					}
+				}
+			} catch {
+				// Fall back to OS file icon below.
+			}
+		}
+		if (!icon || icon.isEmpty()) {
+			icon = await app.getFileIcon(paths[0], { size: 'normal' });
+		}
+		window.win.webContents.startDrag(
+			paths.length > 1
+				? { file: paths[0], files: [...paths], icon }
+				: { file: paths[0], icon }
+		);
 	}
 
 	async setRepresentedFilename(windowId: number | undefined, path: string, options?: INativeHostOptions): Promise<void> {

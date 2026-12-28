@@ -4,13 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import './media/imagePreviewEditor.css';
-import { $, append, Dimension } from '../../../../base/browser/dom.js';
+import { $, append, Dimension, getWindow } from '../../../../base/browser/dom.js';
 import { Button } from '../../../../base/browser/ui/button/button.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { getMediaMime } from '../../../../base/common/mime.js';
+import { Schemas } from '../../../../base/common/network.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { ITextResourceConfigurationService } from '../../../../editor/common/services/textResourceConfiguration.js';
 import { localize } from '../../../../nls.js';
@@ -25,6 +26,7 @@ import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { IEditorMemento, IEditorOpenContext } from '../../../common/editor.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IHostService } from '../../../services/host/browser/host.js';
 import { isGitLfsPointer } from '../common/mediaPreview.js';
 import { IImageViewerEditorPane, IImageViewerViewState, ImageViewer } from './imageViewer.js';
 import { ImagePreviewEditorInput } from './imagePreviewEditorInput.js';
@@ -72,6 +74,7 @@ export class ImagePreviewEditor extends EditorPane implements IImageViewerEditor
 		@IEditorService private readonly _editorService: IEditorService,
 		@IEditorGroupsService editorGroupsService: IEditorGroupsService,
 		@ITextResourceConfigurationService textResourceConfigurationService: ITextResourceConfigurationService,
+		@IHostService private readonly _hostService: IHostService,
 	) {
 		super(ImagePreviewEditor.ID, group, telemetryService, themeService, storageService);
 
@@ -253,11 +256,19 @@ export class ImagePreviewEditor extends EditorPane implements IImageViewerEditor
 		const mimeType = getMediaMime(input.resource.path) ?? '';
 		const blob = new Blob([content.value.buffer as Uint8Array<ArrayBuffer>], { type: mimeType });
 		const url = URL.createObjectURL(blob);
+		const startFileDrag = input.resource.scheme === Schemas.file ? this._hostService.startFileDrag?.bind(this._hostService) : undefined;
 		const loaded = await viewer.setSource(url, {
 			alt: input.getName(),
 			viewState,
 			// Copy the displayed image, even if the file changed since it was loaded
 			data: { mimeType, read: async () => new Uint8Array(await blob.arrayBuffer()) },
+			onDragStart: startFileDrag
+				? e => {
+					e.preventDefault();
+					e.stopPropagation();
+					void startFileDrag(input.resource.fsPath, getWindow(this._container));
+				}
+				: undefined,
 		});
 		if (!this._isCurrentLoad(loadId, input)) {
 			URL.revokeObjectURL(url);

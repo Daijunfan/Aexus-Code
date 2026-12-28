@@ -191,5 +191,11 @@ export interface IHostService {
 	 */
 	showToast(options: IToastOptions, token: CancellationToken): Promise<IToastResult>;
 
+	/**
+	 * Starts a native OS file drag-out session for one or more absolute local file paths.
+	 * Call from a `dragstart` handler after cancelling the HTML drag while the mouse button is down.
+	 */
+	startFileDrag?(pathOrPaths: string | readonly string[], targetWindow: Window): Promise<void>;
+
 	//#endregion
 }

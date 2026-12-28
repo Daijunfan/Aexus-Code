@@ -22,6 +22,7 @@ import { TestEditorGroupView, workbenchInstantiationService } from '../../../../
 import { TestFileService } from '../../../../test/common/workbenchTestServices.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { IWebWorkerService } from '../../../../../platform/webWorker/browser/webWorkerService.js';
+import { IHostService } from '../../../../services/host/browser/host.js';
 import { ImagePreviewEditor } from '../../browser/imagePreviewEditor.js';
 import { ImagePreviewEditorInput } from '../../browser/imagePreviewEditorInput.js';
 
@@ -237,5 +238,55 @@ suite('Media Preview - ImagePreviewEditor', () => {
 			showsMessage: true,
 			message: 'The image is stored with Git LFS and is not available for preview.',
 		});
+	});
+
+	test('starts native file drag on dragstart for local file images and skips non-file URIs', async () => {
+		const disposables = store.add(new DisposableStore());
+		const instantiationService = workbenchInstantiationService(undefined, disposables);
+		instantiationService.stub(IClipboardService, new TestClipboardService());
+		instantiationService.stub(IWebWorkerService, new class extends mock<IWebWorkerService>() { }());
+
+		const dragCalls: Array<{ paths: string | readonly string[]; win: Window }> = [];
+		const hostService = instantiationService.get(IHostService);
+		hostService.startFileDrag = async (paths, win) => {
+			dragCalls.push({ paths, win });
+		};
+
+		const localImage = URI.file('/images/ending-kyoto-quiet.png');
+		const remoteImage = URI.from({ scheme: 'extension-fs', path: '/images/remote.png' });
+		const png = createPng(32, 32);
+		const fileService = instantiationService.get(IFileService);
+		fileService.readFile = async resource => ({ resource, value: png, size: png.byteLength } as IFileContent);
+
+		const container = $('div');
+		mainWindow.document.body.appendChild(container);
+		disposables.add({ dispose: () => container.remove() });
+
+		const editor = disposables.add(instantiationService.createInstance(ImagePreviewEditor, new TestEditorGroupView(1)));
+		editor.create(container);
+
+		// 1. Local file image enables draggable and invokes startFileDrag on plain dragstart.
+		const localInput = disposables.add(instantiationService.createInstance(ImagePreviewEditorInput, localImage, undefined));
+		await editor.setInput(localInput, undefined, {}, CancellationToken.None);
+		const img = container.getElementsByTagName('img')[0];
+		assert.ok(img, 'Image element should exist');
+		assert.strictEqual(img.draggable, true, 'Local file image should be draggable');
+
+		const localDragEvent = new mainWindow.DragEvent('dragstart', { bubbles: true, cancelable: true });
+		img.dispatchEvent(localDragEvent);
+		assert.strictEqual(localDragEvent.defaultPrevented, true, 'HTML drag must be cancelled before starting native drag');
+		assert.strictEqual(dragCalls.length, 1);
+		assert.strictEqual(dragCalls[0].paths, localImage.fsPath);
+		assert.strictEqual(dragCalls[0].win, mainWindow);
+
+		// 2. Non-file URI disables draggable and does not call startFileDrag.
+		const remoteInput = disposables.add(instantiationService.createInstance(ImagePreviewEditorInput, remoteImage, undefined));
+		await editor.setInput(remoteInput, undefined, {}, CancellationToken.None);
+		assert.strictEqual(img.draggable, false, 'Non-file image should not enable native file drag');
+
+		const remoteDragEvent = new mainWindow.DragEvent('dragstart', { bubbles: true, cancelable: true });
+		img.dispatchEvent(remoteDragEvent);
+		assert.strictEqual(remoteDragEvent.defaultPrevented, false);
+		assert.strictEqual(dragCalls.length, 1);
 	});
 });

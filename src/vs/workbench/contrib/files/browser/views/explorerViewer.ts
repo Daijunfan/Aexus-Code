@@ -66,6 +66,7 @@ import { ResourceSet } from '../../../../../base/common/map.js';
 import { TernarySearchTree } from '../../../../../base/common/ternarySearchTree.js';
 import { defaultCountBadgeStyles } from '../../../../../platform/theme/browser/defaultStyles.js';
 import { IFilesConfigurationService } from '../../../../services/filesConfiguration/common/filesConfigurationService.js';
+import { IHostService } from '../../../../services/host/browser/host.js';
 import { mainWindow } from '../../../../../base/browser/window.js';
 import { IExplorerFileContribution, explorerFileContribRegistry } from '../explorerFileContrib.js';
 import { WorkbenchCompressibleAsyncDataTree } from '../../../../../platform/list/browser/listService.js';
@@ -1924,13 +1925,22 @@ export class FileDragAndDrop implements ITreeDragAndDrop<ExplorerItem> {
 	onDragStart(data: IDragAndDropData, originalEvent: DragEvent): void {
 		const items = FileDragAndDrop.getStatsFromDragAndDropData(data as ElementsDragAndDropData<ExplorerItem, ExplorerItem[]>, originalEvent);
 		if (items.some(item => item instanceof SessionExplorerItem)) { originalEvent.preventDefault(); return; }
+		const fileResources = items.filter(s => s.resource.scheme === Schemas.file).map(r => r.resource.fsPath);
+		if (isMacintosh && originalEvent.metaKey && fileResources.length) {
+			const hostService = this.instantiationService.invokeFunction(accessor => accessor.get(IHostService));
+			if (hostService.startFileDrag) {
+				originalEvent.preventDefault();
+				originalEvent.stopPropagation();
+				void hostService.startFileDrag(fileResources, DOM.getWindow(originalEvent));
+				return;
+			}
+		}
 		if (items.length && originalEvent.dataTransfer) {
 			// Apply some datatransfer types to allow for dragging the element outside of the application
 			this.instantiationService.invokeFunction(accessor => fillEditorsDragData(accessor, items, originalEvent));
 
 			// The only custom data transfer we set from the explorer is a file transfer
 			// to be able to DND between multiple code file explorers across windows
-			const fileResources = items.filter(s => s.resource.scheme === Schemas.file).map(r => r.resource.fsPath);
 			if (fileResources.length) {
 				originalEvent.dataTransfer.setData(CodeDataTransfers.FILES, JSON.stringify(fileResources));
 			}

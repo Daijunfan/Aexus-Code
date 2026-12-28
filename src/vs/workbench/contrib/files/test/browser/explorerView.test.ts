@@ -11,6 +11,8 @@ import { ElementsDragAndDropData, NativeDragAndDropData } from '../../../../../b
 import { DeferredPromise, timeout } from '../../../../../base/common/async.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
+import { isMacintosh } from '../../../../../base/common/platform.js';
+import { mainWindow } from '../../../../../base/browser/window.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { ensureNoDisposablesAreLeakedInTestSuite, toResource } from '../../../../../base/test/common/utils.js';
 import { ExplorerItem } from '../../common/explorerModel.js';
@@ -47,6 +49,7 @@ import { IOpenerService } from '../../../../../platform/opener/common/opener.js'
 import { IViewDescriptorService, ViewContainerLocation } from '../../../../common/views.js';
 import { IEditorResolverService } from '../../../../services/editor/common/editorResolverService.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
+import { IHostService } from '../../../../services/host/browser/host.js';
 import { IExplorerService } from '../../browser/files.js';
 import { ResourceLabels } from '../../../../browser/labels.js';
 import { hasKey } from '../../../../../base/common/types.js';
@@ -825,5 +828,35 @@ suite('Files - ExplorerView', () => {
 		assert.strictEqual(navigationController.current, s2);
 		navigationController.setIndex(44);
 		assert.strictEqual(navigationController.current, s2);
+	});
+
+	test('Cmd+Drag in Explorer triggers multi-file native drag-out on macOS without breaking plain internal drag', () => {
+		const inst = workbenchInstantiationService({
+			contextService: () => new TestContextService(testWorkspace(URI.file('/projects/Alpha'), URI.file('/projects/Beta'))),
+		}, ds);
+		const dragCalls: Array<string | readonly string[]> = [];
+		const hostService = inst.get(IHostService);
+		hostService.startFileDrag = async (paths) => { dragCalls.push(paths); };
+
+		const itemA = new ExplorerItem(URI.file('/projects/Alpha/ending-kyoto-quiet.png'), fileService, configService, NullFilesConfigurationService, undefined, false);
+		const itemB = new ExplorerItem(URI.file('/projects/Beta/diagram.png'), fileService, configService, NullFilesConfigurationService, undefined, false);
+		const dnd = ds.add(inst.createInstance(FileDragAndDrop, () => true));
+		const data = new ElementsDragAndDropData<ExplorerItem, ExplorerItem[]>([itemA, itemB]);
+
+		// Plain drag must never invoke native startFileDrag (preserves internal tree reorder/editor drop).
+		const plainEvent = new mainWindow.DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: new mainWindow.DataTransfer() });
+		dnd.onDragStart(data, plainEvent);
+		assert.strictEqual(plainEvent.defaultPrevented, false);
+		assert.strictEqual(dragCalls.length, 0);
+
+		// Cmd+Drag on macOS cancels HTML drag and starts native multi-file drag.
+		const cmdEvent = new mainWindow.DragEvent('dragstart', { bubbles: true, cancelable: true, metaKey: true, dataTransfer: new mainWindow.DataTransfer() });
+		dnd.onDragStart(data, cmdEvent);
+		if (isMacintosh) {
+			assert.strictEqual(cmdEvent.defaultPrevented, true);
+			assert.deepStrictEqual(dragCalls, [[itemA.resource.fsPath, itemB.resource.fsPath]]);
+		} else {
+			assert.strictEqual(dragCalls.length, 0);
+		}
 	});
 });

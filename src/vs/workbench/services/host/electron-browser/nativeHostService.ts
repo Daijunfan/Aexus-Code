@@ -276,6 +276,16 @@ class WorkbenchHostService extends Disposable implements IHostService {
 	}
 
 	//#endregion
+
+	//#region Native File Drag
+
+	startFileDrag(pathOrPaths: string | readonly string[], targetWindow: Window): Promise<void> {
+		return this.nativeHostService.startFileDrag(pathOrPaths, {
+			targetWindowId: isAuxiliaryWindow(targetWindow) ? targetWindow.vscodeWindowId : undefined,
+		});
+	}
+
+	//#endregion
 }
 
 registerSingleton(IHostService, WorkbenchHostService, InstantiationType.Delayed);

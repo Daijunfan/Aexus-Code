@@ -5,6 +5,8 @@
 
 import './media/multieditortabscontrol.css';
 import { isLinux, isMacintosh, isWindows } from '../../../../base/common/platform.js';
+import { Schemas } from '../../../../base/common/network.js';
+import { URI } from '../../../../base/common/uri.js';
 import { shorten } from '../../../../base/common/labels.js';
 import { EditorResourceAccessor, Verbosity, IEditorPartOptions, SideBySideEditor, DEFAULT_EDITOR_ASSOCIATION, EditorInputCapabilities, IUntypedEditorInput, preventEditorClose, EditorCloseMethod, EditorsOrder, IToolbarActions } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
@@ -1320,8 +1322,21 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 					return;
 				}
 
-				isNewWindowOperation = this.isNewWindowOperation(e);
 				const selectedEditors = this.groupView.selectedEditors;
+				if (isMacintosh && e.metaKey && this.hostService.startFileDrag) {
+					const localPaths = selectedEditors
+						.map(ed => EditorResourceAccessor.getOriginalUri(ed, { supportSideBySide: SideBySideEditor.PRIMARY }))
+						.filter((uri): uri is URI => Boolean(uri && uri.scheme === Schemas.file))
+						.map(uri => uri.fsPath);
+					if (localPaths.length) {
+						e.preventDefault();
+						e.stopPropagation();
+						void this.hostService.startFileDrag(localPaths, getWindow(tab));
+						return;
+					}
+				}
+
+				isNewWindowOperation = this.isNewWindowOperation(e);
 				this.editorTransfer.setData(selectedEditors.map(e => new DraggedEditorIdentifier({ editor: e, groupId: this.groupView.id })), DraggedEditorIdentifier.prototype);
 
 				if (e.dataTransfer) {

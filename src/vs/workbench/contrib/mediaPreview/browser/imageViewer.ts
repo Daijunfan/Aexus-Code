@@ -62,6 +62,11 @@ export interface IImageViewerSourceOptions {
 	 * The encoded image. PNG images are copied as is instead of being encoded again.
 	 */
 	readonly data?: IImageViewerSourceData;
+
+	/**
+	 * Optional handler invoked on `dragstart` of the displayed image (e.g. to start a native OS file drag).
+	 */
+	readonly onDragStart?: (e: DragEvent) => void;
 }
 
 export interface IImageViewerSourceData {
@@ -153,6 +158,7 @@ export class ImageViewer extends Disposable {
 	private _hasImage = false;
 	private _sourceRequestId = 0;
 	private _sourceData: IImageViewerSourceData | undefined;
+	private _onDragStart: ((e: DragEvent) => void) | undefined;
 
 	/**
 	 * Whether the image needs an explicit size to be zoomed. Images without an intrinsic width,
@@ -181,6 +187,7 @@ export class ImageViewer extends Disposable {
 		this.element = $('.image-viewer');
 		this._image = $<HTMLImageElement>('img.scale-to-fit');
 		this._image.alt = '';
+		this._image.draggable = false;
 		this.element.appendChild(this._image);
 		this._focusTarget = options.focusTarget ?? this.element;
 
@@ -241,6 +248,8 @@ export class ImageViewer extends Disposable {
 		this._image.src = src;
 		this._image.alt = options.alt;
 		this._sourceData = options.data;
+		this._onDragStart = decoded ? options.onDragStart : undefined;
+		this._image.draggable = Boolean(this._onDragStart);
 		this._hasImage = decoded;
 		this.element.classList.toggle('ready', decoded);
 		if (!decoded) {
@@ -277,7 +286,9 @@ export class ImageViewer extends Disposable {
 		this.element.classList.remove('ready');
 		this._image.removeAttribute('src');
 		this._image.alt = '';
+		this._image.draggable = false;
 		this._sourceData = undefined;
+		this._onDragStart = undefined;
 	}
 
 	getViewState(): IImageViewerViewState {
@@ -320,6 +331,13 @@ export class ImageViewer extends Disposable {
 	}
 
 	private _registerListeners(): void {
+		this._register(addDisposableListener(this._image, EventType.DRAG_START, (e: DragEvent) => {
+			if (!this._hasImage || !this._onDragStart) {
+				return;
+			}
+			this._onDragStart(e);
+		}));
+
 		this._register(addDisposableListener(this.element, EventType.MOUSE_WHEEL, (e: WheelEvent) => {
 			// Pinching is reported as scroll wheel + ctrl. Never let it zoom the whole window.
 			if (e.ctrlKey) {
