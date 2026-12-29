@@ -51,6 +51,8 @@ export interface RecordEntry extends NativeSession {
 	customLabel?: boolean;
 	/** Timestamp (ms) when `label` was last authoritatively updated (local rename or native title). */
 	labelUpdatedAt?: number;
+	/** Previous titles explicitly replaced by an Aexus rename, preventing live CLIs (e.g. Claude) from clobbering the user's title on subsequent turns. */
+	supersededLabels?: string[];
 	/** A draft title to write once the engine assigns its durable session ID. */
 	pendingTitle?: string;
 	resourceId?: string;
@@ -59,6 +61,36 @@ export interface RecordEntry extends NativeSession {
 	cloudProjectUri?: string;
 	/** Transient in-memory guard while a session is inside `prepareSession()` / `send()` (never persisted to `state.vscdb`). */
 	preparingOrSending?: boolean;
+}
+
+const MAX_SUPERSEDED_LABELS = 8;
+
+export function recordSupersededLabel(
+	existing: readonly string[] | undefined,
+	prevLabel: string | undefined,
+	nextLabel: string,
+): string[] | undefined {
+	const nextTrimmed = nextLabel.trim();
+	const prevTrimmed = prevLabel?.trim() || '';
+	const list = (existing ?? []).filter(entry => entry && entry !== nextTrimmed);
+	if (prevTrimmed && prevTrimmed !== nextTrimmed && !list.includes(prevTrimmed)) {
+		list.push(prevTrimmed);
+	}
+	if (list.length === 0) {
+		return undefined;
+	}
+	return list.length > MAX_SUPERSEDED_LABELS ? list.slice(-MAX_SUPERSEDED_LABELS) : list;
+}
+
+export function isSupersededStaleTitle(
+	record: Pick<RecordEntry, 'customLabel' | 'supersededLabels'>,
+	incomingLabel: string | undefined,
+): boolean {
+	if (!record.customLabel || !record.supersededLabels?.length) {
+		return false;
+	}
+	const trimmed = incomingLabel?.trim() || '';
+	return Boolean(trimmed && record.supersededLabels.includes(trimmed));
 }
 
 /** Native CLIs can rediscover internal sessions without the extension's secretary flag. */

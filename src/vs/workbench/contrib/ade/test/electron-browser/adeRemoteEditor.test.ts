@@ -10,6 +10,9 @@ import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { IBrowserViewTitleChangeEvent } from '../../../../../platform/browserView/common/browserView.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { EditorInput } from '../../../../common/editor/editorInput.js';
+import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { IEditorService, SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
@@ -41,6 +44,12 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(parseRemoteBrowserTabTitle('AtomLife — Aexus Code', '/home/djf/develop/CS/AtomLife'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('codex Session 01a2b17c — Aexus Code', '/home/djf/develop/CS/Lithos'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('Aexus Code'), undefined);
+		// Reject raw loopback URLs, host:port, and query-param/token titles.
+		assert.strictEqual(parseRemoteBrowserTabTitle('127.0.0.1:44423/?aexusViewId=abc&tkn=deadbeef'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('http://127.0.0.1:44423/?aexusViewId=abc'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('localhost:44423/?aexusRemote=1'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('[::1]:8080/index.html'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('foo?tkn=123456 — Aexus Code'), undefined);
 	});
 
 	test('binds provisional remote draft via _aexus.updateRemoteTabSession, syncs onDidChangeTitle fallback, matches bound session, and serializes canonical request', async () => {
@@ -144,6 +153,7 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(revived.effectiveRequest.fragment, realId);
 		assert.strictEqual(revived.sessionResource?.toString(), `aexus-codex:/${realId}`);
 		assert.strictEqual(revived.getName(), '构建高级生命实验室');
+		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 
 	test('_aexus.remoteHostReconnected updates live RemoteAgentView URL on port/token change while preserving query params', async () => {
@@ -211,6 +221,7 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(reloaded.searchParams.get('folder'), '/home/djf/AtomLife');
 		assert.strictEqual(reloaded.searchParams.get('aexusSession'), 'codex');
 		assert.strictEqual(reloaded.searchParams.get('conversation'), 'conv-1');
+		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 
 	test('notifySessionTitleChanged only fires onDidChangeLabel when getName() actually changes and never recurses', () => {
@@ -290,5 +301,103 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual((input.sessionResource as URI | undefined)?.toString(), `aexus-codex:/${realId}`);
 		assert.strictEqual(input.effectiveRequest.fragment, realId);
 		assert.strictEqual(input.getName(), '规划 Atlas 圆桌团队与项目启动');
+	});
+
+	test('propagates forked browser title changes without overwriting custom titles and opens remote files beside session editors', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const onDidChangeSessionTitle = store.add(new Emitter<URI>());
+		let currentTitle = 'cyber-Havoc (fork)';
+		let currentCustom = false;
+		const appliedUpdates: Array<{ label: string; custom?: boolean }> = [];
+
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			onDidChangeSessionTitle: onDidChangeSessionTitle.event,
+			getEngineName: () => 'Claude Code',
+			getIcon: () => undefined,
+			getSessionTitle: () => currentTitle,
+			applyExternalTitleUpdate: (res: URI, label: string, custom?: boolean) => {
+				appliedUpdates.push({ label, custom });
+				if (custom || !currentCustom) {
+					currentTitle = label;
+					if (custom) { currentCustom = true; }
+					onDidChangeSessionTitle.fire(res);
+				}
+			},
+		});
+
+		const titleEmitter = store.add(new Emitter<IBrowserViewTitleChangeEvent>());
+		const disposeEmitter = store.add(new Emitter<void>());
+		const fakeModel = new class extends mock<IBrowserViewModel>() {
+			override title = 'cyber-Havoc (fork) — Aexus Code';
+			override error = undefined;
+			override onDidChangeTitle = titleEmitter.event;
+			override onWillDispose = disposeEmitter.event;
+			override dispose(): void { disposeEmitter.fire(); }
+		}();
+		inst.stub(IBrowserViewWorkbenchService, { createExternalBrowserView: async () => fakeModel });
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string) => cmd === '_aexus.acquireRemoteView' ? 'http://127.0.0.1:44423/?aexusViewId=v1' as T : undefined as T,
+		});
+
+		const req = URI.parse('aexus-native://aexus+bupt208/home/djf/proj?claude#fork-1');
+		const input = store.add(inst.createInstance(RemoteAgentInput, req, URI.parse('aexus-claude:/fork-1'), undefined, undefined));
+		await input.getModel();
+		assert.strictEqual(input.getName(), 'cyber-Havoc (fork)');
+
+		// Loopback URL title must be ignored completely.
+		titleEmitter.fire({ title: '127.0.0.1:44423/?aexusViewId=v1&tkn=secret' });
+		assert.strictEqual(input.getName(), 'cyber-Havoc (fork)');
+		assert.strictEqual(appliedUpdates.length, 0);
+
+		// Genuine remote fork title change propagates immediately even when svcTitle was already non-generic.
+		titleEmitter.fire({ title: 'cyber-Havoc (fork) (fork) — proj — Aexus Code' });
+		assert.strictEqual(input.getName(), 'cyber-Havoc (fork) (fork)');
+		assert.deepStrictEqual(appliedUpdates, [{ label: 'cyber-Havoc (fork) (fork)', custom: false }]);
+
+		// Explicit user custom title is preserved if browser later emits a non-custom title.
+		currentTitle = 'My Custom Name';
+		currentCustom = true;
+		titleEmitter.fire({ title: 'Stale Browser Title — proj — Aexus Code' });
+		assert.strictEqual(input.getName(), 'My Custom Name');
+
+		// _aexus.openRemoteFileInHost pins active session editor and opens file in SIDE_GROUP (or existing non-session group).
+		const openedCalls: Array<{ group: unknown; pinned?: boolean }> = [];
+		let pinnedSession = false;
+		const sessionGroup = {
+			id: 1,
+			activeEditor: input,
+			editors: [input],
+			pinEditor: (ed: EditorInput) => { if (ed === input) { pinnedSession = true; } },
+		} as unknown as IEditorGroup;
+		const codeGroup = {
+			id: 2,
+			activeEditor: undefined,
+			editors: [],
+		} as unknown as IEditorGroup;
+		let allGroups: IEditorGroup[] = [sessionGroup];
+
+		inst.stub(IEditorGroupsService, {
+			get groups() { return allGroups; },
+			get activeGroup() { return sessionGroup; },
+		} as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			openEditor: async (ed: { options?: { pinned?: boolean } }, group?: unknown) => {
+				openedCalls.push({ group, pinned: ed.options?.pinned });
+				return undefined;
+			},
+		} as unknown as IEditorService);
+
+		const openCmd = CommandsRegistry.getCommand('_aexus.openRemoteFileInHost')!;
+		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.strictEqual(pinnedSession, true);
+		assert.deepStrictEqual(openedCalls[0], { group: SIDE_GROUP, pinned: true });
+
+		// When a visible non-session code group already exists on the page, reuse it instead of creating a third split.
+		allGroups = [sessionGroup, codeGroup];
+		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.deepStrictEqual(openedCalls[1], { group: codeGroup, pinned: true });
+		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 });

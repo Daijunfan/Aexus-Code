@@ -20,6 +20,72 @@ const SPAWN_PRESSURE_COOLDOWN_MS = 15000;
 const IS_ALIVE_RECONNECT_WAIT_MS = 5000;
 const cachedWebviewAssets = new Map();
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
+const UNSAFE_TITLE_URL_RE = /^(?:https?:\/\/|(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)|[a-z][a-z0-9+.-]*:\/\/)/i;
+const UNSAFE_TITLE_PARAM_RE = /(?:[?&#]|^|\s)(?:tkn|aexusViewId|aexusViewPort|aexusRemote)=/i;
+
+function isUnsafeOrUrlSessionTitle(label) {
+	if (!label) { return false; }
+	return UNSAFE_TITLE_URL_RE.test(label) || UNSAFE_TITLE_PARAM_RE.test(label);
+}
+
+function sanitizeSessionLabel(raw) {
+	const cleaned = typeof raw === 'string' ? raw.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+	return cleaned && !isUnsafeOrUrlSessionTitle(cleaned) ? cleaned : undefined;
+}
+
+function posixSingleQuote(value) {
+	return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function buildClaudeForkFindScript(slug, label, parentId) {
+	const inlineNode = [
+		'const fs = require("fs"), path = require("path"), os = require("os");',
+		'const root = path.join(os.homedir(), ".claude", "projects");',
+		'const slug = process.argv[1], wantTitle = process.argv[2], parentId = process.argv[3];',
+		'if (!fs.existsSync(root)) process.exit(0);',
+		'const now = Date.now(), HEAD = 65536, TAIL = 262144;',
+		'const readBounded = (filePath, size) => {',
+		'  const fd = fs.openSync(filePath, "r");',
+		'  try {',
+		'    if (size <= HEAD + TAIL) {',
+		'      const buf = Buffer.alloc(size);',
+		'      const n = fs.readSync(fd, buf, 0, size, 0);',
+		'      return buf.toString("utf8", 0, n);',
+		'    }',
+		'    const head = Buffer.alloc(HEAD);',
+		'    const hn = fs.readSync(fd, head, 0, HEAD, 0);',
+		'    const tail = Buffer.alloc(TAIL);',
+		'    const tn = fs.readSync(fd, tail, 0, TAIL, Math.max(0, size - TAIL));',
+		'    return head.toString("utf8", 0, hn) + "\\n" + tail.toString("utf8", 0, tn);',
+		'  } finally { fs.closeSync(fd); }',
+		'};',
+		'const scanDir = dir => {',
+		'  if (!fs.existsSync(dir)) return [];',
+		'  return fs.readdirSync(dir).filter(f => f.endsWith(".jsonl")).map(f => {',
+		'    const full = path.join(dir, f);',
+		'    try { const st = fs.statSync(full); return { id: f.slice(0, -6), full, mtime: st.mtimeMs, size: st.size }; } catch { return null; }',
+		'  }).filter(x => x && x.id !== parentId && now - x.mtime < 30000);',
+		'};',
+		'let files = scanDir(path.join(root, slug));',
+		'if (!files.length) {',
+		'  for (const d of fs.readdirSync(root)) {',
+		'    const p = path.join(root, d);',
+		'    try { if (fs.statSync(p).isDirectory()) files.push(...scanDir(p)); } catch {}',
+		'  }',
+		'}',
+		'files.sort((a, b) => b.mtime - a.mtime);',
+		'const needle = wantTitle ? JSON.stringify(wantTitle) : "";',
+		'for (const f of files) {',
+		'  if (!needle) break;',
+		'  try {',
+		'    const text = readBounded(f.full, f.size);',
+		'    if (text.includes(needle)) { console.log(f.id); process.exit(0); }',
+		'  } catch {}',
+		'}',
+		'if (files[0] && now - files[0].mtime < 12000) console.log(files[0].id);',
+	].join('\n');
+	return `node -e ${posixSingleQuote(inlineNode)} -- ${posixSingleQuote(slug)} ${posixSingleQuote(label)} ${posixSingleQuote(parentId)}`;
+}
 
 function normalizeSessionMetaPayload(body) {
 	if (!body || typeof body !== 'object') { return undefined; }
@@ -29,9 +95,8 @@ function normalizeSessionMetaPayload(body) {
 	if (rawSessionId && (!SAFE_SESSION_ID_RE.test(rawSessionId) || rawSessionId.includes('..'))) {
 		return undefined;
 	}
-	const rawLabel = typeof body.label === 'string' ? body.label.replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
 	const sessionId = rawSessionId || undefined;
-	const label = rawLabel || undefined;
+	const label = sanitizeSessionLabel(body.label);
 	if (!sessionId && !label) {
 		return undefined;
 	}
@@ -270,42 +335,14 @@ function startAssets(root, host, handle, leasePorts) {
 				if (kind === 'session' || kind === 'fork') {
 					const folderPath = typeof body.folderPath === 'string' ? body.folderPath : '';
 					const engine = typeof body.engine === 'string' ? body.engine : 'claude';
-					const label = typeof body.label === 'string' ? body.label : '';
+					const label = sanitizeSessionLabel(body.label) || '';
 					const parentId = typeof body.parentId === 'string' ? body.parentId : '';
 					let targetId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
 
 					if (!targetId && engine === 'claude' && folderPath) {
 						const slug = folderPath.replace(/[^a-zA-Z0-9]/g, '-');
-						const findScript = `node -e '
-const fs = require("fs"), path = require("path"), os = require("os");
-const root = path.join(os.homedir(), ".claude", "projects");
-const slug = process.argv[1], wantTitle = process.argv[2], parentId = process.argv[3];
-if (!fs.existsSync(root)) process.exit(0);
-const now = Date.now();
-const scanDir = dir => {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter(f => f.endsWith(".jsonl")).map(f => {
-    const full = path.join(dir, f);
-    try { const st = fs.statSync(full); return { id: f.slice(0, -6), full, mtime: st.mtimeMs }; } catch { return null; }
-  }).filter(x => x && x.id !== parentId && now - x.mtime < 30000);
-};
-let files = scanDir(path.join(root, slug));
-if (!files.length) {
-  for (const d of fs.readdirSync(root)) {
-    const p = path.join(root, d);
-    try { if (fs.statSync(p).isDirectory()) files.push(...scanDir(p)); } catch {}
-  }
-}
-files.sort((a, b) => b.mtime - a.mtime);
-for (const f of files) {
-  try {
-    const text = fs.readFileSync(f.full, "utf8");
-    if (wantTitle && text.includes(JSON.stringify(wantTitle))) { console.log(f.id); process.exit(0); }
-  } catch {}
-}
-if (files[0] && now - files[0].mtime < 12000) console.log(files[0].id);
-' ${JSON.stringify(slug)} ${JSON.stringify(label)} ${JSON.stringify(parentId)}`;
-						const delays = [0, 350, 900];
+						const findScript = buildClaudeForkFindScript(slug, label, parentId);
+						const delays = [0, 300, 700, 1400];
 						for (const delay of delays) {
 							if (delay > 0) { await new Promise(r => setTimeout(r, delay)); }
 							targetId = await new Promise(resolve => {
@@ -973,4 +1010,5 @@ exports.activate = function (context) {
 };
 
 exports._normalizeSessionMetaPayload = normalizeSessionMetaPayload;
+exports._buildClaudeForkFindScript = buildClaudeForkFindScript;
 exports._createHostReconnectController = createHostReconnectController;

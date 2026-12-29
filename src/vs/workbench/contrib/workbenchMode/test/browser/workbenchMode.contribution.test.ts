@@ -826,21 +826,35 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 	}
 
 	test('cloud drafts stay tied to their own editor, host and project without fabricating history', () => {
-		const makeTab = (fragment: string, sessionResource?: URI) => new class extends mock<EditorInput>() {
+		const makeTab = (fragment: string, sessionResource?: URI, name = 'Claude Code') => new class extends mock<EditorInput>() {
 			override readonly typeId = 'workbench.input.adeRemote';
 			override readonly resource = URI.from({ scheme: 'aexus-native', authority: 'aexus+' + cloudFolder.authority, path: cloudFolder.path, query: 'claude', fragment });
 			readonly draftCreated = 123;
 			readonly sessionResource = sessionResource;
-			override getName() { return 'Claude Code'; }
+			override getName() { return name; }
 		}();
 		const tab = makeTab('first');
 		const first = cloudDraftItem(tab, cloudFolder)!;
 		assert.strictEqual(first.engineId, 'aexus-claude');
+		assert.strictEqual(first.engineName, 'Claude Code');
+		assert.strictEqual(first.label, 'New Claude Code Session');
 		assert.strictEqual(first.draft, tab);
 		assert.notStrictEqual(first.resource.toString(), cloudDraftItem(makeTab('second'), cloudFolder)?.resource.toString());
 		assert.strictEqual(cloudDraftItem(tab, cloudFolder.with({ authority: 'other' })), undefined);
 		assert.strictEqual(cloudDraftItem(tab, cloudFolder.with({ path: '/elsewhere' })), undefined);
 		assert.strictEqual(cloudDraftItem(makeTab('saved', URI.parse('aexus-claude:/saved')), cloudFolder), undefined);
+
+		// Loopback URL editor name must NEVER leak into engineName or label.
+		const urlTab = makeTab('url-title', undefined, '127.0.0.1:44423/?aexusViewId=abc&tkn=secret');
+		const sanitized = cloudDraftItem(urlTab, cloudFolder, 'Claude Code')!;
+		assert.strictEqual(sanitized.engineName, 'Claude Code');
+		assert.strictEqual(sanitized.label, 'New Claude Code Session');
+
+		// Real non-generic title on draft uses clean title as label while keeping engineName as engine display name.
+		const titledTab = makeTab('real-title', undefined, 'cyber-Havoc (fork)');
+		const titled = cloudDraftItem(titledTab, cloudFolder, 'Claude Code')!;
+		assert.strictEqual(titled.engineName, 'Claude Code');
+		assert.strictEqual(titled.label, 'cyber-Havoc (fork)');
 	});
 
 	test('filterPureNativeIdeSessions excludes ADE employee sessions and unregistered legacy schemes, deduplicates, and sorts newest-first', () => {

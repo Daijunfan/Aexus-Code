@@ -2434,29 +2434,50 @@ export class ClaudeRuntime implements EngineRuntime {
 		if (!customTitle) { throw new Error(vscode.l10n.t('The session name cannot be empty.')); }
 		// This is the append-only record used by the Claude Agent SDK's renameSession.
 		const child = claudeSubagent(session.id);
+		const expectedSuffix = '/' + (child?.relative ?? `${session.id}.jsonl`);
 		const line = JSON.stringify({ type: 'custom-title', customTitle, ...(child?.identity ?? { sessionId: session.id }) }) + '\n';
-		const file = (!this.remoteTarget && session.file) || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
-		if (!file || (this.remoteTarget && !file.replaceAll('\\', '/').endsWith('/' + (child?.relative ?? session.id + '.jsonl')))) {
+		const isValidRemoteTranscriptFile = (candidate: string | undefined): candidate is string => {
+			if (!candidate) { return false; }
+			const normFile = candidate.replaceAll('\\', '/');
+			return normFile.includes('/projects/') && normFile.endsWith(expectedSuffix);
+		};
+		const reusedRemoteFile = this.remoteTarget && isValidRemoteTranscriptFile(session.file) ? session.file : undefined;
+		let file = this.remoteTarget
+			? (reusedRemoteFile || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file)
+			: (session.file || (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file);
+		if (!file || (this.remoteTarget && !isValidRemoteTranscriptFile(file))) {
 			throw new Error(vscode.l10n.t('Cannot locate the Claude Code conversation file.'));
 		}
 		if (this.remoteTarget) {
-			const posix = [
-				`f=${posixQuote(file)}`,
-				`[ -s "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "\${f%/*}" ] || exit 2`,
-				`IFS= read -r line || exit 1`,
-				`if [ -n "$(tail -c 1 -- "$f")" ]; then printf '\\n%s\\n' "$line"; else printf '%s\\n' "$line"; fi >> "$f"`,
-			].join('\n');
-			const windows = [
-				`$ErrorActionPreference = 'Stop'`,
-				`$f = Get-Item -LiteralPath ${psSingleQuote(file)}`,
-				`if (!$f.Length -or (($f.Attributes -bor $f.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) { exit 2 }`,
-				`$s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')`,
-				`try { [void]$s.Seek(-1, 'End'); $prefix = if ($s.ReadByte() -ne 10) { [char]10 } else { '' } } finally { $s.Dispose() }`,
-				`$line = [Console]::In.ReadToEnd(); if (!$line) { exit 1 }`,
-				`[IO.File]::AppendAllText($f.FullName, [string]$prefix + $line, $utf8)`,
-			].join('; ');
-			const result = await execRemoteShell(this.remoteTarget, posix, windows, { stdin: line, token });
+			const appendRemote = async (targetFile: string) => {
+				const posix = [
+					`f=${posixQuote(targetFile)}`,
+					`[ -s "$f" ] && [ -f "$f" ] && [ ! -L "$f" ] && [ ! -L "\${f%/*}" ] || exit 2`,
+					`IFS= read -r line || exit 1`,
+					`if [ -n "$(tail -c 1 -- "$f")" ]; then printf '\\n%s\\n' "$line"; else printf '%s\\n' "$line"; fi >> "$f"`,
+				].join('\n');
+				const windows = [
+					`$ErrorActionPreference = 'Stop'`,
+					`$f = Get-Item -LiteralPath ${psSingleQuote(targetFile)}`,
+					`if (!$f.Length -or (($f.Attributes -bor $f.Directory.Attributes) -band [IO.FileAttributes]::ReparsePoint)) { exit 2 }`,
+					`$s = [IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite')`,
+					`try { [void]$s.Seek(-1, 'End'); $prefix = if ($s.ReadByte() -ne 10) { [char]10 } else { '' } } finally { $s.Dispose() }`,
+					`$line = [Console]::In.ReadToEnd(); if (!$line) { exit 1 }`,
+					`[IO.File]::AppendAllText($f.FullName, [string]$prefix + $line, $utf8)`,
+				].join('; ');
+				return execRemoteShell(this.remoteTarget!, posix, windows, { stdin: line, token });
+			};
+			let result = await appendRemote(file);
+			if (result.code === 2 && reusedRemoteFile) {
+				// Cached path may be stale/moved; fall back once to live remote lookup.
+				const discovered = (await this.list(token, undefined, session.id)).find(item => item.id === session.id)?.file;
+				if (discovered && discovered !== file && isValidRemoteTranscriptFile(discovered)) {
+					file = discovered;
+					result = await appendRemote(file);
+				}
+			}
 			if (result.code !== 0) { throw new Error(result.stderr || vscode.l10n.t('Failed to rename the Claude Code session.')); }
+			evictClaudeRemoteHistoryCache(this.remoteTarget.authority, session.id);
 			return;
 		}
 		const lines = await this.verifiedLocalTranscriptLines(session, file);

@@ -31,12 +31,14 @@ import { ActiveEditorContext } from '../../../common/contextkeys.js';
 import { EditorExtensions, IEditorFactoryRegistry, IEditorOpenContext, IEditorSerializer } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
-import { IEditorService } from '../../../services/editor/common/editorService.js';
+import { IEditorService, SIDE_GROUP, SIDE_GROUP_TYPE } from '../../../services/editor/common/editorService.js';
+import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
+import { CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE } from '../browser/adeNativeSessionBinder.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
 import { registerWarmRemoteViewEvictor } from '../browser/adeSessionHibernation.js';
-import { IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage } from '../browser/adeSessionsService.js';
+import { IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, sessionKey } from '../browser/adeSessionsService.js';
 
 const WARM_REMOTE_VIEW_TTL_MS = 2 * 60 * 1000;
 const MAX_WARM_REMOTE_VIEWS = 2;
@@ -61,10 +63,13 @@ export interface IRemoteHostReconnectedPayload {
 	readonly token?: string;
 }
 
+const REMOTE_URL_OR_LOOPBACK_TITLE_RE = /^(?:https?:\/\/|wss?:\/\/|file:\/\/|[a-z][a-z0-9+.-]*:\/\/|(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$))/i;
+const REMOTE_QUERY_PARAM_TITLE_RE = /(?:^|[?&])(?:aexusViewId|aexusViewPort|aexusRemote|aexusToken|tkn)=/i;
+
 /**
  * Extracts a clean session title from an embedded remote workbench's `page-title-updated`
  * string (e.g. `"● 构建高级生命实验室 — AtomLife [SSH: bupt208] — Aexus Code"` -> `"构建高级生命实验室"`).
- * Returns `undefined` for generic engine names, folder basenames, or empty/workbench-only titles.
+ * Returns `undefined` for URLs/loopback hosts, generic engine names, folder basenames, or empty/workbench-only titles.
  */
 export function parseRemoteBrowserTabTitle(rawTitle: string | undefined, folderPath?: string): string | undefined {
 	if (!rawTitle) {
@@ -75,6 +80,9 @@ export function parseRemoteBrowserTabTitle(rawTitle: string | undefined, folderP
 		return undefined;
 	}
 	cleaned = cleaned.replace(/^[●•*]\s+/, '').trim();
+	if (REMOTE_URL_OR_LOOPBACK_TITLE_RE.test(cleaned) || REMOTE_QUERY_PARAM_TITLE_RE.test(cleaned)) {
+		return undefined;
+	}
 	const parts = cleaned.split(/\s+[—–-]\s+/).map(p => p.trim()).filter(Boolean);
 	let candidate = cleaned;
 	if (parts.length >= 2) {
@@ -85,6 +93,9 @@ export function parseRemoteBrowserTabTitle(rawTitle: string | undefined, folderP
 	}
 	candidate = candidate.replace(/\s+\[SSH:[^\]]+\]\s*$/i, '').trim();
 	if (!candidate || candidate.length > MAX_REMOTE_TITLE_LENGTH) {
+		return undefined;
+	}
+	if (REMOTE_URL_OR_LOOPBACK_TITLE_RE.test(candidate) || REMOTE_QUERY_PARAM_TITLE_RE.test(candidate)) {
 		return undefined;
 	}
 	const folderBase = folderPath ? folderPath.replace(/\/+$/, '').split('/').filter(Boolean).pop() : undefined;
@@ -608,21 +619,25 @@ export class RemoteAgentInput extends EditorInput {
 		}
 	}
 
+	private _lastObservedBrowserTitle: string | undefined;
+
 	private handleBrowserTitleChange(rawTitle: string): void {
 		const parsed = parseRemoteBrowserTabTitle(rawTitle, this.request.path);
-		if (!parsed) {
+		if (!parsed || parsed === this._lastObservedBrowserTitle) {
 			return;
 		}
-		const svcTitle = this._sessionResource ? this.sessions.getSessionTitle?.(this._sessionResource) : undefined;
-		if (svcTitle && !isGenericSessionTitle(svcTitle)) {
-			return;
-		}
-		if (this._liveTitle !== parsed) {
-			this._liveTitle = parsed;
-			this.emitLabelIfChanged();
-		}
-		if (this._sessionResource) {
+		this._lastObservedBrowserTitle = parsed;
+		const svcTitle = this._sessionResource ? this.sessions.getSessionTitle?.(this._sessionResource)?.trim() : undefined;
+		if (this._sessionResource && svcTitle !== parsed) {
+			// applyExternalTitleUpdate(..., false) preserves explicit user custom renames
+			// while allowing genuine remote forks/updates (e.g. "cyber-Havoc (fork) (fork)") to propagate immediately.
 			this.sessions.applyExternalTitleUpdate?.(this._sessionResource, parsed, false);
+		}
+		const resolved = this._sessionResource ? this.sessions.getSessionTitle?.(this._sessionResource) : undefined;
+		const nextLive = (resolved && !isGenericSessionTitle(resolved)) ? resolved : parsed;
+		if (this._liveTitle !== nextLive) {
+			this._liveTitle = nextLive;
+			this.emitLabelIfChanged();
 		}
 	}
 
@@ -645,13 +660,14 @@ export class RemoteAgentInput extends EditorInput {
 			}
 		}
 		const rawLabel = typeof meta.label === 'string' ? meta.label.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_REMOTE_TITLE_LENGTH) : '';
-		if (rawLabel && (meta.custom || !isGenericSessionTitle(rawLabel))) {
-			if (this._liveTitle !== rawLabel) {
-				this._liveTitle = rawLabel;
+		const safeLabel = rawLabel && !REMOTE_URL_OR_LOOPBACK_TITLE_RE.test(rawLabel) && !REMOTE_QUERY_PARAM_TITLE_RE.test(rawLabel) ? rawLabel : '';
+		if (safeLabel && (meta.custom || !isGenericSessionTitle(safeLabel))) {
+			if (this._liveTitle !== safeLabel) {
+				this._liveTitle = safeLabel;
 				changed = true;
 			}
 			if (this._sessionResource) {
-				this.sessions.applyExternalTitleUpdate?.(this._sessionResource, rawLabel, Boolean(meta.custom));
+				this.sessions.applyExternalTitleUpdate?.(this._sessionResource, safeLabel, Boolean(meta.custom));
 			}
 		} else if (this._sessionResource) {
 			const cached = this.sessions.getSessionTitle?.(this._sessionResource);
@@ -1239,6 +1255,40 @@ CommandsRegistry.registerCommand('_aexus.remoteHostReconnected', async (_accesso
 	return reloaded;
 });
 
+function isRemoteHostSessionEditor(editor: EditorInput | null | undefined): boolean {
+	if (!editor) {
+		return false;
+	}
+	if (editor instanceof RemoteAgentInput || Boolean(sessionKey(editor))) {
+		return true;
+	}
+	if (editor instanceof WebviewInput && (editor.viewType === CLAUDE_PANEL_VIEW_TYPE || editor.viewType === CODEX_EDITOR_VIEW_TYPE)) {
+		return true;
+	}
+	return false;
+}
+
+function resolveRemoteHostFileGroup(accessor: ServicesAccessor): IEditorGroup | SIDE_GROUP_TYPE | undefined {
+	const groups = accessor.get(IEditorGroupsService);
+	const activeGroup = groups.activeGroup;
+	const activeEditor = activeGroup?.activeEditor;
+	// Always pin an active session editor first so opening a clicked file can never replace it in preview mode.
+	if (activeGroup && isRemoteHostSessionEditor(activeEditor)) {
+		try {
+			activeGroup.pinEditor(activeEditor!);
+		} catch { /* ignore */ }
+		// If another visible non-session editor group already exists on the current page, reuse it;
+		// otherwise open beside the session (SIDE_GROUP) so the clicked file never covers the conversation.
+		const existingCodeGroup = groups.groups.find(g =>
+			g !== activeGroup
+			&& isGroupOnCurrentPage(g)
+			&& (!g.activeEditor || !isRemoteHostSessionEditor(g.activeEditor)),
+		);
+		return existingCodeGroup ?? SIDE_GROUP;
+	}
+	return undefined;
+}
+
 CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 	accessor,
 	rawUri: URI,
@@ -1247,6 +1297,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 	const resource = URI.revive(rawUri);
 	if (!resource) { return; }
 	const editors = accessor.get(IEditorService);
+	const targetGroup = resolveRemoteHostFileGroup(accessor);
 	await editors.openEditor({
 		resource,
 		options: {
@@ -1259,7 +1310,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 				endColumn: selection.endColumn,
 			} : undefined,
 		},
-	});
+	}, targetGroup);
 });
 
 const REMOTE_VIRTUAL_SCHEME = 'aexus-remote-virtual';
@@ -1380,6 +1431,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 		languageId: payload.languageId,
 	});
 	const editors = accessor.get(IEditorService);
+	const targetGroup = resolveRemoteHostFileGroup(accessor);
 	const selection = payload.selection;
 	await editors.openEditor({
 		resource,
@@ -1394,7 +1446,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 				endColumn: selection.endColumn,
 			} : undefined,
 		},
-	});
+	}, targetGroup);
 });
 
 CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
@@ -1412,6 +1464,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 ) => {
 	if (!payload) { return; }
 	const editors = accessor.get(IEditorService);
+	const targetGroup = resolveRemoteHostFileGroup(accessor);
 	const cleanLabel = (payload.label || '').replace(/[\r\n]+/g, ' ').trim() || undefined;
 	const originalUri = payload.originalUri
 		? URI.revive(payload.originalUri)
@@ -1441,11 +1494,11 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 			modified: { resource: modifiedUri },
 			label: cleanLabel,
 			options: { pinned: true, revealIfOpened: true },
-		});
+		}, targetGroup);
 		return;
 	}
 	const fallback = modifiedUri ?? originalUri;
 	if (fallback) {
-		await editors.openEditor({ resource: fallback, label: cleanLabel, options: { pinned: true, revealIfOpened: true } });
+		await editors.openEditor({ resource: fallback, label: cleanLabel, options: { pinned: true, revealIfOpened: true } }, targetGroup);
 	}
 });

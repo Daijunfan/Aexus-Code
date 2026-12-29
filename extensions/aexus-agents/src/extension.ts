@@ -66,11 +66,13 @@ import {
 	formatRecordProjectLabel,
 	isEqualOrParent,
 	isProjectSession,
+	isSupersededStaleTitle,
 	parseOptionalUri,
 	parseSlashRequest,
 	recordCloudAuthority,
 	RecordEntry,
 	recordProjectUri,
+	recordSupersededLabel,
 	remoteNativePathToCloudUri,
 	restoreHistoryAttachments,
 	resolveCompletedTurnUsage,
@@ -686,20 +688,26 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (!trimmed) { return true; }
 		return /^(?:Codex|Claude|Antigravity|Cline|Pi|DSH)\s+Session\s+[0-9a-f-]{6,}$/i.test(trimmed)
 			|| /^Antigravity\s*·\s*/i.test(trimmed)
-			|| /^New\s+(?:Chat|Session|Conversation)$/i.test(trimmed);
+			|| /^New\s+(?:Chat|Session|Conversation)$/i.test(trimmed)
+			|| /^(?:https?:\/\/|(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)|[a-z][a-z0-9+.-]*:\/\/)/i.test(trimmed)
+			|| /(?:[?&#]|^|\s)(?:tkn|aexusViewId|aexusViewPort|aexusRemote)=/i.test(trimmed);
 	};
 
 	const applyExternalTitle = (record: RecordEntry, nextLabel: string, updatedAt: number, custom: boolean): boolean => {
 		if (record.secretary || record.pendingTitle || titleWrites.has(record)) { return false; }
 		const trimmed = nextLabel.trim();
 		if (!trimmed || trimmed === record.label || isPlaceholderSessionLabel(trimmed)) { return false; }
+		if (isSupersededStaleTitle(record, trimmed)) { return false; }
 		if (!custom && (record.customLabel || (!isPlaceholderSessionLabel(record.label) && record.label !== record.initialTitle))) {
 			return false;
 		}
 		const lastUpdated = record.labelUpdatedAt ?? 0;
 		if (lastUpdated > 0 && updatedAt < lastUpdated) { return false; }
 		record.label = trimmed;
-		if (custom) { record.customLabel = true; }
+		if (custom) {
+			record.customLabel = true;
+			record.supersededLabels = undefined;
+		}
 		record.labelUpdatedAt = Math.max(lastUpdated, updatedAt || Date.now());
 		if (trimmed !== record.initialTitle) { record.initialTitle = undefined; }
 		updateItem(record);
@@ -717,6 +725,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const prevLabel = record.label;
 		const prevCustomLabel = record.customLabel;
 		const prevLabelUpdatedAt = record.labelUpdatedAt ?? 0;
+		const prevSupersededLabels = record.supersededLabels;
 		const sessionUpdatedAt = session.updated || 0;
 		const incomingLabel = session.label?.trim() || '';
 		const canAdoptNativeLabel = !record.secretary
@@ -724,6 +733,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			&& !titleWrites.has(record)
 			&& Boolean(incomingLabel)
 			&& (!isPlaceholderSessionLabel(incomingLabel) || !prevLabel.trim())
+			&& !isSupersededStaleTitle(record, incomingLabel)
 			&& (prevLabelUpdatedAt === 0 || sessionUpdatedAt >= prevLabelUpdatedAt)
 			&& (!prevCustomLabel || (Boolean(session.customLabel) && incomingLabel !== prevLabel));
 		const label = canAdoptNativeLabel ? incomingLabel : record.label;
@@ -732,12 +742,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const labelUpdatedAt = labelChanged
 			? Math.max(prevLabelUpdatedAt, sessionUpdatedAt || Date.now())
 			: record.labelUpdatedAt;
+		const supersededLabels = (canAdoptNativeLabel && labelChanged) ? undefined : prevSupersededLabels;
 		if (canAdoptNativeLabel && label !== record.initialTitle) { record.initialTitle = undefined; }
 		const { attachedSidebar, attachedProjectUri, preserveSessionId } = record;
 		Object.assign(record, session, {
 			label,
 			customLabel,
 			labelUpdatedAt,
+			supersededLabels,
 			provisional: session.provisional ?? record.provisional,
 			attachedSidebar, attachedProjectUri, preserveSessionId,
 			...(attachedSidebar && { parentId: undefined, readOnly: false }),
@@ -1740,12 +1752,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		const prevInitialTitle = record.initialTitle;
 		const prevPendingTitle = record.pendingTitle;
 		const prevLabelUpdatedAt = record.labelUpdatedAt;
+		const prevSupersededLabels = record.supersededLabels;
+		const nextSupersededLabels = recordSupersededLabel(prevSupersededLabels, prevLabel, title);
 		const optimisticAt = Math.max(Date.now(), (prevLabelUpdatedAt ?? 0) + 1);
 		if (optimistic) {
 			record.label = title;
 			record.customLabel = true;
 			record.initialTitle = undefined;
 			record.labelUpdatedAt = optimisticAt;
+			record.supersededLabels = nextSupersededLabels;
 			updateItem(record);
 			notifySessionTitleChanged(record, true);
 		}
@@ -1774,6 +1789,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					record.customLabel = true;
 					record.initialTitle = undefined;
 					record.labelUpdatedAt = Math.max(record.labelUpdatedAt ?? 0, Date.now());
+					record.supersededLabels = nextSupersededLabels;
 					updateItem(record);
 					notifySessionTitleChanged(record, true);
 					await save();
@@ -1786,6 +1802,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					record.initialTitle = prevInitialTitle;
 					record.pendingTitle = prevPendingTitle;
 					record.labelUpdatedAt = prevLabelUpdatedAt;
+					record.supersededLabels = prevSupersededLabels;
 					updateItem(record);
 					notifySessionTitleChanged(record, Boolean(prevCustomLabel));
 				}
@@ -3233,7 +3250,62 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		vscode.commands.registerCommand('aexus.agentEngines.rename', async (uri: vscode.Uri, label: string) => {
 			const title = label.trim();
 			if (!title || /[\r\n]/.test(title)) { throw new Error(vscode.l10n.t('Enter a non-empty single-line conversation name.')); }
-			const record = findCachedRecord(uri);
+			let record = findCachedRecord(uri);
+			if (!record) {
+				const definition = sessionEngine(uri);
+				const rawId = uri.path.replace(/^\/+/, '');
+				if (definition && rawId) {
+					const engine = definition.id;
+					const cancel = new vscode.CancellationTokenSource();
+					try {
+						const knownAuthorities = new Set<string>();
+						for (const entry of cloudRuntimes.values()) {
+							if (entry.alias) { knownAuthorities.add(entry.alias); }
+						}
+						for (const rec of records.values()) {
+							const parsed = rec.cloudProjectUri ? parseCloudProjectUri(rec.cloudProjectUri) : undefined;
+							if (parsed?.authority) { knownAuthorities.add(parsed.authority); }
+						}
+						let cloudMatched: { readonly authority: string; readonly nativeId: string } | undefined;
+						if (rawId.startsWith('cloud-')) {
+							for (const authority of knownAuthorities) {
+								const prefix = `cloud-${normalizeCloudAuthority(authority)}-`;
+								if (rawId.startsWith(prefix)) {
+									cloudMatched = { authority, nativeId: rawId.slice(prefix.length) };
+									break;
+								}
+							}
+						}
+						if (!cloudMatched) {
+							const localCmd = await ensureEngineCommand(engine).catch(() => undefined);
+							if (localCmd) {
+								const localFound = await findSessionById(runtime(engine), rawId, cancel.token, defaultCwd()).catch(() => undefined);
+								if (localFound) {
+									record = accept(engine, localFound);
+								}
+							}
+						}
+						if (!record) {
+							const authoritiesToProbe = cloudMatched ? [cloudMatched.authority] : [...knownAuthorities];
+							const lookupId = cloudMatched ? cloudMatched.nativeId : rawId;
+							for (const authority of authoritiesToProbe) {
+								try {
+									const target = await resolveCloudHostTarget(authority);
+									const remote = await resolveRemoteEngineInfo(engine, target);
+									if (!remote?.command) { continue; }
+									const found = await findSessionById(runtimeForCloud(engine, remote.target, remote.command), lookupId, cancel.token);
+									if (found) {
+										record = acceptCloud(engine, found, remote.target);
+										break;
+									}
+								} catch { /* try next authority */ }
+							}
+						}
+					} finally {
+						cancel.dispose();
+					}
+				}
+			}
 			if (!record) { throw new Error(vscode.l10n.t('The session is no longer available.')); }
 			const result = await renameRecord(record, title);
 			if (result === 'pending') {

@@ -66,7 +66,7 @@ import { getProjectIcon, projectIconActions, projectIconKey, renderProjectIcon }
 import { agentEnginePick, agentPickerIcon } from '../../ade/browser/adeSessionPick.js';
 import { AdeExtensionWebviewEditorInput } from '../../ade/browser/adeSessionEditor.js';
 import { nativeSessionResource } from '../../ade/browser/adeNativeEditor.js';
-import { IAdeEngine, IAdeEngineProbeResult, IAdeSessionsService, openAgentSessionInEditor, sessionDeletionTarget } from '../../ade/browser/adeSessionsService.js';
+import { IAdeEngine, IAdeEngineProbeResult, IAdeSessionsService, isGenericSessionTitle, openAgentSessionInEditor, sessionDeletionTarget } from '../../ade/browser/adeSessionsService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService } from '../../chat/common/chatService/chatService.js';
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
@@ -597,18 +597,50 @@ export const IDE_PANEL_LESS_AGENT_LAUNCH_COMMANDS = new Map<string, string>([
 	['pi0.pi-vscode', 'pi-vscode.open'],
 ]);
 
+const CLOUD_DRAFT_ENGINE_FALLBACK_NAMES = new Map<string, string>([
+	['claude', 'Claude Code'],
+	['codex', 'Codex'],
+	['antigravity', 'Antigravity'],
+	['kilo', 'Kilo Code'],
+	['opencode', 'OpenCode'],
+	['pi', 'Pi'],
+	['cline', 'Cline'],
+	['dsh', 'DSH'],
+]);
+
+const CLOUD_DRAFT_URL_TITLE_RE = /^(?:https?:\/\/|wss?:\/\/|file:\/\/|[a-z][a-z0-9+.-]*:\/\/|(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$))/i;
+const CLOUD_DRAFT_QUERY_TITLE_RE = /(?:^|[?&])(?:aexusViewId|aexusViewPort|aexusRemote|aexusToken|tkn)=/i;
+
+function resolveCloudDraftEngineName(shortEngineId: string, engineNameOverride?: string): string {
+	const override = engineNameOverride?.trim();
+	if (override && !CLOUD_DRAFT_URL_TITLE_RE.test(override) && !CLOUD_DRAFT_QUERY_TITLE_RE.test(override)) {
+		return override;
+	}
+	const normalized = shortEngineId.trim().toLowerCase();
+	return CLOUD_DRAFT_ENGINE_FALLBACK_NAMES.get(normalized) ?? (normalized ? normalized[0].toUpperCase() + normalized.slice(1) : 'Agent');
+}
+
 // A new plugin tab has no native conversation ID until the plugin saves it.
 // Keep its identity tied to the live editor, never to the persisted history.
-export function cloudDraftItem(editor: EditorInput, project: URI): IIdeNativeSessionItem | undefined {
+export function cloudDraftItem(editor: EditorInput, project: URI, engineNameOverride?: string): IIdeNativeSessionItem | undefined {
 	const uri = editor.resource;
 	const { draftCreated } = editor as EditorInput & { draftCreated?: number };
 	if (!isCloudProjectUri(project) || editor.typeId !== 'workbench.input.adeRemote' || !uri || nativeSessionResource(editor)
 		|| uri.authority !== 'aexus+' + project.authority || uri.path !== project.path
 		|| typeof draftCreated !== 'number') { return undefined; }
-	const engineName = editor.getName();
+	const engineId = 'aexus-' + uri.query;
+	const engineName = resolveCloudDraftEngineName(uri.query, engineNameOverride);
+	const rawTitle = editor.getName().replace(/[\r\n]+/g, ' ').trim();
+	const hasUsableTitle = Boolean(
+		rawTitle
+		&& rawTitle.toLowerCase() !== engineName.toLowerCase()
+		&& !isGenericSessionTitle(rawTitle)
+		&& !CLOUD_DRAFT_URL_TITLE_RE.test(rawTitle)
+		&& !CLOUD_DRAFT_QUERY_TITLE_RE.test(rawTitle),
+	);
 	return {
-		engineId: 'aexus-' + uri.query, engineName, resource: uri, projectUri: project,
-		label: localize('openCloudDraft', "New {0} Session", engineName),
+		engineId, engineName, resource: uri, projectUri: project,
+		label: hasUsableTitle ? rawTitle : localize('openCloudDraft', "New {0} Session", engineName),
 		remoteHost: project.authority, updated: draftCreated, draft: editor,
 	};
 }
@@ -1149,6 +1181,9 @@ export class IdeSessionsViewPane extends ViewPane {
 	}
 
 	private startInlineSessionRename(session: IIdeNativeSessionItem): void {
+		if (session.draft) {
+			return;
+		}
 		const sessionKey = session.resource.toString();
 		if (this.renamingSessionKey === sessionKey) {
 			return;
@@ -1199,6 +1234,11 @@ export class IdeSessionsViewPane extends ViewPane {
 				}
 			}
 			this.saveCurrentSessionCache();
+			for (const editor of this.editorService.editors) {
+				if (editor instanceof ChatEditorInput && this.uriIdentityService.extUri.isEqual(editor.sessionResource, resource)) {
+					editor.setTitleOverride(saved);
+				}
+			}
 		}
 		this.lastRenderedListSignature = undefined;
 		this.renderSessionList(this.sessionList?.scrollTop);
@@ -1856,7 +1896,7 @@ export class IdeSessionsViewPane extends ViewPane {
 				this.renderSessionList();
 				// Discover any history the plugin saved under its own ID before closing.
 				const project = this.resolveActiveProject()?.uri;
-				if (event.kind === GroupModelChangeKind.EDITOR_CLOSE && this.isBodyVisible() && project && cloudDraftItem(event.editor, project)) {
+				if (event.kind === GroupModelChangeKind.EDITOR_CLOSE && this.isBodyVisible() && project && cloudDraftItem(event.editor, project, event.editor.resource?.query ? this.sessionsService?.getEngineName('aexus-' + event.editor.resource.query) : undefined)) {
 					void this.refreshSessions(false);
 				}
 			}
@@ -2509,7 +2549,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		const project = this.resolveActiveProject()?.uri;
 		const history = filterPureNativeIdeSessions(this.getMergedSessionsForActiveProject(), new Set(), project);
 		if (!project || !isCloudProjectUri(project)) { return history; }
-		const drafts = this.editorService.editors.flatMap(editor => cloudDraftItem(editor, project) ?? []);
+		const drafts = this.editorService.editors.flatMap(editor => cloudDraftItem(editor, project, editor.resource?.query ? this.sessionsService?.getEngineName('aexus-' + editor.resource.query) : undefined) ?? []);
 		return [...drafts, ...history].sort((a, b) => b.updated - a.updated);
 	}
 
@@ -3442,7 +3482,7 @@ export class IdeSessionsViewPane extends ViewPane {
 		try {
 			if (this.sessionsService.openNativeEditor && await this.sessionsService.openNativeEditor(chosen.id, project.uri)) {
 				const editor = this.editorService.activeEditor;
-				if (editor?.resource && isCurrentProject() && cloudDraftItem(editor, project.uri)) {
+				if (editor?.resource && isCurrentProject() && cloudDraftItem(editor, project.uri, this.sessionsService.getEngineName(chosen.id))) {
 					this.revealSession(editor.resource, chosen.id);
 				}
 				return;

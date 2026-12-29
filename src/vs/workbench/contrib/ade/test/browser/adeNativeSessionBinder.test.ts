@@ -231,9 +231,16 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		claudeMock.onMessage.fire({ message: { type: 'request', request: { type: 'update_session_state', sessionId: 'other-session-9999', panelNoLongerHosts: true } }, transfer: [] });
 		assert.strictEqual(input.agentSessionResource?.toString(), `aexus-claude:/${claudeId}`);
 
+		// In-place Claude fork: even after original session is confirmed, a different valid sessionId MUST rebind immediately.
+		claudeMock.onMessage.fire({ message: { type: 'request', request: { type: 'update_session_state', sessionId: claudeId, idConfirmed: true } }, transfer: [] });
+		assert.strictEqual(input.agentSessionResource?.toString(), `aexus-claude:/${claudeId}`);
+		const forkedId = 'claude-fork-5678';
+		claudeMock.onMessage.fire({ message: { type: 'request', request: { type: 'update_session_state', sessionId: forkedId } }, transfer: [] });
+		assert.strictEqual(input.agentSessionResource?.toString(), `aexus-claude:/${forkedId}`);
+
 		// rename_session propagates immediately.
-		claudeMock.onMessage.fire({ message: { type: 'request', request: { type: 'rename_session', sessionId: claudeId, title: 'Renamed Claude' } }, transfer: [] });
-		assert.deepStrictEqual(externalUpdates, [{ resource: `aexus-claude:/${claudeId}`, label: 'Renamed Claude', custom: true }]);
+		claudeMock.onMessage.fire({ message: { type: 'request', request: { type: 'rename_session', sessionId: forkedId, title: 'Renamed Claude' } }, transfer: [] });
+		assert.deepStrictEqual(externalUpdates, [{ resource: `aexus-claude:/${forkedId}`, label: 'Renamed Claude', custom: true }]);
 	});
 
 	test('AdeSessionsService applies 0ms optimistic rename to WebviewInput tabs and reverts on error', async () => {

@@ -1113,8 +1113,10 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				}
 				const idConfirmed = req.idConfirmed === true;
 				const idFromList = req.idFromList === true;
-				// Allow initial bind, or rebind when confirmed/selected from list (or if previous bind was unconfirmed).
-				if (!input.agentSessionResource || idConfirmed || idFromList || !confirmed) {
+				const changedSession = Boolean(input.agentSessionResource && !isEqual(input.agentSessionResource, targetResource));
+				// Allow initial bind, or rebind when Claude switches/forks in-place to a different valid session ID
+				// (or when confirmed/selected from list, or if previous bind was unconfirmed).
+				if (!input.agentSessionResource || changedSession || idConfirmed || idFromList || !confirmed) {
 					if (idConfirmed) {
 						confirmed = true;
 					}

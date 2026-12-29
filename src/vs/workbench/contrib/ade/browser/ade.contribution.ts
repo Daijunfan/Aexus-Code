@@ -25,6 +25,7 @@ import { IModelService } from '../../../../editor/common/services/model.js';
 import { isResolvedTextEditorModel, ITextEditorModel, ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { DiffEditorInput } from '../../../common/editor/diffEditorInput.js';
+import { SideBySideEditorInput } from '../../../common/editor/sideBySideEditorInput.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, IAction2Options, MenuId, MenuRegistry, registerAction2 } from '../../../../platform/actions/common/actions.js';
@@ -69,7 +70,7 @@ import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/edit
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
 import { WorkspaceFolderCountContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
-import { EditorCloseContext, EditorExtensions, GroupModelChangeKind, IEditorFactoryRegistry } from '../../../common/editor.js';
+import { EditorCloseContext, EditorExtensions, EditorResourceAccessor, GroupModelChangeKind, IEditorFactoryRegistry, SideBySideEditor } from '../../../common/editor.js';
 import { Extensions, IViewContainersRegistry, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
@@ -128,7 +129,7 @@ import {
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
-import { AdeNativeSessionBinder } from './adeNativeSessionBinder.js';
+import { AdeNativeSessionBinder, CLAUDE_PANEL_VIEW_TYPE } from './adeNativeSessionBinder.js';
 import {
 	AdeInterruptedSessionsContribution,
 	AdeInterruptedSessionsService,
@@ -1103,15 +1104,17 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				const viewPort = params.get('aexusViewPort');
 				const agentExtensionId = ADE_ENGINE_EXTENSIONS[agent as AdeEngineId]?.toLowerCase();
 				const id = params.get('conversation');
+				let currentInitialId = id || '';
 				const MAX_VIRTUAL_DOC_BYTES = 4 * 1024 * 1024;
-				const MAX_FORWARD_ATTEMPTS = 2;
+				const MAX_FORWARD_ATTEMPTS = 6;
+				const FORWARD_ATTEMPT_RESET_MS = 15_000;
 				let primaryAgentEditor: EditorInput | undefined;
 				let readyForForwarding = false;
 				let forwardingCount = 0;
 				let baseChromeApplied = false;
 				let lastShowTabs: 'none' | 'multiple' | undefined;
 				const inFlightEditors = new WeakSet<EditorInput>();
-				const failedAttempts = new WeakMap<EditorInput, number>();
+				const failedAttempts = new WeakMap<EditorInput, { count: number; lastAt: number }>();
 				const primaryWatchStore = this._register(new MutableDisposable<DisposableStore>());
 				let lastSentSessionMetaKey = '';
 				let pendingCustomTitle = false;
@@ -1162,7 +1165,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
 						return;
 					}
-					const sessionId = extractRemoteSessionId(primaryAgentEditor) || id || '';
+					const sessionId = extractRemoteSessionId(primaryAgentEditor) || currentInitialId;
 					const boundRes = nativeSessionResource(primaryAgentEditor)
 						?? (sessionId ? URI.from({ scheme: 'aexus-' + agent, path: '/' + sessionId }) : undefined);
 					const svcTitle = boundRes ? sessions.getSessionTitle?.(boundRes)?.trim() : undefined;
@@ -1289,6 +1292,9 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						const vt = (editor.viewType || '').toLowerCase();
 						if (vt.includes('preview') || vt.includes('markdown') || vt.includes('diff')) {
 							return false;
+						}
+						if (agent === 'claude') {
+							return editor.viewType === CLAUDE_PANEL_VIEW_TYPE;
 						}
 						return !agentExtensionId || editor.webview.extension?.id.value.toLowerCase() === agentExtensionId;
 					}
@@ -1419,7 +1425,9 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					if (!readyForForwarding || candidate === primaryAgentEditor || inFlightEditors.has(candidate) || candidate.isDisposed()) {
 						return;
 					}
-					const attempts = failedAttempts.get(candidate) ?? 0;
+					const now = Date.now();
+					const prevFailure = failedAttempts.get(candidate);
+					const attempts = prevFailure && (now - prevFailure.lastAt < FORWARD_ATTEMPT_RESET_MS) ? prevFailure.count : 0;
 					if (attempts >= MAX_FORWARD_ATTEMPTS) {
 						enforceSingleChrome();
 						return;
@@ -1428,10 +1436,10 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					forwardingCount++;
 					let forwarded = false;
 					try {
-						// 1. Diff editors (e.g. agent review diff or file diff links) -> forward to outer Aexus Code
-						if (candidate instanceof DiffEditorInput) {
-							const origUri = candidate.original.resource;
-							const modUri = candidate.modified.resource;
+						// 1. Diff / side-by-side / multi-diff editors -> forward to outer Aexus Code
+						if (candidate instanceof DiffEditorInput || candidate instanceof SideBySideEditorInput) {
+							const origUri = candidate instanceof DiffEditorInput ? candidate.original.resource : candidate.secondary.resource;
+							const modUri = candidate instanceof DiffEditorInput ? candidate.modified.resource : candidate.primary.resource;
 							const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
 							const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
 							const [originalInline, modifiedInline] = await Promise.all([
@@ -1457,6 +1465,32 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							}
 							return;
 						}
+						if (candidate.typeId === 'workbench.input.multiDiffEditor') {
+							const multiResources = (candidate as EditorInput & { readonly resources?: { readonly get?: () => ReadonlyArray<{ readonly originalUri?: URI; readonly modifiedUri?: URI }> } }).resources?.get?.() ?? [];
+							let openedAny = false;
+							for (const entry of multiResources.slice(0, 8)) {
+								const origUri = entry.originalUri;
+								const modUri = entry.modifiedUri;
+								const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
+								const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
+								if (originalPath || modifiedPath) {
+									const data = await postToHost({
+										kind: 'diff',
+										originalPath,
+										modifiedPath,
+										label: (modifiedPath || originalPath).split('/').pop() || candidate.getName().trim() || 'Diff',
+									});
+									if (data?.opened) {
+										openedAny = true;
+									}
+								}
+							}
+							if (openedAny) {
+								forwarded = true;
+								await restorePrimaryOnly(group, candidate);
+								return;
+							}
+						}
 
 						// 2. Secondary agent session / fork (Claude Code, Codex, Antigravity, OpenCode, Kilo, Pi, Cline, DSH)
 						if (isAgentSessionEditor(candidate)) {
@@ -1467,7 +1501,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 								folderPath: folder.path,
 								sessionId,
 								label: candidate.getName().trim(),
-								parentId: id || '',
+								parentId: currentInitialId,
 							});
 							if (data?.promoted) {
 								forwarded = true;
@@ -1475,8 +1509,10 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 								return;
 							}
 							// If the engine created an in-place blank/unmaterialized session with no ID yet,
-							// replace the primary editor in a single group instead of rendering nested tabs/splits.
+							// replace the primary editor in a single group instead of rendering nested tabs/splits,
+							// and clear the stale pre-fork initial ID fallback so sessionMeta never reports the old parent ID.
 							const previousPrimary = primaryAgentEditor;
+							currentInitialId = sessionId;
 							assignPrimaryEditor(group, candidate);
 							forwarded = true;
 							if (previousPrimary && previousPrimary !== candidate && !previousPrimary.isDisposed()) {
@@ -1490,8 +1526,8 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							return;
 						}
 
-						// 3. Regular file / resource links clicked inside any agent -> forward to outer Aexus Code
-						const res = candidate.resource;
+						// 3. Regular file / resource links (text, images, markdown previews, custom file editors) -> forward to outer Aexus Code
+						const res = candidate.resource ?? EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY });
 						if (res && (res.scheme === 'vscode-remote' || res.scheme === 'file') && res.path) {
 							// Yield briefly so showTextDocument's target line/selection finishes applying.
 							await new Promise(resolve => mainWindow.setTimeout(resolve, 40));
@@ -1532,7 +1568,16 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						inFlightEditors.delete(candidate);
 						forwardingCount = Math.max(0, forwardingCount - 1);
 						if (!forwarded && !candidate.isDisposed()) {
-							failedAttempts.set(candidate, attempts + 1);
+							const nextAttempts = attempts + 1;
+							failedAttempts.set(candidate, { count: nextAttempts, lastAt: Date.now() });
+							if (nextAttempts < MAX_FORWARD_ATTEMPTS) {
+								const retryDelayMs = Math.min(2000, 250 * nextAttempts);
+								mainWindow.setTimeout(() => {
+									if (!this._store.isDisposed && !candidate.isDisposed() && group.editors.includes(candidate)) {
+										void handleSecondaryEditor(group, candidate);
+									}
+								}, retryDelayMs);
+							}
 						}
 						enforceSingleChrome();
 					}
@@ -1548,6 +1593,17 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
 								if (isAgentSessionEditor(e.editor)) {
 									assignPrimaryEditor(group, e.editor);
+								} else {
+									for (const g of groups.groups) {
+										const surviving = g.editors.find(ed => !ed.isDisposed() && isAgentSessionEditor(ed));
+										if (surviving) {
+											assignPrimaryEditor(g, surviving);
+											break;
+										}
+									}
+									if (readyForForwarding) {
+										void handleSecondaryEditor(group, e.editor);
+									}
 								}
 							} else if (e.editor !== primaryAgentEditor) {
 								void handleSecondaryEditor(group, e.editor);
