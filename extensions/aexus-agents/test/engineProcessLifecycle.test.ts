@@ -229,3 +229,57 @@ test('[P1-1] dist/engineProcess.js preserves same-PGID background grandchildren 
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test('dist/engineProcess.js preserves ELECTRON_RUN_AS_NODE=1 for process.execPath / AEXUS_ENGINE_RUN_AS_NODE=1 and strips it for external binaries', async () => {
+	const distEngineProcess = path.join(EXTENSION_ROOT, 'dist', 'engineProcess.js');
+	assert.equal(fs.existsSync(distEngineProcess), true, 'Compiled dist/engineProcess.js must exist');
+
+	const runWrapper = (targetExe: string, targetArgs: string[], extraEnv: NodeJS.ProcessEnv): Promise<{ code: number | null; stdout: string; stderr: string }> => {
+		return new Promise((resolve, reject) => {
+			const child = cp.spawn(
+				process.execPath,
+				[distEngineProcess, targetExe, ...targetArgs],
+				{
+					stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+					env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ...extraEnv },
+				},
+			);
+			let stdout = '';
+			let stderr = '';
+			child.stdout.setEncoding('utf8');
+			child.stderr.setEncoding('utf8');
+			child.stdout.on('data', chunk => { stdout += chunk; });
+			child.stderr.on('data', chunk => { stderr += chunk; });
+			child.once('error', reject);
+			child.once('close', code => resolve({ code, stdout, stderr }));
+		});
+	};
+
+	const inspectScript = 'process.stdout.write(JSON.stringify({ runAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null, marker: process.env.AEXUS_ENGINE_RUN_AS_NODE ?? null }))';
+
+	// 1. Spawning process.execPath without explicit AEXUS_ENGINE_RUN_AS_NODE still preserves ELECTRON_RUN_AS_NODE=1
+	const sameExeAuto = await runWrapper(process.execPath, ['-e', inspectScript], { AEXUS_ENGINE_RUN_AS_NODE: undefined });
+	assert.equal(sameExeAuto.code, 0, sameExeAuto.stderr);
+	assert.deepEqual(JSON.parse(sameExeAuto.stdout), { runAsNode: '1', marker: null });
+
+	// 2. Spawning process.execPath with AEXUS_ENGINE_RUN_AS_NODE=1 preserves ELECTRON_RUN_AS_NODE=1 and strips internal marker
+	const sameExeExplicit = await runWrapper(process.execPath, ['-e', inspectScript], { AEXUS_ENGINE_RUN_AS_NODE: '1' });
+	assert.equal(sameExeExplicit.code, 0, sameExeExplicit.stderr);
+	assert.deepEqual(JSON.parse(sameExeExplicit.stdout), { runAsNode: '1', marker: null });
+
+	if (process.platform !== 'win32') {
+		// 3. External binaries must NOT inherit ELECTRON_RUN_AS_NODE=1 from the wrapper
+		const externalDefault = await runWrapper('/bin/sh', ['-c', 'printf "%s|%s" "${ELECTRON_RUN_AS_NODE:-}" "${AEXUS_ENGINE_RUN_AS_NODE:-}"'], { AEXUS_ENGINE_RUN_AS_NODE: undefined });
+		assert.equal(externalDefault.code, 0, externalDefault.stderr);
+		assert.equal(externalDefault.stdout, '|');
+
+		// 4. Explicit AEXUS_ENGINE_RUN_AS_NODE=1 forwards ELECTRON_RUN_AS_NODE=1 and strips the internal marker
+		const externalExplicit = await runWrapper('/bin/sh', ['-c', 'printf "%s|%s" "${ELECTRON_RUN_AS_NODE:-}" "${AEXUS_ENGINE_RUN_AS_NODE:-}"'], { AEXUS_ENGINE_RUN_AS_NODE: '1' });
+		assert.equal(externalExplicit.code, 0, externalExplicit.stderr);
+		assert.equal(externalExplicit.stdout, '1|');
+	}
+
+	// 5. Contract check: codex.ts passes AEXUS_ENGINE_RUN_AS_NODE=1 alongside ELECTRON_RUN_AS_NODE=1 for codex-proxy.cjs
+	const codexSrc = fs.readFileSync(path.join(EXTENSION_ROOT, 'src', 'codex.ts'), 'utf8');
+	assert.match(codexSrc, /ELECTRON_RUN_AS_NODE:\s*'1',\s*\n\s*AEXUS_ENGINE_RUN_AS_NODE:\s*'1',/);
+});

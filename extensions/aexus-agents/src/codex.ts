@@ -565,6 +565,7 @@ export class CodexRuntime implements EngineRuntime {
 					{
 						...childEnv,
 						ELECTRON_RUN_AS_NODE: '1',
+						AEXUS_ENGINE_RUN_AS_NODE: '1',
 						AEXUS_CODEX_REAL_BIN: this.executable,
 						AEXUS_CODEX_DAEMON_SOCK: localDaemonSock,
 						AEXUS_CODEX_DAEMON_TOKEN_FILE: localDaemonTokenFile,

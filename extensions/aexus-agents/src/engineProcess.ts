@@ -120,10 +120,29 @@ function killPosixProcessGroup(pid: number, signal: NodeJS.Signals): void {
 	killSingleProcess(pid, signal);
 }
 
+function isSameExecutablePath(candidate: string, current: string): boolean {
+	if (!candidate || !current) {
+		return false;
+	}
+	if (candidate === current) {
+		return true;
+	}
+	if (!path.isAbsolute(candidate) && !candidate.includes('/') && !candidate.includes('\\')) {
+		return false;
+	}
+	const resolvedCandidate = path.resolve(candidate);
+	const resolvedCurrent = path.resolve(current);
+	return process.platform === 'win32'
+		? resolvedCandidate.toLowerCase() === resolvedCurrent.toLowerCase()
+		: resolvedCandidate === resolvedCurrent;
+}
+
 async function main(): Promise<void> {
 	// Node IPC tracks the host lifetime without consuming the engine's stdio protocol.
 	const [rawExecutable, ...args] = process.argv.slice(2);
 	const env: NodeJS.ProcessEnv = { ...process.env };
+	const requestedRunAsNode = env.AEXUS_ENGINE_RUN_AS_NODE === '1';
+	delete env.AEXUS_ENGINE_RUN_AS_NODE;
 	delete env.ELECTRON_RUN_AS_NODE;
 	delete env.NODE_CHANNEL_FD;
 	delete env.NODE_CHANNEL_SERIALIZATION_MODE;
@@ -193,6 +212,16 @@ async function main(): Promise<void> {
 	const executable = await resolveWindowsCommandIfBare(rawExecutable, env);
 	if (terminatedBeforeSpawn) {
 		process.exit(0);
+	}
+
+	// Preserve ELECTRON_RUN_AS_NODE=1 when spawning our own Electron/Node executable (or when explicitly
+	// requested via AEXUS_ENGINE_RUN_AS_NODE=1), so helper scripts like codex-proxy.cjs run as Node
+	// instead of launching a second Electron GUI instance that forwards script args as editor tabs.
+	const preserveElectronAsNode = requestedRunAsNode || isSameExecutablePath(executable, process.execPath);
+	if (preserveElectronAsNode) {
+		env.ELECTRON_RUN_AS_NODE = '1';
+	} else {
+		delete env.ELECTRON_RUN_AS_NODE;
 	}
 
 	if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
