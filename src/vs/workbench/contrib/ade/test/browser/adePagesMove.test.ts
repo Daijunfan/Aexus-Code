@@ -20,7 +20,11 @@ import { IWorkspaceContextService } from '../../../../../platform/workspace/comm
 import { Workspace } from '../../../../../platform/workspace/test/common/testWorkspace.js';
 import { ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY } from '../../../../browser/actions/workspaceCommands.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
-import { GroupDirection, IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { GroupDirection, GroupLocation, IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
+import { columnToEditorGroup, editorGroupToColumn } from '../../../../services/editor/common/editorGroupColumn.js';
+import { findGroup } from '../../../../services/editor/common/editorGroupFinder.js';
+import { SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
+import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { createEditorPart, registerTestEditor, TestEditorInput, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { TestContextService } from '../../../../test/common/workbenchTestServices.js';
@@ -832,5 +836,82 @@ suite('AdePages', () => {
 		assert.strictEqual(openCalls, 1, 'Adjacent placeholder activated by EDITOR_CLOSE must wait 120ms close-burst debounce');
 		await timeout(120);
 		assert.strictEqual(openCalls, 2, 'Debounced placeholder should wake once close burst settles');
+	});
+
+	test('pageHidden isolation: SIDE_GROUP, revealIfOpened/revealIfVisible, findGroup, and ViewColumn stay inside active Page', async () => {
+		const { inst, part, run, main, addPage, put } = await setupPages();
+		const page2Group = await addPage('Page2');
+		const page3Group = await addPage('Page3');
+
+		// Open shared file on hidden Page3 and switch active page to Page2 (between hidden Main and hidden Page3).
+		const sharedUri = URI.file('/projects/Atlas/src/index.ts');
+		await put(page3Group, new TestEditorInput(sharedUri, 'adePagesTest'));
+		await run('switch', 'Page2');
+		assert.strictEqual(part.activeGroup, page2Group);
+		assert.strictEqual(main.pageHidden, true);
+		assert.strictEqual(page2Group.pageHidden, false);
+		assert.strictEqual(page3Group.pageHidden, true);
+
+		// 1. EditorPart findGroup by direction/location ignores pageHidden sibling pages.
+		assert.strictEqual(part.findGroup({ direction: GroupDirection.RIGHT }, page2Group), undefined);
+		assert.strictEqual(part.findGroup({ direction: GroupDirection.LEFT }, page2Group), undefined);
+		assert.strictEqual(part.findGroup({ location: GroupLocation.FIRST }, page2Group), page2Group);
+		assert.strictEqual(part.findGroup({ location: GroupLocation.LAST }, page2Group), page2Group);
+		assert.strictEqual(part.findGroup({ location: GroupLocation.NEXT }, page2Group), undefined);
+		assert.strictEqual(part.findGroup({ location: GroupLocation.PREVIOUS }, page2Group), undefined);
+
+		// 2. ViewColumn mapping operates strictly on visible groups of active Page2 with non-colliding
+		//    hidden-page columns, and out-of-range columns return SIDE_GROUP without spawning empty splits.
+		const config = inst.get(IConfigurationService);
+		assert.strictEqual(columnToEditorGroup(part, config, 0), page2Group.id);
+		assert.strictEqual(editorGroupToColumn(part, page2Group), 0);
+		assert.strictEqual(editorGroupToColumn(part, main), 1, 'Hidden Page 1 must not collide with active Page 2 ViewColumn.One (0)');
+		assert.strictEqual(editorGroupToColumn(part, page3Group), 2, 'Hidden Page 3 gets distinct column after hidden Page 1');
+		const countBeforeHighColumn = part.count;
+		assert.strictEqual(columnToEditorGroup(part, config, 6), SIDE_GROUP, 'Out-of-range viewColumn with hidden pages must return SIDE_GROUP');
+		assert.strictEqual(part.count, countBeforeHighColumn, 'Out-of-range viewColumn must not spawn empty split panes');
+
+		// 3. revealIfOpened / revealIfVisible never teleports to hidden Page3 even when the same file is open there.
+		const sharedInput = new TestEditorInput(sharedUri, 'adePagesTest');
+		suiteStore.add(sharedInput);
+		const [revealGroup] = await inst.invokeFunction(accessor =>
+			findGroup(accessor, { editor: sharedInput, options: { revealIfOpened: true, revealIfVisible: true } }, undefined),
+		);
+		assert.strictEqual(revealGroup, page2Group, 'revealIfOpened/revealIfVisible must ignore pageHidden Page3');
+		assert.strictEqual((await run('list')).find(p => p.active)?.name, 'Page2');
+
+		// 4. SIDE_GROUP from Page2 creates a visible split INSIDE Page2 (not hidden Page3) without crushing Page2's width.
+		const claudeInput = await put(page2Group, new SessionInput('ClaudeSession'));
+		assert.strictEqual(page2Group.activeEditor, claudeInput);
+		const [sideGroup] = await inst.invokeFunction(accessor =>
+			findGroup(accessor, { editor: sharedInput, options: { pinned: true, revealIfOpened: true } }, SIDE_GROUP),
+		);
+		assert.notStrictEqual(sideGroup, page2Group);
+		assert.notStrictEqual(sideGroup, page3Group);
+		assert.notStrictEqual(sideGroup, main);
+		assert.strictEqual((sideGroup as { readonly pageHidden?: boolean }).pageHidden, false);
+		assert.strictEqual((await run('list')).find(p => p.active)?.name, 'Page2', 'SIDE_GROUP must not switch pages');
+		assert.strictEqual(part.groups.filter(g => !g.pageHidden).length, 2, 'Active Page2 now owns 2 visible split groups');
+		assert.ok(part.getSize(page2Group).width > page2Group.minimumWidth, 'Splitting a single-group page must not crush source group to minimumWidth');
+
+		// 5. Subsequent SIDE_GROUP and ViewColumn.Two reuse the visible split on Page2, and page switching preserves both splits.
+		assert.strictEqual(part.findGroup({ direction: GroupDirection.RIGHT }, page2Group), sideGroup);
+		const [reusedSideGroup] = await inst.invokeFunction(accessor =>
+			findGroup(accessor, { editor: sharedInput, options: { pinned: true } }, SIDE_GROUP),
+		);
+		assert.strictEqual(reusedSideGroup, sideGroup);
+		assert.strictEqual(columnToEditorGroup(part, config, 1), sideGroup.id);
+		assert.strictEqual(editorGroupToColumn(part, sideGroup), 1);
+
+		await sideGroup.openEditor(sharedInput, { pinned: true });
+		await run('switch', 'Page3');
+		assert.strictEqual(page2Group.pageHidden, true);
+		assert.strictEqual((sideGroup as { readonly pageHidden?: boolean }).pageHidden, true);
+		assert.strictEqual(page3Group.pageHidden, false);
+
+		await run('switch', 'Page2');
+		assert.strictEqual(page2Group.pageHidden, false);
+		assert.strictEqual((sideGroup as { readonly pageHidden?: boolean }).pageHidden, false);
+		assert.strictEqual(page3Group.pageHidden, true);
 	});
 });

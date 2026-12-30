@@ -132,7 +132,7 @@ function doFindGroup(input: EditorInputWithOptions | IUntypedEditorInput, prefer
 		// select the locked group.
 		if (group && group !== specificGroup && isGroupLockedForEditor(group, editor)) {
 			const destinationPart = editorGroupService.getPart(group);
-			group = destinationPart.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE).find(candidate => !isGroupLockedForEditor(candidate, editor))
+			group = destinationPart.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE).find(candidate => !isPageHiddenGroup(candidate) && !isGroupLockedForEditor(candidate, editor))
 				?? destinationPart.addGroup(group, preferredSideBySideGroupDirection(configurationService));
 		}
 	}
@@ -146,10 +146,10 @@ function doFindGroup(input: EditorInputWithOptions | IUntypedEditorInput, prefer
 		const sourceContainer = sourceGroup === activeGroup ? groupsContainer : editorGroupService.getPart(sourceGroup);
 
 		let candidateGroup = sourceContainer.findGroup({ direction }, sourceGroup);
-		if (!candidateGroup || isGroupLockedForEditor(candidateGroup, editor) || handOffFromSelfTitledEditorFor(editor, candidateGroup, editorGroupService) !== candidateGroup) {
+		if (!candidateGroup || isPageHiddenGroup(candidateGroup) || isGroupLockedForEditor(candidateGroup, editor) || handOffFromSelfTitledEditorFor(editor, candidateGroup, editorGroupService) !== candidateGroup) {
 			// Create new group either when the candidate group
-			// is locked, hands the editor off or was not found
-			// in the direction
+			// is hidden on another page, locked, hands the editor off
+			// or was not found in the direction
 			candidateGroup = sourceContainer.addGroup(sourceGroup, direction);
 		}
 
@@ -170,7 +170,8 @@ function doFindGroup(input: EditorInputWithOptions | IUntypedEditorInput, prefer
 
 	// Group: Unspecified without a specific index to open
 	else if (!options || typeof options.index !== 'number') {
-		const groupsByLastActive = editorGroupService.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE);
+		const groupsByLastActive = editorGroupService.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE)
+			.filter(candidate => !isPageHiddenGroup(candidate));
 
 		// Respect option to reveal an editor if it is already visible in any group
 		if (options?.revealIfVisible) {
@@ -230,8 +231,11 @@ function doFindGroup(input: EditorInputWithOptions | IUntypedEditorInput, prefer
 		// its editors does so here too.
 		if (isGroupLockedForEditor(candidateGroup, editor)) {
 			for (const group of groupsContainer.getGroups(GroupsOrder.MOST_RECENTLY_ACTIVE)) {
+				if (isPageHiddenGroup(group)) {
+					continue;
+				}
 				const handOffGroup = handOffFromSelfTitledEditor(group, editorGroupService);
-				if (isGroupLockedForEditor(handOffGroup, editor)) {
+				if (isPageHiddenGroup(handOffGroup) || isGroupLockedForEditor(handOffGroup, editor)) {
 					continue;
 				}
 
@@ -291,6 +295,10 @@ function handOffFromSelfTitledEditorFor(editor: EditorInput | IUntypedEditorInpu
 	}
 
 	return handOffFromSelfTitledEditor(group, editorGroupService);
+}
+
+function isPageHiddenGroup(group: IEditorGroup | undefined): boolean {
+	return Boolean((group as { readonly pageHidden?: boolean } | undefined)?.pageHidden);
 }
 
 function isGroupLockedForEditor(group: IEditorGroup, editor: EditorInput | IUntypedEditorInput): boolean {

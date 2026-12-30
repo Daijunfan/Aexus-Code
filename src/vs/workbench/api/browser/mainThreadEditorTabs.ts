@@ -267,6 +267,10 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
 	 * Called whenever a group activates, updates the model by marking the group as active an notifies the extension host
 	 */
 	private _onDidGroupActivate() {
+		if (this._tabGroupModel.some(dto => dto.viewColumn !== editorGroupToColumn(this._editorGroupsService, dto.groupId))) {
+			this._createTabsModel();
+			return;
+		}
 		const activeGroupId = this._editorGroupsService.activeGroup.id;
 		const activeGroup = this._groupLookup.get(activeGroupId);
 		if (activeGroup) {
@@ -571,6 +575,11 @@ export class MainThreadEditorTabs implements MainThreadEditorTabsShape {
 		const event = changeEvent.event;
 		const groupId = changeEvent.groupId;
 		switch (event.kind) {
+			case GroupModelChangeKind.GROUP_INDEX:
+				if (this._tabGroupModel.some(dto => dto.viewColumn !== editorGroupToColumn(this._editorGroupsService, dto.groupId))) {
+					this._createTabsModel();
+				}
+				break;
 			case GroupModelChangeKind.GROUP_ACTIVE:
 				if (groupId === this._editorGroupsService.activeGroup.id) {
 					this._onDidGroupActivate();

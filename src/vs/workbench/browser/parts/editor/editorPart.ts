@@ -190,12 +190,20 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	// Keep editor inputs, undo stacks and the native split layout alive across page switches.
 	showGroupSet(ids: ReadonlySet<GroupIdentifier>): void {
 		if (this.gridWidget.hasMaximizedView()) { this.gridWidget.exitMaximizedView(); }
+		let visibilityChanged = false;
 		for (const group of this.groups) {
-			group.pageHidden = !ids.has(group.id);
+			const nextHidden = !ids.has(group.id);
+			if (group.pageHidden !== nextHidden) {
+				group.pageHidden = nextHidden;
+				visibilityChanged = true;
+			}
 			if (!group.pageHidden && !this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, true); }
 		}
 		for (const group of this.groups) {
 			if (group.pageHidden && this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, false); }
+		}
+		if (visibilityChanged) {
+			this.notifyGroupIndexChange();
 		}
 	}
 
@@ -422,8 +430,11 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	private doFindGroupByDirection(direction: GroupDirection, source: IEditorGroupView | GroupIdentifier, wrap?: boolean): IEditorGroupView | undefined {
 		const sourceGroupView = this.assertGroupView(source);
 
-		// Find neighbours and sort by our MRU list
-		const neighbours = this.gridWidget.getNeighborViews(sourceGroupView, this.toGridViewDirection(direction), wrap);
+		// Find neighbours and sort by our MRU list.
+		// Hidden pages sit side-by-side in the same grid widget; when searching from a visible
+		// group, ignore pageHidden neighbours so SIDE_GROUP / directional navigation never crosses pages.
+		const rawNeighbours = this.gridWidget.getNeighborViews(sourceGroupView, this.toGridViewDirection(direction), wrap);
+		const neighbours = sourceGroupView.pageHidden ? rawNeighbours : rawNeighbours.filter(n => !n.pageHidden);
 		neighbours.sort(((n1, n2) => this.mostRecentActiveGroups.indexOf(n1.id) - this.mostRecentActiveGroups.indexOf(n2.id)));
 
 		return neighbours[0];
@@ -431,7 +442,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 
 	private doFindGroupByLocation(location: GroupLocation, source: IEditorGroupView | GroupIdentifier, wrap?: boolean): IEditorGroupView | undefined {
 		const sourceGroupView = this.assertGroupView(source);
-		const groups = this.getGroups(GroupsOrder.GRID_APPEARANCE);
+		const allGroups = this.getGroups(GroupsOrder.GRID_APPEARANCE);
+		const groups = sourceGroupView.pageHidden ? allGroups : allGroups.filter(g => !g.pageHidden);
 		const index = groups.indexOf(sourceGroupView);
 
 		switch (location) {
@@ -692,7 +704,8 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		if (locationView.groupsView === this) {
 			const restoreFocus = this.shouldRestoreFocus(locationView.element);
 
-			const shouldExpand = this.groupViews.size > 1 && this.isGroupExpanded(locationView);
+			const visibleGroupCount = this.groups.reduce((count, g) => count + (g.pageHidden ? 0 : 1), 0);
+			const shouldExpand = visibleGroupCount > 1 && this.isGroupExpanded(locationView);
 			newGroupView = this.doCreateGroupView(groupToCopy);
 
 			// Add to grid widget
@@ -1561,7 +1574,12 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	}
 
 	private notifyGroupIndexChange(): void {
-		this.getGroups(GroupsOrder.GRID_APPEARANCE).forEach((group, index) => group.notifyIndexChanged(index));
+		const all = this.getGroups(GroupsOrder.GRID_APPEARANCE);
+		const visible = all.filter(g => !g.pageHidden);
+		const ordered = visible.length > 0 && visible.length < all.length
+			? [...visible, ...all.filter(g => g.pageHidden)]
+			: all;
+		ordered.forEach((group, index) => group.notifyIndexChanged(index));
 	}
 
 	notifyGroupsLabelChange(newLabel: string) {

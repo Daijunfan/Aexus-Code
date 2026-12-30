@@ -464,9 +464,23 @@ function connectInlineOnce(alias, target, ssh, version, portKey, forceRestart, p
 	// so reconnects, app restarts, and hot-updates skip cold Node server startup.
 	const launch = `set -e
 umask 077
-root="$HOME/.aexus-code-server/bin/${version}"
-test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 1; }
+base_root="$HOME/.aexus-code-server/bin/${version}"
+root="$base_root"
 run="$HOME/.aexus-code-server/run/inline-${version}"
+if test -f "$base_root/current-commit"; then
+  cur_commit=$(tr -d '\\r\\n' < "$base_root/current-commit" 2>/dev/null || true)
+  case "$cur_commit" in
+    ''|*[!A-Za-z0-9._-]*|*..*) cur_commit='' ;;
+  esac
+  if test -n "$cur_commit"; then
+    cand_root="$HOME/.aexus-code-server/bin/${version}-commits/$cur_commit"
+    if test -x "$cand_root/node" && test -f "$cand_root/out/server-main.js"; then
+      root="$cand_root"
+      run="$HOME/.aexus-code-server/run/inline-${version}-$cur_commit"
+    fi
+  fi
+fi
+test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 1; }
 mkdir -p "$run"
 chmod 700 "$run"
 read -r new_token
@@ -614,7 +628,20 @@ async function connect(alias, inline, preResolvedTarget, preferredPortOverride) 
 	const socket = dir + '.ctl';
 	const launch = `set -e
 umask 077
-root="$HOME/.aexus-code-server/bin/${version}"
+base_root="$HOME/.aexus-code-server/bin/${version}"
+root="$base_root"
+if test -f "$base_root/current-commit"; then
+  cur_commit=$(tr -d '\\r\\n' < "$base_root/current-commit" 2>/dev/null || true)
+  case "$cur_commit" in
+    ''|*[!A-Za-z0-9._-]*|*..*) cur_commit='' ;;
+  esac
+  if test -n "$cur_commit"; then
+    cand_root="$HOME/.aexus-code-server/bin/${version}-commits/$cur_commit"
+    if test -x "$cand_root/node" && test -f "$cand_root/out/server-main.js"; then
+      root="$cand_root"
+    fi
+  fi
+fi
 test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 1; }
 mkdir ${dir}
 read -r token

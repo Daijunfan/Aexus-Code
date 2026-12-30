@@ -1390,7 +1390,11 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						if (candidate.isDirty()) {
 							await candidate.revert(openedGroup.id, { soft: true }).catch(() => { });
 						}
-						await openedGroup.closeEditor(candidate, { preserveFocus: true }).catch(() => { });
+						for (const g of [...groups.groups]) {
+							if (g.editors.includes(candidate)) {
+								await g.closeEditor(candidate, { preserveFocus: true }).catch(() => { });
+							}
+						}
 					}
 					failedAttempts.delete(candidate);
 					if (primaryAgentEditor && !primaryAgentEditor.isDisposed()) {
@@ -1577,6 +1581,8 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 										void handleSecondaryEditor(group, candidate);
 									}
 								}, retryDelayMs);
+							} else if (primaryAgentEditor && !primaryAgentEditor.isDisposed() && candidate !== primaryAgentEditor) {
+								await restorePrimaryOnly(group, candidate);
 							}
 						}
 						enforceSingleChrome();
@@ -1699,10 +1705,28 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							throw new Error(localize('ade.remoteEngineUnavailable', "This remote session provider is unavailable."));
 						}
 						const activeEditor = groups.activeGroup.activeEditor;
-						if (activeEditor) {
-							assignPrimaryEditor(groups.activeGroup, activeEditor);
+						const primaryCandidate = (activeEditor && isAgentSessionEditor(activeEditor))
+							? { group: groups.activeGroup, editor: activeEditor }
+							: (() => {
+								for (const g of groups.groups) {
+									const found = g.editors.find(ed => !ed.isDisposed() && isAgentSessionEditor(ed));
+									if (found) {
+										return { group: g, editor: found };
+									}
+								}
+								return activeEditor ? { group: groups.activeGroup, editor: activeEditor } : undefined;
+							})();
+						if (primaryCandidate) {
+							assignPrimaryEditor(primaryCandidate.group, primaryCandidate.editor);
 						}
 						readyForForwarding = true;
+						for (const g of [...groups.groups]) {
+							for (const ed of [...g.editors]) {
+								if (ed !== primaryAgentEditor && !ed.isDisposed()) {
+									void handleSecondaryEditor(g, ed);
+								}
+							}
+						}
 						hideChrome();
 						enforceSingleChrome();
 					} catch (error) {

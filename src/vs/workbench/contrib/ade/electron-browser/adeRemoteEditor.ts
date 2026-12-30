@@ -1268,25 +1268,33 @@ function isRemoteHostSessionEditor(editor: EditorInput | null | undefined): bool
 	return false;
 }
 
-function resolveRemoteHostFileGroup(accessor: ServicesAccessor): IEditorGroup | SIDE_GROUP_TYPE | undefined {
+function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI): IEditorGroup | SIDE_GROUP_TYPE | undefined {
 	const groups = accessor.get(IEditorGroupsService);
-	const activeGroup = groups.activeGroup;
+	const rawActiveGroup = groups.activeGroup;
+	const activeGroup = isGroupOnCurrentPage(rawActiveGroup)
+		? rawActiveGroup
+		: groups.groups.find(g => isGroupOnCurrentPage(g));
 	const activeEditor = activeGroup?.activeEditor;
 	// Always pin an active session editor first so opening a clicked file can never replace it in preview mode.
 	if (activeGroup && isRemoteHostSessionEditor(activeEditor)) {
 		try {
 			activeGroup.pinEditor(activeEditor!);
 		} catch { /* ignore */ }
-		// If another visible non-session editor group already exists on the current page, reuse it;
-		// otherwise open beside the session (SIDE_GROUP) so the clicked file never covers the conversation.
-		const existingCodeGroup = groups.groups.find(g =>
+		// If another visible non-session editor group already exists on the current page, reuse it
+		// (preferring one that already has the clicked resource open); otherwise open beside the
+		// session (SIDE_GROUP) inside the active page so the clicked file never covers the conversation.
+		const visibleCodeGroups = groups.groups.filter(g =>
 			g !== activeGroup
 			&& isGroupOnCurrentPage(g)
 			&& (!g.activeEditor || !isRemoteHostSessionEditor(g.activeEditor)),
 		);
-		return existingCodeGroup ?? SIDE_GROUP;
+		const targetKey = resource?.toString();
+		const matchingCodeGroup = targetKey
+			? visibleCodeGroups.find(g => g.editors.some(e => e.resource?.toString() === targetKey))
+			: undefined;
+		return matchingCodeGroup ?? visibleCodeGroups[0] ?? SIDE_GROUP;
 	}
-	return undefined;
+	return activeGroup && activeGroup !== rawActiveGroup ? activeGroup : undefined;
 }
 
 CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
@@ -1297,7 +1305,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 	const resource = URI.revive(rawUri);
 	if (!resource) { return; }
 	const editors = accessor.get(IEditorService);
-	const targetGroup = resolveRemoteHostFileGroup(accessor);
+	const targetGroup = resolveRemoteHostFileGroup(accessor, resource);
 	await editors.openEditor({
 		resource,
 		options: {
@@ -1431,7 +1439,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 		languageId: payload.languageId,
 	});
 	const editors = accessor.get(IEditorService);
-	const targetGroup = resolveRemoteHostFileGroup(accessor);
+	const targetGroup = resolveRemoteHostFileGroup(accessor, resource);
 	const selection = payload.selection;
 	await editors.openEditor({
 		resource,
@@ -1464,7 +1472,6 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 ) => {
 	if (!payload) { return; }
 	const editors = accessor.get(IEditorService);
-	const targetGroup = resolveRemoteHostFileGroup(accessor);
 	const cleanLabel = (payload.label || '').replace(/[\r\n]+/g, ' ').trim() || undefined;
 	const originalUri = payload.originalUri
 		? URI.revive(payload.originalUri)
@@ -1488,6 +1495,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 				languageId: payload.modifiedLanguageId,
 			}).uri
 			: undefined);
+	const targetGroup = resolveRemoteHostFileGroup(accessor, modifiedUri ?? originalUri);
 	if (originalUri && modifiedUri) {
 		await editors.openEditor({
 			original: { resource: originalUri },

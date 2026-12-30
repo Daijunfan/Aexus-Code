@@ -488,4 +488,71 @@ suite('MainThreadEditorTabs', () => {
 			updatesOnActivate: [secondGroupId],
 		});
 	});
+
+	test('refreshes non-colliding viewColumns on page switch without emitting tab closed events', async () => {
+		const store = disposables.add(new DisposableStore());
+		const instantiationService = workbenchInstantiationService(undefined, store);
+		const parts = store.add(instantiationService.createInstance(TestEditorParts));
+		parts.testMainPart.create(mainWindow.document.createElement('div'));
+		parts.testMainPart.layout(1080, 800, 0, 0);
+		await parts.whenReady;
+		instantiationService.stub(IEditorGroupsService, parts);
+		const editorService = store.add(instantiationService.createInstance(EditorService, undefined));
+
+		class PageTabInput extends TestEditorInput {
+			constructor(uri: URI, private readonly _label: string) {
+				super(uri, 'testEditor');
+			}
+			override getName(): string { return this._label; }
+		}
+
+		const page1 = parts.testMainPart.activeGroup;
+		const page2 = parts.testMainPart.addGroup(page1, GroupDirection.RIGHT);
+		const page3 = parts.testMainPart.addGroup(page2, GroupDirection.RIGHT);
+		const tab1 = store.add(new PageTabInput(URI.parse('test:page1-tab'), 'Page1Tab'));
+		const tab2 = store.add(new PageTabInput(URI.parse('test:page2-tab'), 'Page2Tab'));
+		const tab3 = store.add(new PageTabInput(URI.parse('test:page3-tab'), 'Page3Tab'));
+		await page1.openEditor(tab1, { pinned: true });
+		await page2.openEditor(tab2, { pinned: true });
+		await page3.openEditor(tab3, { pinned: true });
+		parts.testMainPart.activateGroup(page1, true);
+		parts.testMainPart.showGroupSet(new Set([page1.id]));
+
+		const extHostEditorTabs = new ExtHostEditorTabs(
+			SingleProxyRPCProtocol(new class extends mock<MainThreadEditorTabsShape>() { })
+		);
+		store.add(new MainThreadEditorTabs(
+			SingleProxyRPCProtocol(extHostEditorTabs),
+			parts,
+			new TestConfigurationService(),
+			new NullLogService(),
+			editorService,
+		));
+		await Promise.resolve();
+
+		let closedEvents = 0;
+		store.add(extHostEditorTabs.tabGroups.onDidChangeTabs(e => {
+			closedEvents += e.closed.length;
+		}));
+
+		const columnByTabLabel = () => new Map(
+			extHostEditorTabs.tabGroups.all.map(g => [g.tabs[0]?.label, g.viewColumn])
+		);
+		const initialCols = columnByTabLabel();
+		assert.strictEqual(initialCols.get(tab1.getName()), 1);
+		assert.strictEqual(initialCols.get(tab2.getName()), 2);
+		assert.strictEqual(initialCols.get(tab3.getName()), 3);
+
+		// Simulate AdePages switching to Page 3: activateGroup fires BEFORE showGroupSet flips pageHidden.
+		parts.testMainPart.activateGroup(page3, true);
+		parts.testMainPart.showGroupSet(new Set([page3.id]));
+
+		const afterSwitchCols = columnByTabLabel();
+		assert.strictEqual(afterSwitchCols.get(tab3.getName()), 1, 'Active Page 3 must own ViewColumn.One');
+		assert.strictEqual(afterSwitchCols.get(tab1.getName()), 2, 'Hidden Page 1 must shift to ViewColumn.Two without colliding');
+		assert.strictEqual(afterSwitchCols.get(tab2.getName()), 3, 'Hidden Page 2 must shift to ViewColumn.Three');
+		assert.strictEqual(extHostEditorTabs.tabGroups.activeTabGroup.viewColumn, 1);
+		assert.strictEqual(extHostEditorTabs.tabGroups.activeTabGroup.tabs[0]?.label, tab3.getName());
+		assert.strictEqual(closedEvents, 0, 'Page switch viewColumn refresh must emit 0 tab closed events');
+	});
 });

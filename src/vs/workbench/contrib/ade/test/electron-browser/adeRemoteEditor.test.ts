@@ -394,10 +394,21 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(pinnedSession, true);
 		assert.deepStrictEqual(openedCalls[0], { group: SIDE_GROUP, pinned: true });
 
-		// When a visible non-session code group already exists on the page, reuse it instead of creating a third split.
-		allGroups = [sessionGroup, codeGroup];
+		// A pageHidden code group from another Page must be ignored (never teleport across pages).
+		const hiddenOtherPageGroup = {
+			id: 99,
+			pageHidden: true,
+			activeEditor: undefined,
+			editors: [],
+		} as unknown as IEditorGroup;
+		allGroups = [sessionGroup, hiddenOtherPageGroup];
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
-		assert.deepStrictEqual(openedCalls[1], { group: codeGroup, pinned: true });
+		assert.deepStrictEqual(openedCalls[1], { group: SIDE_GROUP, pinned: true });
+
+		// When a visible non-session code group already exists on the page, reuse it instead of creating a third split.
+		allGroups = [sessionGroup, hiddenOtherPageGroup, codeGroup];
+		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.deepStrictEqual(openedCalls[2], { group: codeGroup, pinned: true });
 		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 });

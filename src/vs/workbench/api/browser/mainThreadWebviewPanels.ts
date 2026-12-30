@@ -223,13 +223,17 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 		}
 
 		if (showOptions.viewColumn >= 0) {
-			// First check to see if an existing group exists
-			const groupInColumn = this._editorGroupService.getGroups(GroupsOrder.GRID_APPEARANCE)[showOptions.viewColumn];
+			// First check to see if an existing visible group exists on the active page
+			const allGroups = this._editorGroupService.getGroups(GroupsOrder.GRID_APPEARANCE);
+			const visibleGroups = allGroups.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
+			const candidateGroups = visibleGroups.length > 0 ? visibleGroups : allGroups;
+			const hasHiddenPages = visibleGroups.length > 0 && visibleGroups.length < allGroups.length;
+			const groupInColumn = candidateGroups[showOptions.viewColumn];
 			if (groupInColumn) {
-				if ((groupInColumn as { readonly pageHidden?: boolean }).pageHidden) {
-					return ACTIVE_GROUP;
-				}
 				return groupInColumn.id;
+			}
+			if (hasHiddenPages) {
+				return SIDE_GROUP;
 			}
 
 			// We are dealing with an unknown group and therefore need a new group.
