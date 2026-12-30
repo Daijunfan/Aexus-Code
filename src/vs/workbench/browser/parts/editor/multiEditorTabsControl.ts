@@ -1047,6 +1047,10 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		const tabBorderTopContainer = $('.tab-border-top-container');
 		tabContainer.appendChild(tabBorderTopContainer);
 
+		// Interrupted session alert dot (hidden by default; shown via CSS when .ade-tab-interrupted is set)
+		const interruptedDot = $('span.ade-tab-interrupted-dot', { 'aria-hidden': 'true' });
+		tabContainer.appendChild(interruptedDot);
+
 		// Tab Editor Label
 		const editorLabel = this.tabResourceLabels.create(tabContainer, { hoverTargetOverride: tabContainer });
 

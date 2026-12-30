@@ -201,10 +201,15 @@
 	position: absolute;
 	top: 2px;
 	right: 2px;
+	flex: 0 0 6px;
 	width: 6px;
 	height: 6px;
+	min-width: 6px;
+	max-width: 6px;
+	padding: 0;
+	box-sizing: border-box;
 	border-radius: 50%;
-	background: #ef4444;
+	background: #ff453a;
 	box-shadow: 0 0 0 1.5px var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background, transparent));
 	pointer-events: none;
 }
@@ -220,14 +225,19 @@
 	font-size: 10px;
 	font-weight: 600;
 	line-height: 16px;
-	color: #ef4444;
-	background: rgba(239, 68, 68, 0.14);
+	color: #ff453a;
+	background: rgba(255, 69, 58, 0.14);
 }
 
 .ade-pages-menu .ade-page-menu-row.ade-page-has-interrupted .ade-page-interrupted-dot {
 	display: inline-block;
+	flex: 0 0 6px;
 	width: 6px;
 	height: 6px;
+	min-width: 6px;
+	max-width: 6px;
+	padding: 0;
+	box-sizing: border-box;
 	border-radius: 50%;
-	background: #ef4444;
+	background: #ff453a;
 }
