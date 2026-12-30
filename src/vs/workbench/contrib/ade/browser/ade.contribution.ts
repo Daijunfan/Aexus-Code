@@ -1070,6 +1070,745 @@ registerAction2Safe(class SwitchAdeDisplayLanguageAction extends Action2 {
 	}
 });
 
+export interface IRemoteEmbeddedSessionGuardOptions {
+	readonly agent: string;
+	readonly folder: URI;
+	readonly viewId?: string | null;
+	readonly viewPort?: string | null;
+	readonly initialConversationId?: string | null;
+	readonly showTabsGraceMs?: number;
+	readonly postToHostTimeoutMs?: number;
+	readonly postToHostOverride?: (payload: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+}
+
+/**
+ * Coordinates an embedded remote agent workbench (`aexusSession=<agent>`):
+ * - Watches EVERY editor group including initial Group 0 created after `BlockRestore`
+ *   (which never fires `onDidAddGroup`), plus global `IEditorService` active/visible hooks.
+ * - Forwards secondary files, diffs, and virtual/readonly tool-output docs (e.g. Claude
+ *   Code `_claude_vscode_fs_readonly:`) to the outer Aexus Code host and closes them in
+ *   the embedded view so the agent session stays unobstructed.
+ * - Guarantees zero-trap native VS Code tab-bar visibility (`workbench.editor.showTabs = 'multiple'`)
+ *   whenever a non-primary editor stays open past a short forwarding grace window or cannot
+ *   be forwarded (e.g. interactive webviews like `claudePlanPreview`).
+ */
+export class RemoteEmbeddedSessionGuard extends Disposable {
+	private static readonly MAX_VIRTUAL_DOC_BYTES = 4 * 1024 * 1024;
+	private static readonly MAX_FORWARD_ATTEMPTS = 6;
+	private static readonly FORWARD_ATTEMPT_RESET_MS = 15_000;
+	private static readonly DEFAULT_SHOW_TABS_GRACE_MS = 300;
+	private static readonly DEFAULT_POST_TIMEOUT_MS = 4_000;
+
+	private readonly agent: string;
+	private readonly folder: URI;
+	private readonly viewId: string | null | undefined;
+	private readonly viewPort: string | null | undefined;
+	private readonly agentExtensionId: string | undefined;
+	private readonly showTabsGraceMs: number;
+	private readonly postToHostTimeoutMs: number;
+	private readonly postToHostOverride?: (payload: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+
+	private currentInitialId: string;
+	private primaryAgentEditor: EditorInput | undefined;
+	private readyForForwarding = false;
+	private baseChromeApplied = false;
+	private lastShowTabs: 'none' | 'multiple' | undefined;
+	private showTabsGraceExpired = false;
+	private readonly inFlightEditors = new Set<EditorInput>();
+	private readonly failedAttempts = new WeakMap<EditorInput, { count: number; lastAt: number }>();
+	private readonly watchedGroups = new Map<number, DisposableStore>();
+	private readonly primaryWatchStore = this._register(new MutableDisposable<DisposableStore>());
+	private readonly sessionMetaScheduler: RunOnceScheduler;
+	private readonly showTabsGraceTimer: RunOnceScheduler;
+	private lastSentSessionMetaKey = '';
+	private pendingCustomTitle = false;
+
+	constructor(
+		options: IRemoteEmbeddedSessionGuardOptions,
+		@IWorkbenchLayoutService private readonly layout: IWorkbenchLayoutService,
+		@IConfigurationService private readonly configuration: IConfigurationService,
+		@IEditorGroupsService private readonly groups: IEditorGroupsService,
+		@IEditorService editorService: IEditorService,
+		@ITextModelService private readonly textModelService: ITextModelService,
+		@IModelService private readonly modelService: IModelService,
+		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+	) {
+		super();
+		this.agent = options.agent;
+		this.folder = options.folder;
+		this.viewId = options.viewId;
+		this.viewPort = options.viewPort;
+		this.agentExtensionId = ADE_ENGINE_EXTENSIONS[this.agent as AdeEngineId]?.toLowerCase();
+		this.currentInitialId = options.initialConversationId || '';
+		this.showTabsGraceMs = options.showTabsGraceMs ?? RemoteEmbeddedSessionGuard.DEFAULT_SHOW_TABS_GRACE_MS;
+		this.postToHostTimeoutMs = options.postToHostTimeoutMs ?? RemoteEmbeddedSessionGuard.DEFAULT_POST_TIMEOUT_MS;
+		this.postToHostOverride = options.postToHostOverride;
+
+		this.sessionMetaScheduler = this._register(new RunOnceScheduler(() => this.flushSessionMeta(), 150));
+		this.showTabsGraceTimer = this._register(new RunOnceScheduler(() => {
+			this.showTabsGraceExpired = true;
+			this.enforceSingleChrome();
+		}, this.showTabsGraceMs));
+
+		this.enforceSingleChrome(true);
+		void this.groups.whenReady.then(() => {
+			if (this._store.isDisposed) { return; }
+			this.watchAllGroups();
+			this.enforceSingleChrome();
+		});
+		void this.layout.whenRestored.then(() => {
+			if (this._store.isDisposed) { return; }
+			this.watchAllGroups();
+			this.hideChrome();
+			this.enforceSingleChrome(true);
+		});
+		if (this.layout.onDidChangePartVisibility) {
+			this._register(this.layout.onDidChangePartVisibility(e => {
+				if (e.visible && (e.partId === Parts.PANEL_PART || e.partId === Parts.SIDEBAR_PART || e.partId === Parts.AUXILIARYBAR_PART || e.partId === Parts.ACTIVITYBAR_PART)) {
+					this.hideChrome();
+				}
+			}));
+		}
+
+		this.watchAllGroups();
+		this._register(this.groups.onDidAddGroup(group => {
+			this.watchGroup(group);
+			this.enforceSingleChrome();
+		}));
+		this._register(this.groups.onDidChangeActiveGroup(group => {
+			this.watchGroup(group);
+			this.watchAllGroups();
+			this.enforceSingleChrome();
+		}));
+		this._register(this.groups.onDidRemoveGroup(() => this.enforceSingleChrome()));
+		// Belt-and-suspenders global hooks: catch any editor activation/visibility change even if
+		// a group was constructed during EditorPart boot without emitting onDidAddGroup.
+		this._register(editorService.onDidActiveEditorChange(() => this.sweepVisibleEditors()));
+		this._register(editorService.onDidVisibleEditorsChange(() => this.sweepVisibleEditors()));
+	}
+
+	get primaryEditor(): EditorInput | undefined {
+		return this.primaryAgentEditor;
+	}
+
+	watchAllGroups(): void {
+		for (const group of this.groups.groups) {
+			this.watchGroup(group);
+		}
+	}
+
+	markReady(): void {
+		this.watchAllGroups();
+		const activeEditor = this.groups.activeGroup?.activeEditor;
+		let primaryCandidate: { group: IEditorGroup; editor: EditorInput } | undefined;
+		if (activeEditor && !activeEditor.isDisposed() && this.isAgentSessionEditor(activeEditor)) {
+			primaryCandidate = { group: this.groups.activeGroup, editor: activeEditor };
+		} else {
+			for (const g of this.groups.groups) {
+				const found = g.editors.find(ed => !ed.isDisposed() && this.isAgentSessionEditor(ed));
+				if (found) {
+					primaryCandidate = { group: g, editor: found };
+					break;
+				}
+			}
+		}
+		if (primaryCandidate) {
+			this.assignPrimaryEditor(primaryCandidate.group, primaryCandidate.editor);
+		}
+		this.readyForForwarding = true;
+		this.sweepVisibleEditors();
+		this.hideChrome();
+		this.enforceSingleChrome();
+	}
+
+	hideChrome(): void {
+		for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART] as const) {
+			try {
+				if (this.layout.isVisible(part)) {
+					this.layout.setPartHidden(true, part);
+				}
+			} catch {
+				// workbenchGrid is not constructed yet during BlockRestore; re-applied in whenRestored/open.
+			}
+		}
+	}
+
+	private hasSecondaryEditor(): boolean {
+		if (this.groups.groups.length > 1) {
+			return true;
+		}
+		const active = this.groups.activeGroup?.activeEditor;
+		if (active && !active.isDisposed() && !this.isAgentSessionEditor(active)) {
+			return true;
+		}
+		for (const g of this.groups.groups) {
+			for (const ed of g.editors) {
+				if (!ed.isDisposed() && ed !== this.primaryAgentEditor) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private extractRemoteSessionId(editor: EditorInput): string {
+		if (editor instanceof WebviewInput && editor.agentSessionResource?.path && editor.agentSessionResource.path.length > 1) {
+			return editor.agentSessionResource.path.replace(/^\/+/, '');
+		}
+		const bound = nativeSessionResource(editor);
+		if (bound?.path && bound.path.length > 1) {
+			return bound.path.replace(/^\/+/, '');
+		}
+		const res = editor.resource;
+		if (res?.scheme === 'openai-codex' && res.authority === 'route' && res.path.startsWith('/local/')) {
+			return res.path.slice('/local/'.length);
+		}
+		return '';
+	}
+
+	private async postToHost(payload: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
+		if (this.postToHostOverride) {
+			return this.postToHostOverride(payload);
+		}
+		if (!this.viewId || !this.viewPort) { return undefined; }
+		const controller = new AbortController();
+		const timeoutHandle = mainWindow.setTimeout(() => controller.abort(), this.postToHostTimeoutMs);
+		try {
+			// Use text/plain to avoid a CORS preflight round-trip on loopback.
+			const res = await fetch(`http://127.0.0.1:${this.viewPort}/open-in-host/${this.viewId}`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+				body: JSON.stringify(payload),
+				signal: controller.signal,
+			});
+			if (!res.ok) { return undefined; }
+			return await res.json() as Record<string, unknown>;
+		} catch {
+			return undefined;
+		} finally {
+			mainWindow.clearTimeout(timeoutHandle);
+		}
+	}
+
+	private flushSessionMeta(): void {
+		if (!this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
+			return;
+		}
+		const sessionId = this.extractRemoteSessionId(this.primaryAgentEditor) || this.currentInitialId;
+		const boundRes = nativeSessionResource(this.primaryAgentEditor)
+			?? (sessionId ? URI.from({ scheme: 'aexus-' + this.agent, path: '/' + sessionId }) : undefined);
+		const svcTitle = boundRes ? this.sessions.getSessionTitle?.(boundRes)?.trim() : undefined;
+		const editorTitle = this.primaryAgentEditor.getName().trim();
+		const label = (svcTitle && !isGenericSessionTitle(svcTitle))
+			? svcTitle
+			: (editorTitle && !isGenericSessionTitle(editorTitle))
+				? editorTitle
+				: '';
+		const custom = this.pendingCustomTitle;
+		this.pendingCustomTitle = false;
+		if (!sessionId && !label) {
+			return;
+		}
+		const metaKey = `${sessionId}\0${label}\0${custom ? '1' : '0'}`;
+		if (metaKey === this.lastSentSessionMetaKey) {
+			return;
+		}
+		this.lastSentSessionMetaKey = metaKey;
+		void this.postToHost({
+			kind: 'sessionMeta',
+			engine: this.agent,
+			folderPath: this.folder.path,
+			...(sessionId ? { sessionId } : {}),
+			...(label ? { label } : {}),
+			...(custom ? { custom: true } : {}),
+		});
+	}
+
+	private scheduleSessionMeta(custom = false): void {
+		if (custom) {
+			this.pendingCustomTitle = true;
+		}
+		this.sessionMetaScheduler.schedule();
+	}
+
+	private pinPrimaryEditorIfPresent(): void {
+		if (!this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
+			return;
+		}
+		const owner = this.groups.groups.find(g => g.editors.includes(this.primaryAgentEditor!));
+		if (owner) {
+			try {
+				owner.pinEditor(this.primaryAgentEditor);
+			} catch {
+				// Ignore if editor is not yet attached to group.
+			}
+		}
+	}
+
+	private assignPrimaryEditor(group: IEditorGroup, editor: EditorInput): void {
+		const changedPrimary = this.primaryAgentEditor !== editor;
+		this.primaryAgentEditor = editor;
+		try {
+			group.pinEditor(editor);
+		} catch {
+			// Ignore if editor is not yet attached to group.
+		}
+		if (changedPrimary || !this.primaryWatchStore.value) {
+			const watch = new DisposableStore();
+			this.primaryWatchStore.value = watch;
+			watch.add(editor.onDidChangeLabel(() => this.scheduleSessionMeta(false)));
+			if (this.sessions.onDidRenameSession) {
+				watch.add(this.sessions.onDidRenameSession(e => {
+					const curId = this.extractRemoteSessionId(editor);
+					if (!curId || e.resource.path.replace(/^\/+/, '') === curId) {
+						this.scheduleSessionMeta(true);
+					}
+				}));
+			}
+			if (this.sessions.onDidChangeSessionTitle) {
+				watch.add(this.sessions.onDidChangeSessionTitle(res => {
+					const curId = this.extractRemoteSessionId(editor);
+					if (!curId || res.path.replace(/^\/+/, '') === curId) {
+						this.scheduleSessionMeta(false);
+					}
+				}));
+			}
+			if (this.sessions.onDidChangeSessions) {
+				watch.add(this.sessions.onDidChangeSessions(() => this.scheduleSessionMeta(false)));
+			}
+			this.scheduleSessionMeta(false);
+		}
+	}
+
+	private hasInFlightOpenEditor(): boolean {
+		for (const ed of this.inFlightEditors) {
+			if (!ed.isDisposed() && this.groups.groups.some(g => g.editors.includes(ed))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Keep embedded agent tabs lightweight and chromeless when only the primary agent
+	// conversation is open, but NEVER trap the user: if any secondary editor stays open
+	// longer than the short forwarding grace window (or cannot be forwarded), automatically
+	// reveal native VS Code tabs ('multiple') so the user can always switch or close out.
+	enforceSingleChrome(forceBase = false): void {
+		const secondaryPresent = this.hasSecondaryEditor();
+		let desiredShowTabs: 'none' | 'multiple' = 'none';
+		if (!secondaryPresent) {
+			this.showTabsGraceExpired = false;
+			this.showTabsGraceTimer.cancel();
+			desiredShowTabs = 'none';
+		} else if (!this.hasInFlightOpenEditor() || this.showTabsGraceExpired || this.groups.groups.length > 1) {
+			this.showTabsGraceTimer.cancel();
+			desiredShowTabs = 'multiple';
+		} else {
+			if (!this.showTabsGraceTimer.isScheduled()) {
+				this.showTabsGraceTimer.schedule();
+			}
+			desiredShowTabs = 'none';
+		}
+		const updates: Promise<void>[] = [];
+		if (forceBase || desiredShowTabs !== this.lastShowTabs) {
+			this.lastShowTabs = desiredShowTabs;
+			updates.push(this.configuration.updateValue('workbench.editor.showTabs', desiredShowTabs, ConfigurationTarget.MEMORY));
+		}
+		if (forceBase || !this.baseChromeApplied) {
+			this.baseChromeApplied = true;
+			updates.push(
+				this.configuration.updateValue('workbench.editor.editorActionsLocation', 'hidden', ConfigurationTarget.MEMORY),
+				this.configuration.updateValue('git.enabled', false, ConfigurationTarget.MEMORY),
+				this.configuration.updateValue('git.autorefresh', false, ConfigurationTarget.MEMORY),
+				this.configuration.updateValue('files.watcherExclude', { '**': true }, ConfigurationTarget.MEMORY),
+				this.configuration.updateValue('extensions.autoCheckUpdates', false, ConfigurationTarget.MEMORY),
+				this.configuration.updateValue('extensions.autoUpdate', false, ConfigurationTarget.MEMORY),
+			);
+		}
+		if (updates.length > 0) {
+			void Promise.all(updates).catch(() => { });
+		}
+	}
+
+	private isAgentSessionEditor(editor: EditorInput): boolean {
+		if (editor instanceof WebviewInput) {
+			const vt = (editor.viewType || '').toLowerCase();
+			if (vt.includes('preview') || vt.includes('markdown') || vt.includes('diff')) {
+				return false;
+			}
+			if (this.agent === 'claude') {
+				return editor.viewType === CLAUDE_PANEL_VIEW_TYPE;
+			}
+			return !this.agentExtensionId || editor.webview.extension?.id.value.toLowerCase() === this.agentExtensionId;
+		}
+		if (editor.resource?.scheme === 'openai-codex') {
+			return true;
+		}
+		if (editor.typeId === 'workbench.input.adeExtensionWebview') {
+			return true;
+		}
+		return Boolean(nativeSessionResource(editor));
+	}
+
+	private extractModelDoc(model: ITextModel | null | undefined): { readonly content: string; readonly languageId?: string } | undefined {
+		if (!model || model.isDisposed()) {
+			return undefined;
+		}
+		const content = model.getValue();
+		return content.length <= RemoteEmbeddedSessionGuard.MAX_VIRTUAL_DOC_BYTES ? { content, languageId: model.getLanguageId() } : undefined;
+	}
+
+	private async readInlineModel(uri: URI | undefined): Promise<{ readonly content: string; readonly languageId?: string } | undefined> {
+		if (!uri || uri.scheme === 'vscode-remote' || uri.scheme === 'file') {
+			return undefined;
+		}
+		const direct = this.extractModelDoc(this.modelService.getModel(uri));
+		if (direct) {
+			return direct;
+		}
+		try {
+			const ref = await this.textModelService.createModelReference(uri);
+			try {
+				return this.extractModelDoc(ref.object.textEditorModel);
+			} finally {
+				ref.dispose();
+			}
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async readCandidateVirtualDoc(
+		group: IEditorGroup,
+		candidate: EditorInput,
+		res: URI | undefined,
+	): Promise<{ readonly content: string; readonly languageId?: string } | undefined> {
+		const immediate = await this.readInlineModel(res);
+		if (immediate) {
+			return immediate;
+		}
+		if (!candidate.isDisposed()) {
+			try {
+				const resolved = await candidate.resolve();
+				if (resolved && Object.prototype.hasOwnProperty.call(resolved, 'textEditorModel') && isResolvedTextEditorModel(resolved as ITextEditorModel)) {
+					const fromResolved = this.extractModelDoc((resolved as ITextEditorModel).textEditorModel);
+					if (fromResolved) {
+						return fromResolved;
+					}
+				}
+			} catch {
+				// Non-text editors (e.g. custom webviews or binaries) do not resolve to text models.
+			}
+		}
+		const retryDelays = [50, 100, 150, 250, 400, 550];
+		for (const delayMs of retryDelays) {
+			if (candidate.isDisposed() || !group.editors.includes(candidate)) {
+				return undefined;
+			}
+			await new Promise(resolve => mainWindow.setTimeout(resolve, delayMs));
+			if (candidate.isDisposed() || !group.editors.includes(candidate)) {
+				return undefined;
+			}
+			const fromDirect = res ? this.extractModelDoc(this.modelService.getModel(res)) : undefined;
+			if (fromDirect) {
+				return fromDirect;
+			}
+			const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
+			if (isCodeEditor(control)) {
+				const fromControl = this.extractModelDoc(control.getModel());
+				if (fromControl) {
+					return fromControl;
+				}
+			}
+			const fromRef = await this.readInlineModel(res);
+			if (fromRef) {
+				return fromRef;
+			}
+		}
+		return undefined;
+	}
+
+	private async restorePrimaryOnly(openedGroup: IEditorGroup, candidate: EditorInput): Promise<void> {
+		if (!candidate.isDisposed()) {
+			if (candidate.isDirty()) {
+				await candidate.revert(openedGroup.id, { soft: true }).catch(() => { });
+			}
+			for (const g of [...this.groups.groups]) {
+				if (g.editors.includes(candidate)) {
+					await g.closeEditor(candidate, { preserveFocus: true }).catch(() => { });
+				}
+			}
+		}
+		this.failedAttempts.delete(candidate);
+		if (this.primaryAgentEditor && !this.primaryAgentEditor.isDisposed()) {
+			const primaryGroup = this.groups.groups.find(g => g.editors.includes(this.primaryAgentEditor!)) ?? this.groups.activeGroup;
+			if (primaryGroup && primaryGroup.activeEditor !== this.primaryAgentEditor) {
+				await primaryGroup.openEditor(this.primaryAgentEditor, { pinned: true }).catch(() => { });
+			}
+			if (primaryGroup) {
+				this.assignPrimaryEditor(primaryGroup, this.primaryAgentEditor);
+			}
+		}
+		this.hideChrome();
+		this.enforceSingleChrome();
+	}
+
+	private readEditorSelection(group: IEditorGroup, candidate: EditorInput): { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number } | undefined {
+		const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
+		if (!isCodeEditor(control)) {
+			return undefined;
+		}
+		const sel = control.getSelection();
+		if (!sel) {
+			return undefined;
+		}
+		return {
+			startLineNumber: sel.startLineNumber,
+			startColumn: sel.startColumn,
+			endLineNumber: sel.endLineNumber,
+			endColumn: sel.endColumn,
+		};
+	}
+
+	private async handleSecondaryEditor(group: IEditorGroup, candidate: EditorInput): Promise<void> {
+		if (!this.readyForForwarding || candidate === this.primaryAgentEditor || this.inFlightEditors.has(candidate) || candidate.isDisposed()) {
+			return;
+		}
+		// Unforwardable interactive webviews (e.g. Claude's claudePlanPreview, markdown previews)
+		// cannot be proxied as plain text; keep them open with native VS Code tabs visible so the
+		// user can interact and close/switch back cleanly instead of destroying them.
+		if (candidate instanceof WebviewInput && !this.isAgentSessionEditor(candidate)) {
+			this.enforceSingleChrome();
+			return;
+		}
+		const now = Date.now();
+		const prevFailure = this.failedAttempts.get(candidate);
+		const attempts = prevFailure && (now - prevFailure.lastAt < RemoteEmbeddedSessionGuard.FORWARD_ATTEMPT_RESET_MS) ? prevFailure.count : 0;
+		if (attempts >= RemoteEmbeddedSessionGuard.MAX_FORWARD_ATTEMPTS) {
+			this.enforceSingleChrome();
+			return;
+		}
+		this.inFlightEditors.add(candidate);
+		this.enforceSingleChrome();
+		let forwarded = false;
+		let forwardableAttempted = false;
+		try {
+			// 1. Diff / side-by-side / multi-diff editors -> forward to outer Aexus Code
+			if (candidate instanceof DiffEditorInput || candidate instanceof SideBySideEditorInput) {
+				forwardableAttempted = true;
+				const origUri = candidate instanceof DiffEditorInput ? candidate.original.resource : candidate.secondary.resource;
+				const modUri = candidate instanceof DiffEditorInput ? candidate.modified.resource : candidate.primary.resource;
+				const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
+				const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
+				const [originalInline, modifiedInline] = await Promise.all([
+					originalPath ? Promise.resolve(undefined) : this.readInlineModel(origUri),
+					modifiedPath ? Promise.resolve(undefined) : this.readInlineModel(modUri),
+				]);
+				if (originalPath || modifiedPath || originalInline !== undefined || modifiedInline !== undefined) {
+					const data = await this.postToHost({
+						kind: 'diff',
+						originalPath,
+						modifiedPath,
+						originalContent: originalInline?.content,
+						originalLanguageId: originalInline?.languageId,
+						modifiedContent: modifiedInline?.content,
+						modifiedLanguageId: modifiedInline?.languageId,
+						label: candidate.getName().trim() || 'Diff',
+					});
+					if (data?.opened) {
+						forwarded = true;
+						await this.restorePrimaryOnly(group, candidate);
+						return;
+					}
+				}
+				return;
+			}
+			if (candidate.typeId === 'workbench.input.multiDiffEditor') {
+				forwardableAttempted = true;
+				const multiResources = (candidate as EditorInput & { readonly resources?: { readonly get?: () => ReadonlyArray<{ readonly originalUri?: URI; readonly modifiedUri?: URI }> } }).resources?.get?.() ?? [];
+				let openedAny = false;
+				for (const entry of multiResources.slice(0, 8)) {
+					const origUri = entry.originalUri;
+					const modUri = entry.modifiedUri;
+					const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
+					const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
+					if (originalPath || modifiedPath) {
+						const data = await this.postToHost({
+							kind: 'diff',
+							originalPath,
+							modifiedPath,
+							label: (modifiedPath || originalPath).split('/').pop() || candidate.getName().trim() || 'Diff',
+						});
+						if (data?.opened) {
+							openedAny = true;
+						}
+					}
+				}
+				if (openedAny) {
+					forwarded = true;
+					await this.restorePrimaryOnly(group, candidate);
+					return;
+				}
+			}
+
+			// 2. Secondary agent session / fork (Claude Code, Codex, Antigravity, OpenCode, Kilo, Pi, Cline, DSH)
+			if (this.isAgentSessionEditor(candidate)) {
+				const sessionId = this.extractRemoteSessionId(candidate);
+				const data = await this.postToHost({
+					kind: 'session',
+					engine: this.agent,
+					folderPath: this.folder.path,
+					sessionId,
+					label: candidate.getName().trim(),
+					parentId: this.currentInitialId,
+				});
+				if (data?.promoted) {
+					forwarded = true;
+					await this.restorePrimaryOnly(group, candidate);
+					return;
+				}
+				// If the engine created an in-place blank/unmaterialized session with no ID yet,
+				// replace the primary editor in a single group instead of rendering nested tabs/splits,
+				// and clear the stale pre-fork initial ID fallback so sessionMeta never reports the old parent ID.
+				const previousPrimary = this.primaryAgentEditor;
+				this.currentInitialId = sessionId;
+				this.assignPrimaryEditor(group, candidate);
+				forwarded = true;
+				if (previousPrimary && previousPrimary !== candidate && !previousPrimary.isDisposed()) {
+					for (const g of [...this.groups.groups]) {
+						if (g.editors.includes(previousPrimary)) {
+							await g.closeEditor(previousPrimary, { preserveFocus: true }).catch(() => { });
+						}
+					}
+				}
+				this.hideChrome();
+				return;
+			}
+
+			// 3. Regular file / resource links (text, images, markdown previews, custom file editors) -> forward to outer Aexus Code
+			const res = candidate.resource ?? EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY });
+			if (res && (res.scheme === 'vscode-remote' || res.scheme === 'file') && res.path) {
+				forwardableAttempted = true;
+				// Yield briefly so showTextDocument's target line/selection finishes applying.
+				await new Promise(resolve => mainWindow.setTimeout(resolve, 40));
+				const selection = this.readEditorSelection(group, candidate);
+				const data = await this.postToHost({
+					kind: 'file',
+					filePath: res.path,
+					selection,
+					label: candidate.getName().trim(),
+				});
+				if (data?.opened) {
+					forwarded = true;
+					await this.restorePrimaryOnly(group, candidate);
+				}
+				return;
+			}
+
+			// 4. Virtual / read-only / untitled / tool-output text documents (e.g. Claude Code
+			//    "_claude_vscode_fs_readonly:" Bash tool outputs, git virtual docs, untitled outputs) -> forward to outer Aexus Code.
+			const virtualDoc = await this.readCandidateVirtualDoc(group, candidate, res);
+			if (virtualDoc && !candidate.isDisposed()) {
+				forwardableAttempted = true;
+				const selection = this.readEditorSelection(group, candidate);
+				const cleanLabel = candidate.getName().trim() || 'Remote Output';
+				const data = await this.postToHost({
+					kind: 'virtualFile',
+					content: virtualDoc.content,
+					languageId: virtualDoc.languageId,
+					label: cleanLabel,
+					resourceKey: res?.toString() || cleanLabel,
+					selection,
+				});
+				if (data?.opened) {
+					forwarded = true;
+					await this.restorePrimaryOnly(group, candidate);
+				}
+			}
+		} finally {
+			this.inFlightEditors.delete(candidate);
+			if (!forwarded && !candidate.isDisposed() && group.editors.includes(candidate)) {
+				const nextAttempts = attempts + 1;
+				this.failedAttempts.set(candidate, { count: nextAttempts, lastAt: Date.now() });
+				if (forwardableAttempted && nextAttempts < RemoteEmbeddedSessionGuard.MAX_FORWARD_ATTEMPTS) {
+					const retryDelayMs = Math.min(2000, 250 * nextAttempts);
+					mainWindow.setTimeout(() => {
+						if (!this._store.isDisposed && !candidate.isDisposed() && group.editors.includes(candidate)) {
+							void this.handleSecondaryEditor(group, candidate);
+						}
+					}, retryDelayMs);
+				} else if (forwardableAttempted && this.primaryAgentEditor && !this.primaryAgentEditor.isDisposed() && candidate !== this.primaryAgentEditor) {
+					// Forwardable file/diff/virtual-doc failed all attempts: restore primary so it never traps the user.
+					await this.restorePrimaryOnly(group, candidate);
+				}
+				// Unforwardable custom non-text editors (forwardableAttempted === false) stay open with
+				// native VS Code tabs ('multiple') visible via enforceSingleChrome() below.
+			}
+			this.enforceSingleChrome();
+		}
+	}
+
+	private sweepVisibleEditors(): void {
+		this.watchAllGroups();
+		this.pinPrimaryEditorIfPresent();
+		if (this.readyForForwarding) {
+			for (const g of [...this.groups.groups]) {
+				for (const ed of [...g.editors]) {
+					if (!ed.isDisposed() && ed !== this.primaryAgentEditor) {
+						void this.handleSecondaryEditor(g, ed);
+					}
+				}
+			}
+		}
+		this.enforceSingleChrome();
+	}
+
+	private watchGroup(group: IEditorGroup): void {
+		if (this.watchedGroups.has(group.id)) { return; }
+		const store = this._register(new DisposableStore());
+		this.watchedGroups.set(group.id, store);
+		store.add(group.onDidModelChange(e => {
+			if ((e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_ACTIVE) && e.editor) {
+				if (!this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
+					if (this.isAgentSessionEditor(e.editor)) {
+						this.assignPrimaryEditor(group, e.editor);
+					} else {
+						for (const g of this.groups.groups) {
+							const surviving = g.editors.find(ed => !ed.isDisposed() && this.isAgentSessionEditor(ed));
+							if (surviving) {
+								this.assignPrimaryEditor(g, surviving);
+								break;
+							}
+						}
+						if (this.readyForForwarding) {
+							void this.handleSecondaryEditor(group, e.editor);
+						}
+					}
+				} else if (e.editor !== this.primaryAgentEditor) {
+					this.pinPrimaryEditorIfPresent();
+					void this.handleSecondaryEditor(group, e.editor);
+				}
+				this.enforceSingleChrome();
+			} else if (e.kind === GroupModelChangeKind.EDITOR_CLOSE) {
+				this.enforceSingleChrome();
+			}
+		}));
+		store.add(group.onWillDispose(() => {
+			this.watchedGroups.delete(group.id);
+			store.dispose();
+			this.enforceSingleChrome();
+		}));
+		// Handle editors that were already opened synchronously when a group was created.
+		if (this.readyForForwarding) {
+			for (const editor of [...group.editors]) {
+				if (!editor.isDisposed() && editor !== this.primaryAgentEditor) {
+					void this.handleSecondaryEditor(group, editor);
+				}
+			}
+		}
+	}
+}
+
 // The embedded SSH workbench supplies the extension host. Its surrounding
 // editor, title, tab strip and project navigation belong to the desktop.
 if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
@@ -1078,7 +1817,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 	if (agent) {
 		class RemoteConversation extends Disposable implements IWorkbenchContribution {
 			constructor(
-				@IWorkbenchLayoutService layout: IWorkbenchLayoutService,
 				@IWorkspaceContextService context: IWorkspaceContextService,
 				@IInstantiationService instantiation: IInstantiationService,
 				@INotificationService notifications: INotificationService,
@@ -1088,9 +1826,6 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				@IExtensionStorageService storage: IExtensionStorageService,
 				@IHostService host: IHostService,
 				@IEditorGroupsService groups: IEditorGroupsService,
-				@ITextModelService textModelService: ITextModelService,
-				@IModelService modelService: IModelService,
-				@IAdeSessionsService sessions: IAdeSessionsService,
 			) {
 				super();
 				const folder = context.getWorkspace().folders[0]?.uri;
@@ -1102,540 +1837,14 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				mainWindow.document.body.classList.add('ade-remote-embedded-session');
 				const viewId = params.get('aexusViewId');
 				const viewPort = params.get('aexusViewPort');
-				const agentExtensionId = ADE_ENGINE_EXTENSIONS[agent as AdeEngineId]?.toLowerCase();
 				const id = params.get('conversation');
-				let currentInitialId = id || '';
-				const MAX_VIRTUAL_DOC_BYTES = 4 * 1024 * 1024;
-				const MAX_FORWARD_ATTEMPTS = 6;
-				const FORWARD_ATTEMPT_RESET_MS = 15_000;
-				let primaryAgentEditor: EditorInput | undefined;
-				let readyForForwarding = false;
-				let forwardingCount = 0;
-				let baseChromeApplied = false;
-				let lastShowTabs: 'none' | 'multiple' | undefined;
-				const inFlightEditors = new WeakSet<EditorInput>();
-				const failedAttempts = new WeakMap<EditorInput, { count: number; lastAt: number }>();
-				const primaryWatchStore = this._register(new MutableDisposable<DisposableStore>());
-				let lastSentSessionMetaKey = '';
-				let pendingCustomTitle = false;
-
-				const hasSecondaryEditor = (): boolean => {
-					for (const g of groups.groups) {
-						for (const ed of g.editors) {
-							if (!ed.isDisposed() && ed !== primaryAgentEditor) {
-								return true;
-							}
-						}
-					}
-					return false;
-				};
-
-				const extractRemoteSessionId = (editor: EditorInput): string => {
-					if (editor instanceof WebviewInput && editor.agentSessionResource?.path && editor.agentSessionResource.path.length > 1) {
-						return editor.agentSessionResource.path.replace(/^\/+/, '');
-					}
-					const bound = nativeSessionResource(editor);
-					if (bound?.path && bound.path.length > 1) {
-						return bound.path.replace(/^\/+/, '');
-					}
-					const res = editor.resource;
-					if (res?.scheme === 'openai-codex' && res.authority === 'route' && res.path.startsWith('/local/')) {
-						return res.path.slice('/local/'.length);
-					}
-					return '';
-				};
-
-				const postToHost = async (payload: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
-					if (!viewId || !viewPort) { return undefined; }
-					try {
-						// Use text/plain to avoid a CORS preflight round-trip on loopback.
-						const res = await fetch(`http://127.0.0.1:${viewPort}/open-in-host/${viewId}`, {
-							method: 'POST',
-							headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-							body: JSON.stringify(payload),
-						});
-						if (!res.ok) { return undefined; }
-						return await res.json() as Record<string, unknown>;
-					} catch {
-						return undefined;
-					}
-				};
-
-				const sessionMetaScheduler = this._register(new RunOnceScheduler(() => {
-					if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
-						return;
-					}
-					const sessionId = extractRemoteSessionId(primaryAgentEditor) || currentInitialId;
-					const boundRes = nativeSessionResource(primaryAgentEditor)
-						?? (sessionId ? URI.from({ scheme: 'aexus-' + agent, path: '/' + sessionId }) : undefined);
-					const svcTitle = boundRes ? sessions.getSessionTitle?.(boundRes)?.trim() : undefined;
-					const editorTitle = primaryAgentEditor.getName().trim();
-					const label = (svcTitle && !isGenericSessionTitle(svcTitle))
-						? svcTitle
-						: (editorTitle && !isGenericSessionTitle(editorTitle))
-							? editorTitle
-							: '';
-					const custom = pendingCustomTitle;
-					pendingCustomTitle = false;
-					if (!sessionId && !label) {
-						return;
-					}
-					const metaKey = `${sessionId}\0${label}\0${custom ? '1' : '0'}`;
-					if (metaKey === lastSentSessionMetaKey) {
-						return;
-					}
-					lastSentSessionMetaKey = metaKey;
-					void postToHost({
-						kind: 'sessionMeta',
-						engine: agent,
-						folderPath: folder.path,
-						...(sessionId ? { sessionId } : {}),
-						...(label ? { label } : {}),
-						...(custom ? { custom: true } : {}),
-					});
-				}, 150));
-
-				const scheduleSessionMeta = (custom = false) => {
-					if (custom) {
-						pendingCustomTitle = true;
-					}
-					sessionMetaScheduler.schedule();
-				};
-
-				const assignPrimaryEditor = (group: IEditorGroup, editor: EditorInput) => {
-					const changedPrimary = primaryAgentEditor !== editor;
-					primaryAgentEditor = editor;
-					try {
-						group.pinEditor(editor);
-					} catch {
-						// Ignore if editor is not yet attached to group.
-					}
-					if (changedPrimary || !primaryWatchStore.value) {
-						const watch = new DisposableStore();
-						primaryWatchStore.value = watch;
-						watch.add(editor.onDidChangeLabel(() => scheduleSessionMeta(false)));
-						if (sessions.onDidRenameSession) {
-							watch.add(sessions.onDidRenameSession(e => {
-								const curId = extractRemoteSessionId(editor);
-								if (!curId || e.resource.path.replace(/^\/+/, '') === curId) {
-									scheduleSessionMeta(true);
-								}
-							}));
-						}
-						if (sessions.onDidChangeSessionTitle) {
-							watch.add(sessions.onDidChangeSessionTitle(res => {
-								const curId = extractRemoteSessionId(editor);
-								if (!curId || res.path.replace(/^\/+/, '') === curId) {
-									scheduleSessionMeta(false);
-								}
-							}));
-						}
-						if (sessions.onDidChangeSessions) {
-							watch.add(sessions.onDidChangeSessions(() => scheduleSessionMeta(false)));
-						}
-						scheduleSessionMeta(false);
-					}
-				};
-
-				// Keep embedded agent tabs lightweight and chromeless when only the primary agent
-				// conversation is open, but NEVER trap the user: if any unforwardable or failed
-				// secondary editor remains open, automatically reveal the compact 28px sub-tab bar
-				// so the user can always switch back to the conversation or close the secondary tab.
-				const enforceSingleChrome = (forceBase = false) => {
-					const desiredShowTabs: 'none' | 'multiple' = (forwardingCount === 0 && hasSecondaryEditor()) ? 'multiple' : 'none';
-					const updates: Promise<void>[] = [];
-					if (forceBase || desiredShowTabs !== lastShowTabs) {
-						lastShowTabs = desiredShowTabs;
-						updates.push(configuration.updateValue('workbench.editor.showTabs', desiredShowTabs, ConfigurationTarget.MEMORY));
-					}
-					if (forceBase || !baseChromeApplied) {
-						baseChromeApplied = true;
-						updates.push(
-							configuration.updateValue('workbench.editor.editorActionsLocation', 'hidden', ConfigurationTarget.MEMORY),
-							configuration.updateValue('git.enabled', false, ConfigurationTarget.MEMORY),
-							configuration.updateValue('git.autorefresh', false, ConfigurationTarget.MEMORY),
-							configuration.updateValue('files.watcherExclude', { '**': true }, ConfigurationTarget.MEMORY),
-							configuration.updateValue('extensions.autoCheckUpdates', false, ConfigurationTarget.MEMORY),
-							configuration.updateValue('extensions.autoUpdate', false, ConfigurationTarget.MEMORY),
-						);
-					}
-					if (updates.length > 0) {
-						void Promise.all(updates).catch(() => { });
-					}
-				};
-				enforceSingleChrome(true);
-				const hideChrome = () => {
-					for (const part of [Parts.PANEL_PART, Parts.SIDEBAR_PART, Parts.AUXILIARYBAR_PART, Parts.ACTIVITYBAR_PART] as const) {
-						try {
-							if (layout.isVisible(part)) {
-								layout.setPartHidden(true, part);
-							}
-						} catch {
-							// workbenchGrid is not constructed yet during BlockRestore; re-applied in whenRestored/open.
-						}
-					}
-				};
-				void layout.whenRestored.then(() => {
-					hideChrome();
-					enforceSingleChrome(true);
-				});
-				if (layout.onDidChangePartVisibility) {
-					this._register(layout.onDidChangePartVisibility(e => {
-						if (e.visible && (e.partId === Parts.PANEL_PART || e.partId === Parts.SIDEBAR_PART || e.partId === Parts.AUXILIARYBAR_PART || e.partId === Parts.ACTIVITYBAR_PART)) {
-							hideChrome();
-						}
-					}));
-				}
-
-				const isAgentSessionEditor = (editor: EditorInput): boolean => {
-					if (editor instanceof WebviewInput) {
-						const vt = (editor.viewType || '').toLowerCase();
-						if (vt.includes('preview') || vt.includes('markdown') || vt.includes('diff')) {
-							return false;
-						}
-						if (agent === 'claude') {
-							return editor.viewType === CLAUDE_PANEL_VIEW_TYPE;
-						}
-						return !agentExtensionId || editor.webview.extension?.id.value.toLowerCase() === agentExtensionId;
-					}
-					if (editor.resource?.scheme === 'openai-codex') {
-						return true;
-					}
-					if (editor.typeId === 'workbench.input.adeExtensionWebview') {
-						return true;
-					}
-					return Boolean(nativeSessionResource(editor));
-				};
-
-				const extractModelDoc = (model: ITextModel | null | undefined): { readonly content: string; readonly languageId?: string } | undefined => {
-					if (!model || model.isDisposed()) {
-						return undefined;
-					}
-					const content = model.getValue();
-					return content.length <= MAX_VIRTUAL_DOC_BYTES ? { content, languageId: model.getLanguageId() } : undefined;
-				};
-
-				const readInlineModel = async (uri: URI | undefined): Promise<{ readonly content: string; readonly languageId?: string } | undefined> => {
-					if (!uri || uri.scheme === 'vscode-remote' || uri.scheme === 'file') {
-						return undefined;
-					}
-					const direct = extractModelDoc(modelService.getModel(uri));
-					if (direct) {
-						return direct;
-					}
-					try {
-						const ref = await textModelService.createModelReference(uri);
-						try {
-							return extractModelDoc(ref.object.textEditorModel);
-						} finally {
-							ref.dispose();
-						}
-					} catch {
-						return undefined;
-					}
-				};
-
-				const readCandidateVirtualDoc = async (
-					group: IEditorGroup,
-					candidate: EditorInput,
-					res: URI | undefined,
-				): Promise<{ readonly content: string; readonly languageId?: string } | undefined> => {
-					const immediate = await readInlineModel(res);
-					if (immediate) {
-						return immediate;
-					}
-					if (!candidate.isDisposed()) {
-						try {
-							const resolved = await candidate.resolve();
-							if (resolved && Object.prototype.hasOwnProperty.call(resolved, 'textEditorModel') && isResolvedTextEditorModel(resolved as ITextEditorModel)) {
-								const fromResolved = extractModelDoc((resolved as ITextEditorModel).textEditorModel);
-								if (fromResolved) {
-									return fromResolved;
-								}
-							}
-						} catch {
-							// Non-text editors (e.g. custom webviews or binaries) do not resolve to text models.
-						}
-					}
-					const retryDelays = [50, 100, 150, 250, 400, 550];
-					for (const delayMs of retryDelays) {
-						if (candidate.isDisposed()) {
-							return undefined;
-						}
-						await new Promise(resolve => mainWindow.setTimeout(resolve, delayMs));
-						if (candidate.isDisposed()) {
-							return undefined;
-						}
-						const fromDirect = res ? extractModelDoc(modelService.getModel(res)) : undefined;
-						if (fromDirect) {
-							return fromDirect;
-						}
-						const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
-						if (isCodeEditor(control)) {
-							const fromControl = extractModelDoc(control.getModel());
-							if (fromControl) {
-								return fromControl;
-							}
-						}
-						const fromRef = await readInlineModel(res);
-						if (fromRef) {
-							return fromRef;
-						}
-					}
-					return undefined;
-				};
-
-				const restorePrimaryOnly = async (openedGroup: IEditorGroup, candidate: EditorInput) => {
-					if (!candidate.isDisposed()) {
-						if (candidate.isDirty()) {
-							await candidate.revert(openedGroup.id, { soft: true }).catch(() => { });
-						}
-						for (const g of [...groups.groups]) {
-							if (g.editors.includes(candidate)) {
-								await g.closeEditor(candidate, { preserveFocus: true }).catch(() => { });
-							}
-						}
-					}
-					failedAttempts.delete(candidate);
-					if (primaryAgentEditor && !primaryAgentEditor.isDisposed()) {
-						const primaryGroup = groups.groups.find(g => g.editors.includes(primaryAgentEditor!)) ?? groups.activeGroup;
-						if (primaryGroup.activeEditor !== primaryAgentEditor) {
-							await primaryGroup.openEditor(primaryAgentEditor, { pinned: true }).catch(() => { });
-						}
-						assignPrimaryEditor(primaryGroup, primaryAgentEditor);
-					}
-					hideChrome();
-					enforceSingleChrome();
-				};
-
-				const readEditorSelection = (group: IEditorGroup, candidate: EditorInput): { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number } | undefined => {
-					const control = group.activeEditor === candidate ? group.activeEditorPane?.getControl() : undefined;
-					if (!isCodeEditor(control)) {
-						return undefined;
-					}
-					const sel = control.getSelection();
-					if (!sel) {
-						return undefined;
-					}
-					return {
-						startLineNumber: sel.startLineNumber,
-						startColumn: sel.startColumn,
-						endLineNumber: sel.endLineNumber,
-						endColumn: sel.endColumn,
-					};
-				};
-
-				const handleSecondaryEditor = async (group: IEditorGroup, candidate: EditorInput) => {
-					if (!readyForForwarding || candidate === primaryAgentEditor || inFlightEditors.has(candidate) || candidate.isDisposed()) {
-						return;
-					}
-					const now = Date.now();
-					const prevFailure = failedAttempts.get(candidate);
-					const attempts = prevFailure && (now - prevFailure.lastAt < FORWARD_ATTEMPT_RESET_MS) ? prevFailure.count : 0;
-					if (attempts >= MAX_FORWARD_ATTEMPTS) {
-						enforceSingleChrome();
-						return;
-					}
-					inFlightEditors.add(candidate);
-					forwardingCount++;
-					let forwarded = false;
-					try {
-						// 1. Diff / side-by-side / multi-diff editors -> forward to outer Aexus Code
-						if (candidate instanceof DiffEditorInput || candidate instanceof SideBySideEditorInput) {
-							const origUri = candidate instanceof DiffEditorInput ? candidate.original.resource : candidate.secondary.resource;
-							const modUri = candidate instanceof DiffEditorInput ? candidate.modified.resource : candidate.primary.resource;
-							const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
-							const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
-							const [originalInline, modifiedInline] = await Promise.all([
-								originalPath ? Promise.resolve(undefined) : readInlineModel(origUri),
-								modifiedPath ? Promise.resolve(undefined) : readInlineModel(modUri),
-							]);
-							if (originalPath || modifiedPath || originalInline !== undefined || modifiedInline !== undefined) {
-								const data = await postToHost({
-									kind: 'diff',
-									originalPath,
-									modifiedPath,
-									originalContent: originalInline?.content,
-									originalLanguageId: originalInline?.languageId,
-									modifiedContent: modifiedInline?.content,
-									modifiedLanguageId: modifiedInline?.languageId,
-									label: candidate.getName().trim() || 'Diff',
-								});
-								if (data?.opened) {
-									forwarded = true;
-									await restorePrimaryOnly(group, candidate);
-									return;
-								}
-							}
-							return;
-						}
-						if (candidate.typeId === 'workbench.input.multiDiffEditor') {
-							const multiResources = (candidate as EditorInput & { readonly resources?: { readonly get?: () => ReadonlyArray<{ readonly originalUri?: URI; readonly modifiedUri?: URI }> } }).resources?.get?.() ?? [];
-							let openedAny = false;
-							for (const entry of multiResources.slice(0, 8)) {
-								const origUri = entry.originalUri;
-								const modUri = entry.modifiedUri;
-								const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
-								const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
-								if (originalPath || modifiedPath) {
-									const data = await postToHost({
-										kind: 'diff',
-										originalPath,
-										modifiedPath,
-										label: (modifiedPath || originalPath).split('/').pop() || candidate.getName().trim() || 'Diff',
-									});
-									if (data?.opened) {
-										openedAny = true;
-									}
-								}
-							}
-							if (openedAny) {
-								forwarded = true;
-								await restorePrimaryOnly(group, candidate);
-								return;
-							}
-						}
-
-						// 2. Secondary agent session / fork (Claude Code, Codex, Antigravity, OpenCode, Kilo, Pi, Cline, DSH)
-						if (isAgentSessionEditor(candidate)) {
-							const sessionId = extractRemoteSessionId(candidate);
-							const data = await postToHost({
-								kind: 'session',
-								engine: agent,
-								folderPath: folder.path,
-								sessionId,
-								label: candidate.getName().trim(),
-								parentId: currentInitialId,
-							});
-							if (data?.promoted) {
-								forwarded = true;
-								await restorePrimaryOnly(group, candidate);
-								return;
-							}
-							// If the engine created an in-place blank/unmaterialized session with no ID yet,
-							// replace the primary editor in a single group instead of rendering nested tabs/splits,
-							// and clear the stale pre-fork initial ID fallback so sessionMeta never reports the old parent ID.
-							const previousPrimary = primaryAgentEditor;
-							currentInitialId = sessionId;
-							assignPrimaryEditor(group, candidate);
-							forwarded = true;
-							if (previousPrimary && previousPrimary !== candidate && !previousPrimary.isDisposed()) {
-								for (const g of [...groups.groups]) {
-									if (g.editors.includes(previousPrimary)) {
-										await g.closeEditor(previousPrimary, { preserveFocus: true }).catch(() => { });
-									}
-								}
-							}
-							hideChrome();
-							return;
-						}
-
-						// 3. Regular file / resource links (text, images, markdown previews, custom file editors) -> forward to outer Aexus Code
-						const res = candidate.resource ?? EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY });
-						if (res && (res.scheme === 'vscode-remote' || res.scheme === 'file') && res.path) {
-							// Yield briefly so showTextDocument's target line/selection finishes applying.
-							await new Promise(resolve => mainWindow.setTimeout(resolve, 40));
-							const selection = readEditorSelection(group, candidate);
-							const data = await postToHost({
-								kind: 'file',
-								filePath: res.path,
-								selection,
-								label: candidate.getName().trim(),
-							});
-							if (data?.opened) {
-								forwarded = true;
-								await restorePrimaryOnly(group, candidate);
-							}
-							return;
-						}
-
-						// 4. Virtual / read-only / untitled / tool-output text documents (e.g. Claude Code
-						//    "_claude_vscode_fs_readonly:" Bash tool outputs, git virtual docs, untitled outputs) -> forward to outer Aexus Code.
-						const virtualDoc = await readCandidateVirtualDoc(group, candidate, res);
-						if (virtualDoc && !candidate.isDisposed()) {
-							const selection = readEditorSelection(group, candidate);
-							const cleanLabel = candidate.getName().trim() || 'Remote Output';
-							const data = await postToHost({
-								kind: 'virtualFile',
-								content: virtualDoc.content,
-								languageId: virtualDoc.languageId,
-								label: cleanLabel,
-								resourceKey: res?.toString() || cleanLabel,
-								selection,
-							});
-							if (data?.opened) {
-								forwarded = true;
-								await restorePrimaryOnly(group, candidate);
-							}
-						}
-					} finally {
-						inFlightEditors.delete(candidate);
-						forwardingCount = Math.max(0, forwardingCount - 1);
-						if (!forwarded && !candidate.isDisposed()) {
-							const nextAttempts = attempts + 1;
-							failedAttempts.set(candidate, { count: nextAttempts, lastAt: Date.now() });
-							if (nextAttempts < MAX_FORWARD_ATTEMPTS) {
-								const retryDelayMs = Math.min(2000, 250 * nextAttempts);
-								mainWindow.setTimeout(() => {
-									if (!this._store.isDisposed && !candidate.isDisposed() && group.editors.includes(candidate)) {
-										void handleSecondaryEditor(group, candidate);
-									}
-								}, retryDelayMs);
-							} else if (primaryAgentEditor && !primaryAgentEditor.isDisposed() && candidate !== primaryAgentEditor) {
-								await restorePrimaryOnly(group, candidate);
-							}
-						}
-						enforceSingleChrome();
-					}
-				};
-
-				const watchedGroups = new Map<number, DisposableStore>();
-				const watchGroup = (group: IEditorGroup) => {
-					if (watchedGroups.has(group.id)) { return; }
-					const store = this._register(new DisposableStore());
-					watchedGroups.set(group.id, store);
-					store.add(group.onDidModelChange(e => {
-						if ((e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_ACTIVE) && e.editor) {
-							if (!primaryAgentEditor || primaryAgentEditor.isDisposed()) {
-								if (isAgentSessionEditor(e.editor)) {
-									assignPrimaryEditor(group, e.editor);
-								} else {
-									for (const g of groups.groups) {
-										const surviving = g.editors.find(ed => !ed.isDisposed() && isAgentSessionEditor(ed));
-										if (surviving) {
-											assignPrimaryEditor(g, surviving);
-											break;
-										}
-									}
-									if (readyForForwarding) {
-										void handleSecondaryEditor(group, e.editor);
-									}
-								}
-							} else if (e.editor !== primaryAgentEditor) {
-								void handleSecondaryEditor(group, e.editor);
-							}
-							enforceSingleChrome();
-						} else if (e.kind === GroupModelChangeKind.EDITOR_CLOSE) {
-							enforceSingleChrome();
-						}
-					}));
-					store.add(group.onWillDispose(() => {
-						watchedGroups.delete(group.id);
-						store.dispose();
-						enforceSingleChrome();
-					}));
-					// Handle editors that were already opened synchronously when a split group was created.
-					if (readyForForwarding) {
-						for (const editor of [...group.editors]) {
-							if (editor !== primaryAgentEditor) {
-								void handleSecondaryEditor(group, editor);
-							}
-						}
-					}
-				};
-				for (const group of groups.groups) { watchGroup(group); }
-				this._register(groups.onDidAddGroup(group => { watchGroup(group); enforceSingleChrome(); }));
-				this._register(groups.onDidRemoveGroup(() => enforceSingleChrome()));
+				const guard = this._register(instantiation.createInstance(RemoteEmbeddedSessionGuard, {
+					agent: agent!,
+					folder,
+					viewId,
+					viewPort,
+					initialConversationId: id,
+				}));
 				// A failed Google check is cached by the remote plugin process.
 				// Reload only this embedded workbench, once per tab and only on startup.
 				const retryKey = 'aexus.antigravity.startupRetry';
@@ -1666,6 +1875,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				let initializedEditors = false;
 				const open = async () => {
 					try {
+						guard.watchAllGroups();
 						if (!initializedEditors) {
 							initializedEditors = true;
 							// Persistent BrowserViewStorageScope.Workspace shares IndexedDB across tabs on
@@ -1704,31 +1914,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 						if (!await openNativeEditor(instantiation, agent!, folder, target)) {
 							throw new Error(localize('ade.remoteEngineUnavailable', "This remote session provider is unavailable."));
 						}
-						const activeEditor = groups.activeGroup.activeEditor;
-						const primaryCandidate = (activeEditor && isAgentSessionEditor(activeEditor))
-							? { group: groups.activeGroup, editor: activeEditor }
-							: (() => {
-								for (const g of groups.groups) {
-									const found = g.editors.find(ed => !ed.isDisposed() && isAgentSessionEditor(ed));
-									if (found) {
-										return { group: g, editor: found };
-									}
-								}
-								return activeEditor ? { group: groups.activeGroup, editor: activeEditor } : undefined;
-							})();
-						if (primaryCandidate) {
-							assignPrimaryEditor(primaryCandidate.group, primaryCandidate.editor);
-						}
-						readyForForwarding = true;
-						for (const g of [...groups.groups]) {
-							for (const ed of [...g.editors]) {
-								if (ed !== primaryAgentEditor && !ed.isDisposed()) {
-									void handleSecondaryEditor(g, ed);
-								}
-							}
-						}
-						hideChrome();
-						enforceSingleChrome();
+						guard.markReady();
 					} catch (error) {
 						notifications.prompt(Severity.Error, error instanceof Error ? error.message : String(error), [
 							{ label: localize('ade.remoteRetry', "Retry"), run: open }
