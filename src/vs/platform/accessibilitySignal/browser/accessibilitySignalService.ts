@@ -18,6 +18,7 @@ import { observableConfigValue } from '../../observable/common/platformObservabl
 import { ITelemetryService } from '../../telemetry/common/telemetry.js';
 
 export const IAccessibilitySignalService = createDecorator<IAccessibilitySignalService>('accessibilitySignalService');
+const AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY = 'aexus.ade.muteAllAudio';
 
 export interface IAccessibilitySignalService {
 	readonly _serviceBrand: undefined;
@@ -89,6 +90,8 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 		);
 		this.sentTelemetry = new Set<string>();
 		this.playingSounds = new Set<Sound>();
+		this._globallyAudioMuted = observableConfigValue<boolean | undefined>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY, undefined, this.configurationService);
+		this._signalVolume = observableConfigValue<number | undefined>('accessibility.signalOptions.volume', undefined, this.configurationService);
 		this._signalConfigValue = new CachedFunction((signal: AccessibilitySignal) => observableConfigValue<{
 			sound: EnabledState;
 			announcement: EnabledState;
@@ -101,7 +104,10 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 					const setting = this._signalConfigValue.get(arg.signal).read(reader);
 
 					if (arg.modality === 'sound' || arg.modality === undefined) {
-						if (arg.signal.managesOwnEnablement || checkEnabledState(setting.sound, () => this.screenReaderAttached.read(reader), arg.userGesture)) {
+						const muted = this._globallyAudioMuted.read(reader) !== false;
+						const rawVolume = this._signalVolume.read(reader);
+						const volume = typeof rawVolume === 'number' ? Math.max(Math.min(rawVolume, 100), 0) : 50;
+						if (!muted && volume > 0 && (arg.signal.managesOwnEnablement || checkEnabledState(setting.sound, () => this.screenReaderAttached.read(reader), arg.userGesture))) {
 							return true;
 						}
 					}
@@ -155,7 +161,7 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 		const isScreenReaderOptimized = this.accessibilityService.isScreenReaderOptimized();
 		const key = signal.name + (source ? `::${source}` : '') + (isScreenReaderOptimized ? '{screenReaderOptimized}' : '');
 		// Only send once per user session
-		if (this.sentTelemetry.has(key) || this.getVolumeInPercent() === 0) {
+		if (this.sentTelemetry.has(key) || this.isGloballyAudioMuted() || this.getVolumeInPercent() === 0) {
 			return;
 		}
 		this.sentTelemetry.add(key);
@@ -179,6 +185,10 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 		});
 	}
 
+	private isGloballyAudioMuted(): boolean {
+		return this.configurationService.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) !== false;
+	}
+
 	private getVolumeInPercent(): number {
 		const volume = this.configurationService.getValue<number>('accessibility.signalOptions.volume');
 		if (typeof volume !== 'number') {
@@ -191,6 +201,9 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 	private readonly playingSounds;
 
 	public async playSound(sound: Sound, allowManyInParallel = false): Promise<void> {
+		if (this.isGloballyAudioMuted() || this.getVolumeInPercent() === 0) {
+			return;
+		}
 		if (!allowManyInParallel && this.playingSounds.has(sound)) {
 			return;
 		}
@@ -234,6 +247,8 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 		return toDisposable(() => playing = false);
 	}
 
+	private readonly _globallyAudioMuted;
+	private readonly _signalVolume;
 	private readonly _signalConfigValue;
 
 	private readonly _signalEnabledState;
@@ -246,6 +261,9 @@ export class AccessibilitySignalService extends Disposable implements IAccessibi
 	}
 
 	public isSoundEnabled(signal: AccessibilitySignal, userGesture?: boolean): boolean {
+		if (this.isGloballyAudioMuted() || this.getVolumeInPercent() === 0) {
+			return false;
+		}
 		return this._signalEnabledState.get({ signal, userGesture: !!userGesture, modality: 'sound' }).get();
 	}
 

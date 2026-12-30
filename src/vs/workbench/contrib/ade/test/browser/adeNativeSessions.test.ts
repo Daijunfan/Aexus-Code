@@ -16,12 +16,18 @@ import { IExtensionService } from '../../../../services/extensions/common/extens
 import { INotebookDocumentService } from '../../../../services/notebook/common/notebookDocumentService.js';
 import { IWorkspaceEditingService } from '../../../../services/workspaces/common/workspaceEditing.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
+import { tryHandleExistingCodexOpen, tryHandleExistingCodexOpenWith } from '../../../../browser/parts/editor/editorCommands.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService } from '../../../chat/common/chatService/chatService.js';
 import { IChatSessionItemsDelta, IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
+import { CustomEditorInput } from '../../../customEditor/browser/customEditorInput.js';
+import { ICustomEditorService } from '../../../customEditor/common/customEditor.js';
+import { IOverlayWebview } from '../../../webview/browser/webview.js';
+import { OverlayWebview } from '../../../webview/browser/overlayWebview.js';
 import { isModeSpecificEditor } from '../../../workbenchMode/browser/workbenchMode.contribution.js';
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
-import { clearRemoteNativeUnsupportedForTest, codexEditorResource, isRemoteNativeUnsupported, markExplicitBuiltInChatFallback, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, openNativeEditor, openRemoteConversation } from '../../browser/adeNativeEditor.js';
+import { clearRemoteNativeUnsupportedForTest, codexEditorResource, isRemoteNativeUnsupported, markCodexWebviewReady, markExplicitBuiltInChatFallback, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, navigateCodexEditorToConversation, openNativeEditor, openRemoteConversation, resetCodexWebviewReady, sanitizeCodexConversationId } from '../../browser/adeNativeEditor.js';
+import { buildOmniJumpItems } from '../../browser/adeOmniJump.js';
 import { piSessionMatches } from '../../browser/adePiEditor.js';
 import { switchAgentProject } from '../../browser/adeProjectManagement.js';
 import { AdeExtensionWebviewEditorInput, AdeExtensionWebviewEditorSerializer } from '../../browser/adeSessionEditor.js';
@@ -621,12 +627,16 @@ suite('Native session tabs', () => {
 		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
 
 		const openedResources: string[] = [];
+		const openedInput = store.add(new class extends EditorInput {
+			readonly resource = codexEditorResource(id);
+			override get typeId() { return 'test.codexOpened'; }
+		}());
 		inst.stub(IEditorService, {
 			openEditor: (async (input: { resource?: URI }) => {
 				if (input.resource) {
 					openedResources.push(input.resource.toString());
 				}
-				return undefined;
+				return { input: openedInput };
 			}) as unknown as IEditorService['openEditor'],
 		});
 
@@ -641,5 +651,1288 @@ suite('Native session tabs', () => {
 
 		// Cleanly resolve background prepare promise after editor already opened.
 		resolvePrepare();
+	});
+
+	test('sanitizeCodexConversationId and navigateCodexEditorToConversation reject unsafe IDs, wrong viewTypes, and disposed editors', () => {
+		assert.strictEqual(sanitizeCodexConversationId('01a2c1f0-5a72-7000-8000-000000000001'), '01a2c1f0-5a72-7000-8000-000000000001');
+		assert.strictEqual(sanitizeCodexConversationId(URI.parse('aexus-codex:/thread-42')), 'thread-42');
+		assert.strictEqual(sanitizeCodexConversationId('../escape'), undefined);
+		assert.strictEqual(sanitizeCodexConversationId('foo/bar'), undefined);
+		assert.strictEqual(sanitizeCodexConversationId('foo?x=1'), undefined);
+		assert.strictEqual(sanitizeCodexConversationId('foo#frag'), undefined);
+		assert.strictEqual(sanitizeCodexConversationId('..'), undefined);
+		assert.strictEqual(sanitizeCodexConversationId(''), undefined);
+		assert.strictEqual(sanitizeCodexConversationId(URI.parse('aexus-claude:/thread-42')), undefined);
+
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const posted: unknown[] = [];
+		const mockWebview = {
+			postMessage: async (msg: unknown) => { posted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview;
+
+		const wrongViewType = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource('thread-42'),
+			viewType: 'other.customEditor',
+			preferredName: 'Other',
+			webviewTitle: 'Other',
+			iconPath: undefined,
+		}, mockWebview, {}));
+		assert.strictEqual(navigateCodexEditorToConversation(wrongViewType, 'thread-42'), false);
+		assert.deepStrictEqual(posted, []);
+
+		const codexInput = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource('thread-42'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Codex',
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, mockWebview, {}));
+		assert.strictEqual(navigateCodexEditorToConversation(codexInput, '../bad'), false);
+		assert.strictEqual(navigateCodexEditorToConversation(codexInput, 'thread-42'), true);
+		assert.deepStrictEqual(posted, [{ type: 'navigate-to-route', path: '/local/thread-42' }]);
+
+		codexInput.dispose();
+		assert.strictEqual(navigateCodexEditorToConversation(codexInput, 'thread-42'), false);
+		assert.strictEqual(posted.length, 1);
+	});
+
+	test('openNativeEditor and openAgentSessionInEditor post navigate-to-route when revealing or borrowing Codex tabs', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const folder = URI.file('/qa/codex-nav');
+		const currentId = '01a2c1f0-5a72-7000-8000-000000000011';
+		const hiddenId = '01a2c1f0-5a72-7000-8000-000000000022';
+		const currentResource = URI.from({ scheme: 'aexus-codex', path: '/' + currentId });
+		const hiddenResource = URI.from({ scheme: 'aexus-codex', path: '/' + hiddenId });
+
+		const currentPosted: unknown[] = [];
+		const hiddenPosted: unknown[] = [];
+		const makeCodexInput = (id: string, sink: unknown[]) => store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(id),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Codex',
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { sink.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+
+		const currentTab = makeCodexInput(currentId, currentPosted);
+		const hiddenTab = makeCodexInput(hiddenId, hiddenPosted);
+
+		const makeGroup = (id: number, pageHidden: boolean, initial: EditorInput[]) => {
+			const editors = [...initial];
+			let active: EditorInput | undefined = editors[0];
+			const group: Partial<IEditorGroup> & { pageHidden: boolean; editors: EditorInput[]; activeEditor: EditorInput | undefined } = {
+				id,
+				pageHidden,
+				editors,
+				get activeEditor() { return active; },
+				set activeEditor(v) { active = v; },
+				getIndexOfEditor: (e: EditorInput) => editors.indexOf(e),
+				openEditor: async (e: EditorInput, opts?: { index?: number; inactive?: boolean }) => {
+					if (!editors.includes(e)) {
+						const idx = typeof opts?.index === 'number' ? opts.index : editors.length;
+						editors.splice(idx, 0, e);
+					}
+					if (!opts?.inactive) { active = e; }
+					return undefined;
+				},
+				moveEditor: (e: EditorInput, target: IEditorGroup, opts?: { index?: number }) => {
+					const idx = editors.indexOf(e);
+					if (idx >= 0) { editors.splice(idx, 1); }
+					const targetArr = target as unknown as { editors: EditorInput[]; activeEditor: EditorInput | undefined };
+					const tIdx = typeof opts?.index === 'number' ? opts.index : targetArr.editors.length;
+					targetArr.editors.splice(tIdx, 0, e);
+					targetArr.activeEditor = e;
+					return true;
+				},
+			};
+			return group;
+		};
+
+		const currentGroup = makeGroup(1, false, [currentTab]);
+		const hiddenGroup = makeGroup(2, true, [hiddenTab]);
+
+		inst.stub(ICommandService, {
+			executeCommand: async () => undefined,
+		});
+		inst.stub(IExtensionService, {
+			getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+			activateById: async () => undefined,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidRenameSession: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			getSessionTitle: () => 'Codex Thread',
+			openNativeEditor: async () => false,
+		});
+		inst.stub(IEditorGroupsService, {
+			groups: [currentGroup as unknown as IEditorGroup, hiddenGroup as unknown as IEditorGroup],
+			activeGroup: currentGroup as unknown as IEditorGroup,
+		});
+		const editorServiceStub = {
+			editors: [currentTab, hiddenTab],
+			openEditor: async () => undefined,
+		} as unknown as IEditorService;
+		inst.stub(IEditorService, editorServiceStub);
+
+		// 1. openNativeEditor on already-open current-page Codex tab posts navigate-to-route.
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: currentResource, nativeId: currentId }), true);
+		assert.deepStrictEqual(currentPosted, [{ type: 'navigate-to-route', path: `/local/${currentId}` }]);
+
+		// 2. openAgentSessionInEditor (Right Sidebar / OmniJump path, even without nativeId) posts navigate-to-route.
+		await openAgentSessionInEditor(inst, editorServiceStub, { resource: currentResource, label: 'Current Codex' }, inst.invokeFunction(a => a.get(IAdeSessionsService)));
+		assert.strictEqual(currentPosted.length, 2);
+		assert.deepStrictEqual(currentPosted[1], { type: 'navigate-to-route', path: `/local/${currentId}` });
+
+		// 3. Unmaterialized session click does NOT navigate to a placeholder ID.
+		await openAgentSessionInEditor(inst, editorServiceStub, { resource: currentResource, label: 'Draft', unmaterialized: true }, inst.invokeFunction(a => a.get(IAdeSessionsService)));
+		assert.strictEqual(currentPosted.length, 2);
+
+		// 4. openAgentSessionInEditor borrowing a hidden-page Codex tab posts navigate-to-route.
+		await openAgentSessionInEditor(inst, editorServiceStub, { resource: hiddenResource, label: 'Hidden Codex', projectUri: folder, engineId: 'aexus-codex', nativeId: hiddenId }, inst.invokeFunction(a => a.get(IAdeSessionsService)));
+		assert.strictEqual(currentGroup.editors.includes(hiddenTab), true);
+		assert.deepStrictEqual(hiddenPosted, [{ type: 'navigate-to-route', path: `/local/${hiddenId}` }]);
+		for (const ed of hiddenGroup.editors) {
+			if (ed instanceof AdePageTab) {
+				store.add(ed);
+			}
+		}
+
+		// 5. openNativeEditor borrowing a hidden-page Codex tab also posts navigate-to-route.
+		const hiddenId2 = '01a2c1f0-5a72-7000-8000-000000000033';
+		const hiddenResource2 = URI.from({ scheme: 'aexus-codex', path: '/' + hiddenId2 });
+		const hiddenPosted2: unknown[] = [];
+		const hiddenTab2 = makeCodexInput(hiddenId2, hiddenPosted2);
+		hiddenGroup.editors.push(hiddenTab2);
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: hiddenResource2, nativeId: hiddenId2 }), true);
+		assert.strictEqual(currentGroup.editors.includes(hiddenTab2), true);
+		assert.deepStrictEqual(hiddenPosted2, [{ type: 'navigate-to-route', path: `/local/${hiddenId2}` }]);
+		for (const ed of hiddenGroup.editors) {
+			if (ed instanceof AdePageTab) {
+				store.add(ed);
+			}
+		}
+	});
+
+	test('vscode.open and vscode.openWith post navigate-to-route when revealing or borrowing existing Codex editors', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+
+		const activeId = '01a2c1f0-5a72-7000-8000-0000000000aa';
+		const boundId = '01a2c1f0-5a72-7000-8000-0000000000bb';
+		const hiddenId = '01a2c1f0-5a72-7000-8000-0000000000cc';
+
+		const activePosted: unknown[] = [];
+		const boundPosted: unknown[] = [];
+		const hiddenPosted: unknown[] = [];
+
+		const activeTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(activeId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Active Codex',
+			webviewTitle: 'Active Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { activePosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+
+		const boundNewTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#99999999-aaaa-bbbb-cccc-dddddddddddd'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Bound Codex',
+			webviewTitle: 'Bound Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { boundPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		boundNewTab.agentSessionResource = URI.from({ scheme: 'aexus-codex', path: '/' + boundId });
+
+		const hiddenTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(hiddenId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Hidden Codex',
+			webviewTitle: 'Hidden Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { hiddenPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+
+		const openedInVisible: EditorInput[] = [];
+		const movedEditors: EditorInput[] = [];
+		const visibleGroup = {
+			id: 1,
+			pageHidden: false,
+			editors: [activeTab, boundNewTab] as EditorInput[],
+			activeEditor: activeTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => visibleGroup.editors.indexOf(e),
+			openEditor: async (e: EditorInput) => {
+				openedInVisible.push(e);
+				visibleGroup.activeEditor = e;
+				return undefined;
+			},
+		};
+		const hiddenGroup = {
+			id: 2,
+			pageHidden: true,
+			editors: [hiddenTab] as EditorInput[],
+			activeEditor: hiddenTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => hiddenGroup.editors.indexOf(e),
+			moveEditor: (e: EditorInput, target: IEditorGroup) => {
+				movedEditors.push(e);
+				const idx = hiddenGroup.editors.indexOf(e);
+				if (idx >= 0) { hiddenGroup.editors.splice(idx, 1); }
+				const tgt = target as unknown as typeof visibleGroup;
+				tgt.editors.push(e);
+				tgt.activeEditor = e;
+				return true;
+			},
+		};
+
+		const borrowCalls: URI[] = [];
+		let borrowSucceeds = true;
+		const groupsServiceStub = {
+			groups: [visibleGroup as unknown as IEditorGroup, hiddenGroup as unknown as IEditorGroup],
+			activeGroup: visibleGroup as unknown as IEditorGroup,
+		} as unknown as IEditorGroupsService;
+		const editorServiceStub = {
+			findEditors: () => [],
+			openEditor: async () => undefined,
+		} as unknown as IEditorService;
+		inst.stub(IEditorGroupsService, groupsServiceStub);
+		inst.stub(IEditorService, editorServiceStub);
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string, arg?: unknown) => {
+				if (cmd === '_aexus.borrowSessionEditor' && URI.isUri(arg)) {
+					borrowCalls.push(arg);
+					if (borrowSucceeds) {
+						hiddenGroup.moveEditor(hiddenTab, visibleGroup as unknown as IEditorGroup);
+						return true as T;
+					}
+					return false as T;
+				}
+				return undefined as T;
+			},
+		});
+
+		// 1. vscode.open against already-active Codex tab posts navigate-to-route (preserving non-host query).
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsServiceStub, URI.parse(`openai-codex://route/local/${activeId}?from=chats`))), true);
+		assert.deepStrictEqual(openedInVisible, [activeTab]);
+		assert.deepStrictEqual(activePosted, [{ type: 'navigate-to-route', path: `/local/${activeId}?from=chats` }]);
+
+		// 2. preserveFocus=true on vscode.open AND vscode.openWith (both as 3rd-arg options object and as optionsArg,
+		//    on both current-page and hidden-page tabs) returns early without borrowing, stealing focus, or posting navigate-to-route.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsServiceStub, codexEditorResource(activeId), { preserveFocus: true })), true);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpenWith(accessor, editorServiceStub, groupsServiceStub, codexEditorResource(activeId), 'chatgpt.conversationEditor', { preserveFocus: true, pinned: false })), true);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpenWith(accessor, editorServiceStub, groupsServiceStub, codexEditorResource(hiddenId), 'chatgpt.conversationEditor', { preserveFocus: true, pinned: false })), true);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpenWith(accessor, editorServiceStub, groupsServiceStub, codexEditorResource(hiddenId), 'chatgpt.conversationEditor', undefined, { preserveFocus: true })), true);
+		assert.strictEqual(activePosted.length, 1);
+		assert.strictEqual(openedInVisible.length, 1);
+		assert.strictEqual(borrowCalls.length, 0, 'preserveFocus openWith must never borrow hidden-page Codex tabs');
+		assert.strictEqual(hiddenPosted.length, 0);
+
+		// 3. vscode.openWith against dynamically-bound /extension/panel/new tab posts navigate-to-route.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpenWith(accessor, editorServiceStub, groupsServiceStub, codexEditorResource(boundId), 'chatgpt.conversationEditor')), true);
+		assert.strictEqual(openedInVisible.at(-1), boundNewTab);
+		assert.deepStrictEqual(boundPosted, [{ type: 'navigate-to-route', path: `/local/${boundId}` }]);
+
+		// 4. vscode.open against hidden-page Codex tab borrows it and posts navigate-to-route.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsServiceStub, codexEditorResource(hiddenId))), true);
+		assert.strictEqual(borrowCalls.length, 1);
+		assert.strictEqual(borrowCalls[0].toString(), `aexus-codex:/${hiddenId}`);
+		assert.deepStrictEqual(hiddenPosted, [{ type: 'navigate-to-route', path: `/local/${hiddenId}` }]);
+
+		// 5. Fallback moveEditor path when _aexus.borrowSessionEditor returns false still moves & posts navigate-to-route.
+		borrowSucceeds = false;
+		const hiddenIdx = visibleGroup.editors.indexOf(hiddenTab);
+		if (hiddenIdx >= 0) { visibleGroup.editors.splice(hiddenIdx, 1); }
+		hiddenGroup.editors.push(hiddenTab);
+		movedEditors.length = 0;
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsServiceStub, codexEditorResource(hiddenId))), true);
+		assert.deepStrictEqual(movedEditors, [hiddenTab]);
+		assert.strictEqual(hiddenPosted.length, 2);
+		assert.deepStrictEqual(hiddenPosted[1], { type: 'navigate-to-route', path: `/local/${hiddenId}` });
+
+		// 6. Malformed/traversal Codex URIs are ignored cleanly.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsServiceStub, URI.parse('openai-codex://route/local/../escape'))), false);
+	});
+
+	test('cold/reviving Codex webview defers postMessage until ready, ignores vscode-capn-rpc-connect, and coalesces 20 superseding navigations into 1 send', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const onMessage = store.add(new Emitter<{ readonly message: unknown; readonly transfer: readonly ArrayBuffer[] }>());
+		const posted: unknown[] = [];
+		const mockWebview = {
+			onMessage: onMessage.event,
+			postMessage: async (msg: unknown) => { posted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview;
+
+		const tab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/local/01a2c1f0-5a72-7000-8000-000000000001?hostId=remote-1&threadAccess=readonly&ignored=1'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Codex',
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, mockWebview, {}));
+
+		// Cold webview: 20 superseding navigations emit ZERO early postMessage calls (no _firstLoadPendingMessages flood).
+		for (let i = 1; i <= 20; i++) {
+			const id = `01a2c1f0-5a72-7000-8000-${String(i).padStart(12, '0')}`;
+			assert.strictEqual(navigateCodexEditorToConversation(tab, id), true);
+		}
+		assert.strictEqual(posted.length, 0, 'cold webview must not flood postMessage before React mounts');
+
+		// Pre-mount transport messages must NOT mark ready or consume replay.
+		onMessage.fire({ message: { type: 'vscode-capn-rpc-connect', sessionId: 'sess-1' }, transfer: [] });
+		onMessage.fire({ message: { type: 'chunked-message-ack', transferId: 't-1', sequence: 1 }, transfer: [] });
+		onMessage.fire({ message: { type: 'log-message', level: 'info', message: 'booting' }, transfer: [] });
+		assert.strictEqual(posted.length, 0, 'pre-mount messages must not trigger navigate-to-route');
+
+		// Exact mounted-app `ready` signal arriving BEFORE 50ms cancels the coalesced timer and delivers ONLY 1 send.
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		await new Promise(resolve => setTimeout(resolve, 75));
+		assert.deepStrictEqual(posted, [
+			{ type: 'navigate-to-route', path: '/local/01a2c1f0-5a72-7000-8000-000000000020?hostId=remote-1&threadAccess=readonly' },
+		]);
+
+		// Late-attached already-mounted webview (no `ready` emitted after attach): 20 rapid clicks coalesce into 1 send at 50ms!
+		resetCodexWebviewReady(mockWebview);
+		const latePostedStart = posted.length;
+		for (let i = 1; i <= 20; i++) {
+			const id = `01a2c1f0-5a72-7000-8000-10000000${String(i).padStart(4, '0')}`;
+			assert.strictEqual(navigateCodexEditorToConversation(tab, id), true);
+		}
+		assert.strictEqual(posted.length, latePostedStart, 'must not flood immediately before 50ms coalesce window');
+		await new Promise(resolve => setTimeout(resolve, 75));
+		assert.strictEqual(posted.length, latePostedStart + 1, '20 superseding clicks must coalesce into 1 send after 50ms');
+		assert.deepStrictEqual(posted[latePostedStart], {
+			type: 'navigate-to-route',
+			path: '/local/01a2c1f0-5a72-7000-8000-100000000020?hostId=remote-1&threadAccess=readonly',
+		});
+
+		// If the webview really was cold and emits `ready` after 50ms, it replays the latest route ONCE, then disarms.
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(posted.length, latePostedStart + 2);
+		assert.deepStrictEqual(posted[latePostedStart + 1], {
+			type: 'navigate-to-route',
+			path: '/local/01a2c1f0-5a72-7000-8000-100000000020?hostId=remote-1&threadAccess=readonly',
+		});
+
+		// Late-attached already-mounted webview: after the 50ms send delivers, a later non-`ready` post-mount message
+		// (e.g. `show-diff` or `thread-prewarm-start`) must mark ready and disarm WITHOUT replaying the stale route!
+		resetCodexWebviewReady(mockWebview);
+		const staleStart = posted.length;
+		assert.strictEqual(navigateCodexEditorToConversation(tab, '01a2c1f0-5a72-7000-8000-200000000001'), true);
+		await new Promise(resolve => setTimeout(resolve, 75));
+		assert.strictEqual(posted.length, staleStart + 1);
+		onMessage.fire({ message: { type: 'show-diff', conversationId: '01a2c1f0-5a72-7000-8000-200000000099' }, transfer: [] });
+		assert.strictEqual(posted.length, staleStart + 1, 'post-50ms show-diff must disarm without replaying stale route');
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(posted.length, staleStart + 1, 'disarmed listener must not replay on subsequent ready');
+
+		const afterReadyCount = posted.length;
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(posted.length, afterReadyCount, 'subsequent ready messages must not replay again');
+
+		// Already-ready webview sends immediately ONCE with no replay on next inbound message.
+		assert.strictEqual(navigateCodexEditorToConversation(tab, '01a2c1f0-5a72-7000-8000-000000000021'), true);
+		assert.strictEqual(posted.length, afterReadyCount + 1);
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(posted.length, afterReadyCount + 1);
+
+		// After HTML reload resets readiness, editorCommands path also defers until `ready` and ignores `vscode-capn-rpc-connect`.
+		resetCodexWebviewReady(mockWebview);
+		const beforeCmdCount = posted.length;
+		const group = {
+			id: 1,
+			pageHidden: false,
+			editors: [tab] as EditorInput[],
+			activeEditor: tab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => group.editors.indexOf(e),
+			openEditor: async () => undefined,
+		};
+		const groupsStub = { groups: [group as unknown as IEditorGroup], activeGroup: group as unknown as IEditorGroup } as unknown as IEditorGroupsService;
+		inst.stub(IEditorGroupsService, groupsStub);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, URI.parse('openai-codex://route/local/01a2c1f0-5a72-7000-8000-000000000001?hostId=remote-1&threadAccess=readonly'))), true);
+		assert.strictEqual(posted.length, beforeCmdCount);
+		onMessage.fire({ message: { type: 'vscode-capn-rpc-connect', sessionId: 'sess-2' }, transfer: [] });
+		assert.strictEqual(posted.length, beforeCmdCount);
+		onMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(posted.length, beforeCmdCount + 1);
+		assert.deepStrictEqual(posted[beforeCmdCount], { type: 'navigate-to-route', path: '/local/01a2c1f0-5a72-7000-8000-000000000001?hostId=remote-1&threadAccess=readonly' });
+	});
+
+	test('provisional drafts skip navigation, AdePageTab placeholder reveal navigates active live Codex tab, and OmniJump navigates Codex editors', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const folder = URI.file('/qa/provisional-test');
+		const id = '01a2c1f0-5a72-7000-8000-0000000000d1';
+		const sessionRes = URI.from({ scheme: 'aexus-codex', path: '/' + id });
+		const posted: unknown[] = [];
+		const liveCodex = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${id}?hostId=cloud-1`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Live Codex',
+			webviewTitle: 'Live Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { posted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(liveCodex.webview);
+
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidRenameSession: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			getSessionTitle: () => 'Live Codex',
+			openNativeEditor: async () => false,
+		});
+
+		const placeholder = store.add(inst.createInstance(AdePageTab, {
+			resource: sessionRes,
+			label: 'Live Codex',
+			engineId: 'aexus-codex',
+			projectUri: folder,
+			nativeId: id,
+			codexHostQuery: 'hostId=cloud-1',
+		}));
+
+		const currentGroup = {
+			id: 1,
+			pageHidden: false,
+			editors: [placeholder] as EditorInput[],
+			activeEditor: placeholder as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => currentGroup.editors.indexOf(e),
+			openEditor: async (e: EditorInput) => {
+				// Simulate AdePages loader synchronously replacing AdePageTab with borrowed liveCodex.
+				if (e === placeholder) {
+					currentGroup.editors = [liveCodex];
+					currentGroup.activeEditor = liveCodex;
+				} else {
+					currentGroup.activeEditor = e;
+				}
+				return undefined;
+			},
+		};
+		const groupsStub = {
+			groups: [currentGroup as unknown as IEditorGroup],
+			activeGroup: currentGroup as unknown as IEditorGroup,
+		} as unknown as IEditorGroupsService;
+		const editorServiceStub = {
+			editors: [liveCodex],
+			openEditor: async () => ({ input: liveCodex }),
+		} as unknown as IEditorService;
+
+		inst.stub(IEditorGroupsService, groupsStub);
+		inst.stub(IEditorService, editorServiceStub);
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		inst.stub(IExtensionService, {
+			getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+			activateById: async () => undefined,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+
+		// 1. Provisional session must NOT navigate in openAgentSessionInEditor or openNativeEditor.
+		await openAgentSessionInEditor(inst, editorServiceStub, { resource: sessionRes, label: 'Draft', nativeId: id, provisional: true, codexHostQuery: 'hostId=cloud-1' }, inst.invokeFunction(a => a.get(IAdeSessionsService)));
+		assert.strictEqual(posted.length, 0, 'provisional session must not send navigate-to-route');
+
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: sessionRes, nativeId: id, provisional: true, codexHostQuery: 'hostId=cloud-1' }), true);
+		assert.strictEqual(posted.length, 0, 'openNativeEditor must not navigate provisional draft when info is unresolved');
+
+		// 2. Materialized click on current-page AdePageTab placeholder navigates the live active Codex tab (preserving hostId).
+		currentGroup.editors = [placeholder];
+		currentGroup.activeEditor = placeholder;
+		await openAgentSessionInEditor(inst, editorServiceStub, { resource: sessionRes, label: 'Live Codex', nativeId: id, codexHostQuery: 'hostId=cloud-1' }, inst.invokeFunction(a => a.get(IAdeSessionsService)));
+		assert.deepStrictEqual(posted, [{ type: 'navigate-to-route', path: `/local/${id}?hostId=cloud-1` }]);
+
+		// 3. OmniJump / Open Files item navigates the Codex editor (preserving hostId) and ignores unbound drafts.
+		const draftPosted: unknown[] = [];
+		const draftCodex = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#draft-omni'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Codex Draft',
+			webviewTitle: 'Codex Draft',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { draftPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		const omniEditorService = {
+			editors: [liveCodex, draftCodex],
+			openEditor: async (input: { resource: URI }) => ({ input: input.resource.toString() === liveCodex.resource.toString() ? liveCodex : draftCodex }),
+		} as unknown as IEditorService;
+		const items = buildOmniJumpItems('/', undefined, undefined, omniEditorService, { getWorkspace: () => ({ folders: [] }) } as unknown as IWorkspaceContextService, undefined, []);
+		const liveItem = items.find((item): item is typeof item & { run: (side: boolean) => Promise<void> } => 'kind' in item && item.kind === 'editor' && item.label === '/Live Codex');
+		const draftItem = items.find((item): item is typeof item & { run: (side: boolean) => Promise<void> } => 'kind' in item && item.kind === 'editor' && item.label === '/Codex Draft');
+		assert.ok(liveItem && draftItem);
+		await liveItem.run(false);
+		assert.strictEqual(posted.length, 2);
+		assert.deepStrictEqual(posted[1], { type: 'navigate-to-route', path: `/local/${id}?hostId=cloud-1` });
+		await draftItem.run(false);
+		assert.strictEqual(draftPosted.length, 0);
+	});
+
+	test('findOpenCodexEditor prioritizes live agentSessionResource, isolates hostId/threadAccess, and returns false on disposed editors', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const oldId = '01a2c1f0-5a72-7000-8000-0000000000e1';
+		const liveId = '01a2c1f0-5a72-7000-8000-0000000000e2';
+		const remoteId = '01a2c1f0-5a72-7000-8000-0000000000e3';
+		const disposedId = '01a2c1f0-5a72-7000-8000-0000000000e4';
+
+		const reboundPosted: unknown[] = [];
+		const reboundTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(oldId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Rebound',
+			webviewTitle: 'Rebound',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { reboundPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(reboundTab.webview);
+		// Live binding moved from oldId -> liveId while resource is still stale /local/oldId.
+		reboundTab.agentSessionResource = URI.from({ scheme: 'aexus-codex', path: '/' + liveId });
+
+		const remotePosted: unknown[] = [];
+		const remoteTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${remoteId}?hostId=host-a&threadAccess=rw`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Remote',
+			webviewTitle: 'Remote',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { remotePosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(remoteTab.webview);
+
+		const disposedDuringOpenTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(disposedId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Disposing',
+			webviewTitle: 'Disposing',
+			iconPath: undefined,
+		}, {
+			postMessage: async () => true,
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+
+		const group = {
+			id: 1,
+			pageHidden: false,
+			editors: [reboundTab, remoteTab, disposedDuringOpenTab] as EditorInput[],
+			activeEditor: reboundTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => group.editors.indexOf(e),
+			openEditor: async (e: EditorInput) => {
+				if (e === disposedDuringOpenTab) {
+					disposedDuringOpenTab.dispose();
+				}
+				return undefined;
+			},
+		};
+		const groupsStub = { groups: [group as unknown as IEditorGroup], activeGroup: group as unknown as IEditorGroup } as unknown as IEditorGroupsService;
+		const editorServiceStub = { findEditors: () => [], openEditor: async () => undefined } as unknown as IEditorService;
+		inst.stub(IEditorGroupsService, groupsStub);
+		inst.stub(IEditorService, editorServiceStub);
+		inst.stub(ICommandService, { executeCommand: async <T>() => false as T });
+
+		// 1. Live binding takes precedence over stale resource URI.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, codexEditorResource(oldId))), false, 'stale resource must not hijack rebound tab');
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, codexEditorResource(liveId))), true);
+		assert.deepStrictEqual(reboundPosted, [{ type: 'navigate-to-route', path: `/local/${liveId}` }]);
+
+		// 2. Conflicting hostId or threadAccess does NOT match; matching hostId & threadAccess DOES match.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, URI.parse(`openai-codex://route/local/${remoteId}?hostId=host-b&threadAccess=rw`))), false);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, URI.parse(`openai-codex://route/local/${remoteId}?hostId=host-a&threadAccess=ro`))), false);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, URI.parse(`openai-codex://route/local/${remoteId}`))), false);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, URI.parse(`openai-codex://route/local/${remoteId}?hostId=host-a&threadAccess=rw&tab=diff`))), true);
+		assert.deepStrictEqual(remotePosted, [{ type: 'navigate-to-route', path: `/local/${remoteId}?hostId=host-a&threadAccess=rw&tab=diff` }]);
+
+		// 3. Editor disposed during openEditor returns false (falls through instead of swallowing); already-disposed editor is skipped.
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, groupsStub, codexEditorResource(disposedId))), false);
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpenWith(accessor, editorServiceStub, groupsStub, codexEditorResource(disposedId), 'chatgpt.conversationEditor')), false);
+	});
+
+	test('unresolved provisional draft opens /extension/panel/new (never navigated by OmniJump), hidden Host B borrow preserves Host B, and disposed openNativeEditor falls through', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const folder = URI.file('/qa/round2-counterexamples');
+
+		// 1. Unresolved provisional draft opens /extension/panel/new and OmniJump must NOT navigate it.
+		const draftId = '01a2c1f0-5a72-7000-8000-0000000000fa';
+		const draftRes = URI.from({ scheme: 'aexus-codex', path: '/' + draftId });
+		const draftPosted: unknown[] = [];
+		const openedDraftTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#provisional-panel'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Provisional Draft',
+			webviewTitle: 'Provisional Draft',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { draftPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(openedDraftTab.webview);
+
+		const openedNewResources: URI[] = [];
+		const emptyGroup = {
+			id: 1,
+			pageHidden: false,
+			editors: [] as EditorInput[],
+			activeEditor: undefined as EditorInput | undefined,
+			openEditor: async (e: EditorInput) => {
+				if (!emptyGroup.editors.includes(e)) { emptyGroup.editors.push(e); }
+				emptyGroup.activeEditor = e;
+				return undefined;
+			},
+		};
+		inst.stub(IEditorGroupsService, { groups: [emptyGroup as unknown as IEditorGroup], activeGroup: emptyGroup as unknown as IEditorGroup });
+		inst.stub(IExtensionService, {
+			getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+			activateById: async () => undefined,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		const editorServiceStub = {
+			editors: [openedDraftTab],
+			openEditor: async (input: { resource?: URI }) => {
+				if (input.resource) { openedNewResources.push(input.resource); }
+				if (!emptyGroup.editors.includes(openedDraftTab)) { emptyGroup.editors.push(openedDraftTab); }
+				emptyGroup.activeEditor = openedDraftTab;
+				return { input: openedDraftTab };
+			},
+		} as unknown as IEditorService;
+		inst.stub(IEditorService, editorServiceStub);
+
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: draftRes, nativeId: draftId, provisional: true }), true);
+		assert.strictEqual(openedNewResources.length, 1);
+		assert.strictEqual(openedNewResources[0].path, '/extension/panel/new', 'unresolved provisional draft must open /extension/panel/new, never /local/<placeholder>');
+		assert.strictEqual(openedDraftTab.agentSessionResource, undefined, 'provisional/unmaterialized draft must NOT bind placeholder UUID onto agentSessionResource');
+		assert.strictEqual(nativeSessionResource(openedDraftTab)?.toString(), draftRes.toString(), 'in-memory nativeSessionResource must still resolve provisional draft for tab deduplication');
+
+		// Reopening the same provisional draft deduplicates to the existing tab (0 additional openEditor calls, 0 navigate-to-route sends).
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: draftRes, nativeId: draftId, provisional: true }), true);
+		assert.strictEqual(openedNewResources.length, 1, 'reopening the same provisional draft must deduplicate to 1 tab');
+		assert.strictEqual(draftPosted.length, 0);
+
+		const omniItems = buildOmniJumpItems('/', undefined, undefined, editorServiceStub, { getWorkspace: () => ({ folders: [] }) } as unknown as IWorkspaceContextService, undefined, []);
+		const draftItem = omniItems.find((item): item is typeof item & { run: (side: boolean) => Promise<void> } => 'kind' in item && item.kind === 'editor' && item.label === '/Provisional Draft');
+		assert.ok(draftItem);
+		await draftItem.run(false);
+		assert.strictEqual(draftPosted.length, 0, 'OmniJump must not post navigate-to-route on a provisional draft');
+
+		// 1b. Late reload without AdeNativeSessionBinder: shared readiness tracker resets readiness on onDidChangeHtml
+		//     so the next navigation queues until the reloaded webview emits `ready`.
+		const reloadOnMessage = store.add(new Emitter<{ readonly message: unknown; readonly transfer: readonly ArrayBuffer[] }>());
+		const reloadOnHtml = store.add(new Emitter<string>());
+		const reloadPosted: unknown[] = [];
+		const reloadTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource('01a2c1f0-5a72-7000-8000-0000000000f9'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Reload Codex',
+			webviewTitle: 'Reload Codex',
+			iconPath: undefined,
+		}, {
+			onMessage: reloadOnMessage.event,
+			onDidChangeHtml: reloadOnHtml.event,
+			postMessage: async (msg: unknown) => { reloadPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(reloadTab.webview);
+		assert.strictEqual(navigateCodexEditorToConversation(reloadTab, '01a2c1f0-5a72-7000-8000-0000000000f9'), true);
+		assert.strictEqual(reloadPosted.length, 1);
+		reloadOnHtml.fire('<html><body>reloaded</body></html>');
+		assert.strictEqual(navigateCodexEditorToConversation(reloadTab, '01a2c1f0-5a72-7000-8000-0000000000f9'), true);
+		assert.strictEqual(reloadPosted.length, 1, 'onDidChangeHtml must clear readiness even without AdeNativeSessionBinder');
+		reloadOnMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(reloadPosted.length, 2, 'reloaded webview must deliver queued navigation on next ready');
+
+		// Cold-boot restored tab (`currentHtml: ''`, `READY: false`): initial `onDidChangeHtml` before `ready`
+		// MUST preserve the fresh pending navigation so React receives `navigate-to-route` on `ready`!
+		const coldBootOnMessage = store.add(new Emitter<{ readonly message: unknown; readonly transfer: readonly ArrayBuffer[] }>());
+		const coldBootOnHtml = store.add(new Emitter<string>());
+		const coldBootPosted: unknown[] = [];
+		const coldBootTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource('01a2c1f0-5a72-7000-8000-0000000000f7'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Cold Boot',
+			webviewTitle: 'Cold Boot',
+			iconPath: undefined,
+		}, {
+			currentHtml: '',
+			onMessage: coldBootOnMessage.event,
+			onDidChangeHtml: coldBootOnHtml.event,
+			postMessage: async (msg: unknown) => { coldBootPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		assert.strictEqual(navigateCodexEditorToConversation(coldBootTab, '01a2c1f0-5a72-7000-8000-0000000000f7'), true);
+		coldBootOnHtml.fire('<html><body>initial cold html</body></html>');
+		coldBootOnMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.deepStrictEqual(coldBootPosted, [{ type: 'navigate-to-route', path: '/local/01a2c1f0-5a72-7000-8000-0000000000f7' }], 'initial cold setHtml must preserve fresh pendingNav until ready');
+
+		// Reloading (via onDidChangeHtml OR OverlayWebview.reload()) AFTER a 50ms late-attached send
+		// must cancel pendingNav so post-reload `ready` NEVER replays the stale pre-reload route!
+		resetCodexWebviewReady(reloadTab.webview);
+		const preReloadCount = reloadPosted.length;
+		assert.strictEqual(navigateCodexEditorToConversation(reloadTab, '01a2c1f0-5a72-7000-8000-0000000000f8'), true);
+		await new Promise(resolve => setTimeout(resolve, 75));
+		assert.strictEqual(reloadPosted.length, preReloadCount + 1);
+		reloadOnHtml.fire('<html><body>reloaded-again</body></html>');
+		reloadOnMessage.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(reloadPosted.length, preReloadCount + 1, 'onDidChangeHtml must cancel pre-reload pendingNav so post-reload ready never replays stale route');
+
+		// Direct OverlayWebview.reload() resets codexWebviewReady, disposes codexPendingNav, and strips queued navigate-to-route entries.
+		// And 20 queued navigate-to-route postMessage calls on a cold OverlayWebview keep ONLY 1 navigate-to-route entry in _firstLoadPendingMessages!
+		const pendingQueue = new Set<{ message: unknown; transfer?: readonly ArrayBuffer[]; resolve: (x: boolean) => void }>();
+		const fakeOverlay = {
+			_webview: { value: undefined },
+			_isFirstLoad: true,
+			_firstLoadPendingMessages: pendingQueue,
+			_stripPendingNavigateToRouteMessages: (OverlayWebview.prototype as unknown as { _stripPendingNavigateToRouteMessages(): void })._stripPendingNavigateToRouteMessages,
+			_resetCodexNavigationState: (OverlayWebview.prototype as unknown as { _resetCodexNavigationState(): void })._resetCodexNavigationState,
+			[Symbol.for('aexus.codexWebviewReady')]: true,
+		} as unknown as OverlayWebview & Record<symbol, unknown>;
+		void OverlayWebview.prototype.postMessage.call(fakeOverlay, { type: 'other-message', value: 1 });
+		const navPromises: Promise<boolean>[] = [];
+		for (let i = 1; i <= 20; i++) {
+			navPromises.push(OverlayWebview.prototype.postMessage.call(fakeOverlay, { type: 'navigate-to-route', path: `/local/id-${i}` }));
+		}
+		const queuedNavs = Array.from(pendingQueue).filter(e => (e.message as { type?: string }).type === 'navigate-to-route');
+		assert.strictEqual(queuedNavs.length, 1, '20 cold postMessage navigate-to-route calls must coalesce to 1 entry in _firstLoadPendingMessages');
+		assert.deepStrictEqual(queuedNavs[0].message, { type: 'navigate-to-route', path: '/local/id-20' });
+		assert.strictEqual(pendingQueue.size, 2, 'non-navigation pending messages must be preserved');
+		assert.deepStrictEqual(await Promise.all(navPromises.slice(0, 19)), new Array(19).fill(false), 'superseded queued entries must resolve to false');
+
+		let pendingNavDisposed = false;
+		fakeOverlay[Symbol.for('aexus.codexPendingNav')] = { dispose: () => { pendingNavDisposed = true; } };
+		OverlayWebview.prototype.reload.call(fakeOverlay);
+		assert.strictEqual(fakeOverlay[Symbol.for('aexus.codexWebviewReady')], false, 'OverlayWebview.reload() must reset codexWebviewReady');
+		assert.strictEqual(pendingNavDisposed, true, 'OverlayWebview.reload() must dispose codexPendingNav');
+		assert.strictEqual(await navPromises[19], false, 'OverlayWebview.reload() must strip pending navigate-to-route');
+		assert.strictEqual(pendingQueue.size, 1, 'OverlayWebview.reload() must preserve non-navigation pending messages');
+
+		// Cross-window OverlayWebview.claim() remount clears prior codexPendingNav, resets readiness, and strips queued routes.
+		const claimQueue = new Set<{ message: unknown; transfer?: readonly ArrayBuffer[]; resolve: (x: boolean) => void }>();
+		let claimNavDisposed = false;
+		let claimQueuedResolved: boolean | undefined;
+		claimQueue.add({ message: { type: 'navigate-to-route', path: '/local/stale-claim' }, resolve: v => { claimQueuedResolved = v; } });
+		const fakeClaimOverlay = {
+			_isDisposed: false,
+			_owner: 'owner-1',
+			_windowId: 1,
+			_webview: { value: { dispose: () => { } }, clear: () => { } },
+			_webviewEvents: { clear: () => { } },
+			_overlayLayout: { dispose: () => { } },
+			_firstLoadPendingMessages: claimQueue,
+			_anchorState: undefined,
+			release: () => { },
+			_show: () => { },
+			_stripPendingNavigateToRouteMessages: (OverlayWebview.prototype as unknown as { _stripPendingNavigateToRouteMessages(): void })._stripPendingNavigateToRouteMessages,
+			_resetCodexNavigationState: (OverlayWebview.prototype as unknown as { _resetCodexNavigationState(): void })._resetCodexNavigationState,
+			[Symbol.for('aexus.codexWebviewReady')]: true,
+			[Symbol.for('aexus.codexPendingNav')]: { dispose: () => { claimNavDisposed = true; } },
+		} as unknown as OverlayWebview & Record<symbol, unknown>;
+		OverlayWebview.prototype.claim.call(fakeClaimOverlay, 'owner-1', { vscodeWindowId: 2 } as unknown as Parameters<OverlayWebview['claim']>[1], undefined);
+		assert.strictEqual(fakeClaimOverlay[Symbol.for('aexus.codexWebviewReady')], false, 'cross-window claim remount must reset codexWebviewReady');
+		assert.strictEqual(claimNavDisposed, true, 'cross-window claim remount must dispose codexPendingNav');
+		assert.strictEqual(claimQueuedResolved, false, 'cross-window claim remount must strip queued navigate-to-route');
+		assert.strictEqual(claimQueue.size, 0);
+
+		// Superseding request 19 with request 20 immediately purges request 19 from _firstLoadPendingMessages BEFORE mount at +25ms!
+		const purgeQueue = new Set<{ message: unknown; transfer?: readonly ArrayBuffer[]; resolve: (x: boolean) => void }>();
+		const purgeOnMsg = store.add(new Emitter<{ readonly message: unknown; readonly transfer: readonly ArrayBuffer[] }>());
+		const purgeWebview = {
+			onMessage: purgeOnMsg.event,
+			postMessage: async (message: unknown) => {
+				return new Promise<boolean>(resolve => {
+					purgeQueue.add({ message, resolve });
+				});
+			},
+			dispose: () => { },
+			[Symbol.for('aexus.codexStripPendingNav')]: () => {
+				for (const entry of Array.from(purgeQueue)) {
+					if ((entry.message as { type?: string }).type === 'navigate-to-route') {
+						purgeQueue.delete(entry);
+						entry.resolve(false);
+					}
+				}
+			},
+		} as unknown as IOverlayWebview;
+		const purgeTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource('01a2c1f0-5a72-7000-8000-000000000019'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Purge Test',
+			webviewTitle: 'Purge Test',
+			iconPath: undefined,
+		}, purgeWebview, {}));
+		assert.strictEqual(navigateCodexEditorToConversation(purgeTab, '01a2c1f0-5a72-7000-8000-000000000019'), true);
+		await new Promise(resolve => setTimeout(resolve, 65));
+		assert.strictEqual(purgeQueue.size, 1, 'request 19 is queued in _firstLoadPendingMessages after 50ms');
+		// Request 20 arrives and supersedes request 19 -> request 19 must be purged IMMEDIATELY before mount at +25ms!
+		assert.strictEqual(navigateCodexEditorToConversation(purgeTab, '01a2c1f0-5a72-7000-8000-000000000020'), true);
+		await new Promise(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(purgeQueue.size, 0, 'superseded request 19 must be purged immediately so mount at +25ms flushes 0 stale routes');
+		purgeOnMsg.fire({ message: { type: 'ready' }, transfer: [] });
+		assert.strictEqual(purgeQueue.size, 1);
+		assert.deepStrictEqual(Array.from(purgeQueue)[0].message, { type: 'navigate-to-route', path: '/local/01a2c1f0-5a72-7000-8000-000000000020' });
+
+		// 2. Hostless visible /extension/panel/new tab must NEVER intercept a host-scoped ?hostId=host-b open;
+		//    hidden Host B borrow preserves Host B (never borrows/navigates Host A).
+		const sharedId = '01a2c1f0-5a72-7000-8000-0000000000fb';
+		const hostlessNewPosted: unknown[] = [];
+		const hostlessNewTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#hostless-bound'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Hostless Bound',
+			webviewTitle: 'Hostless Bound',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { hostlessNewPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		hostlessNewTab.agentSessionResource = URI.from({ scheme: 'aexus-codex', path: '/' + sharedId });
+		markCodexWebviewReady(hostlessNewTab.webview);
+		const hostAPosted: unknown[] = [];
+		const hostBPosted: unknown[] = [];
+		const hostATab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${sharedId}?hostId=host-a`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Host A',
+			webviewTitle: 'Host A',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { hostAPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		const hostBTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${sharedId}?hostId=host-b`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Host B',
+			webviewTitle: 'Host B',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { hostBPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		markCodexWebviewReady(hostATab.webview);
+		markCodexWebviewReady(hostBTab.webview);
+		// Even when both Host B and hostless /extension/panel/new share the same bound agentSessionResource,
+		// CustomEditorInput.matches() must NEVER deduplicate them across differing hostId/threadAccess params!
+		hostATab.agentSessionResource = URI.from({ scheme: 'aexus-codex', path: '/' + sharedId });
+		hostBTab.agentSessionResource = URI.from({ scheme: 'aexus-codex', path: '/' + sharedId });
+		assert.strictEqual(hostBTab.matches(hostlessNewTab), false, 'host-scoped CustomEditorInput must not match hostless bound tab');
+		assert.strictEqual(hostBTab.matches(hostATab), false, 'Host B CustomEditorInput must not match Host A tab');
+
+		const activeVisibleGroup = {
+			id: 10,
+			pageHidden: false,
+			editors: [hostlessNewTab] as EditorInput[],
+			activeEditor: hostlessNewTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => activeVisibleGroup.editors.indexOf(e),
+		};
+		const hiddenHostGroup = {
+			id: 11,
+			pageHidden: true,
+			editors: [hostATab, hostBTab] as EditorInput[],
+			activeEditor: hostATab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => hiddenHostGroup.editors.indexOf(e),
+			moveEditor: (e: EditorInput, target: IEditorGroup) => {
+				const idx = hiddenHostGroup.editors.indexOf(e);
+				if (idx >= 0) { hiddenHostGroup.editors.splice(idx, 1); }
+				const tgt = target as unknown as typeof activeVisibleGroup;
+				tgt.editors.push(e);
+				tgt.activeEditor = e;
+				return true;
+			},
+		};
+		let hostlessBorrowCalled = 0;
+		const hostGroupsStub = {
+			groups: [activeVisibleGroup as unknown as IEditorGroup, hiddenHostGroup as unknown as IEditorGroup],
+			activeGroup: activeVisibleGroup as unknown as IEditorGroup,
+		} as unknown as IEditorGroupsService;
+		inst.stub(IEditorGroupsService, hostGroupsStub);
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string) => {
+				if (cmd === '_aexus.borrowSessionEditor') {
+					hostlessBorrowCalled++;
+					// Simulate hostless borrow picking Host A!
+					hiddenHostGroup.moveEditor(hostATab, activeVisibleGroup as unknown as IEditorGroup);
+					return true as T;
+				}
+				return undefined as T;
+			},
+		});
+
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, hostGroupsStub, URI.parse(`openai-codex://route/local/${sharedId}?hostId=host-b`))), true);
+		assert.strictEqual(hostlessNewPosted.length, 0, 'hostless visible /extension/panel/new must never intercept ?hostId=host-b');
+		assert.strictEqual(hostlessBorrowCalled, 0, 'host-scoped hidden borrow must bypass hostless _aexus.borrowSessionEditor');
+		assert.strictEqual(activeVisibleGroup.activeEditor, hostBTab, 'Host B must be revealed on active group');
+		assert.deepStrictEqual(hostBPosted, [{ type: 'navigate-to-route', path: `/local/${sharedId}?hostId=host-b` }]);
+		assert.strictEqual(hostAPosted.length, 0, 'Host A must never be navigated when opening Host B');
+
+		// 2b. If moveEditor fails to activate Host A on activeGroup, tryHandleExistingCodexOpen must return false (never silently succeed while hidden).
+		hiddenHostGroup.moveEditor = () => false;
+		assert.strictEqual(await inst.invokeFunction(accessor => tryHandleExistingCodexOpen(accessor, hostGroupsStub, URI.parse(`openai-codex://route/local/${sharedId}?hostId=host-a`))), false, 'must return false when hidden editor did not become activeGroup.activeEditor');
+		assert.strictEqual(hostAPosted.length, 0);
+
+		// 3. openNativeEditor skips disposed editor, falls through to fresh open, and returns false if fresh open returns undefined or disposed input.
+		const fallthroughId = '01a2c1f0-5a72-7000-8000-0000000000fc';
+		const fallthroughRes = URI.from({ scheme: 'aexus-codex', path: '/' + fallthroughId });
+		const dyingPosted: unknown[] = [];
+		const dyingTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(fallthroughId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Dying',
+			webviewTitle: 'Dying',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { dyingPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		const freshTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: codexEditorResource(fallthroughId),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Fresh',
+			webviewTitle: 'Fresh',
+			iconPath: undefined,
+		}, {
+			postMessage: async () => true,
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+
+		const dyingGroup = {
+			id: 12,
+			pageHidden: false,
+			editors: [dyingTab] as EditorInput[],
+			activeEditor: dyingTab as EditorInput | undefined,
+			openEditor: async (e: EditorInput) => {
+				if (e === dyingTab) {
+					dyingTab.dispose();
+				}
+				return undefined;
+			},
+		};
+		const freshOpens: URI[] = [];
+		let openMode: 'fresh' | 'undefined' | 'disposed' = 'fresh';
+		inst.stub(IEditorGroupsService, {
+			groups: [dyingGroup as unknown as IEditorGroup],
+			activeGroup: dyingGroup as unknown as IEditorGroup,
+		});
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		inst.stub(IEditorService, {
+			openEditor: async (input: { resource?: URI }) => {
+				if (input.resource) { freshOpens.push(input.resource); }
+				if (openMode === 'undefined') {
+					return undefined;
+				}
+				if (openMode === 'disposed') {
+					const dead = store.add(inst.createInstance(CustomEditorInput, {
+						resource: codexEditorResource(fallthroughId),
+						viewType: 'chatgpt.conversationEditor',
+						preferredName: 'Dead',
+						webviewTitle: 'Dead',
+						iconPath: undefined,
+					}, { postMessage: async () => true, dispose: () => { } } as unknown as IOverlayWebview, {}));
+					dead.dispose();
+					return { input: dead };
+				}
+				return { input: freshTab };
+			},
+		} as unknown as IEditorService);
+
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: fallthroughRes, nativeId: fallthroughId }), true);
+		assert.strictEqual(dyingPosted.length, 0);
+		assert.deepStrictEqual(freshOpens.map(u => u.toString()), [codexEditorResource(fallthroughId).toString()], 'must fall through to fresh open when existing editor disposes during open');
+
+		openMode = 'undefined';
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: fallthroughRes, nativeId: fallthroughId }), false, 'must return false when fresh openEditor returns undefined');
+		openMode = 'disposed';
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, { resource: fallthroughRes, nativeId: fallthroughId }), false, 'must return false when fresh openEditor returns a disposed editor');
+	});
+
+	test('openNativeEditor isolates codexHostQuery across existing match, fresh URI query, and concurrent in-flight opens', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const folder = URI.file('/qa/codex-host-scope');
+		const id = '01a2c1f0-5a72-7000-8000-0000000000fd';
+		const sessionRes = URI.from({ scheme: 'aexus-codex', path: '/' + id });
+
+		const rwPosted: unknown[] = [];
+		const existingRwTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${id}?hostId=host-b&threadAccess=rw`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Host B RW',
+			webviewTitle: 'Host B RW',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => { rwPosted.push(msg); return true; },
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		existingRwTab.agentSessionResource = sessionRes;
+		markCodexWebviewReady(existingRwTab.webview);
+
+		const group = {
+			id: 20,
+			pageHidden: false,
+			editors: [existingRwTab] as EditorInput[],
+			activeEditor: existingRwTab as EditorInput | undefined,
+			openEditor: async (e: EditorInput) => { group.activeEditor = e; return undefined; },
+		};
+
+		const openedFreshUris: string[] = [];
+		const freshTabs: CustomEditorInput[] = [];
+		let releaseFirstOpen!: () => void;
+		const firstOpenGate = new Promise<void>(resolve => { releaseFirstOpen = resolve; });
+		let gateFirst = false;
+
+		inst.stub(IEditorGroupsService, {
+			groups: [group as unknown as IEditorGroup],
+			activeGroup: group as unknown as IEditorGroup,
+		});
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		inst.stub(IExtensionService, {
+			getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+			activateById: async () => undefined,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+		inst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+		inst.stub(IEditorService, {
+			openEditor: async (input: { resource?: URI }) => {
+				if (gateFirst) {
+					gateFirst = false;
+					await firstOpenGate;
+				}
+				const uri = input.resource!;
+				openedFreshUris.push(uri.toString(true));
+				const created = store.add(inst.createInstance(CustomEditorInput, {
+					resource: uri,
+					viewType: 'chatgpt.conversationEditor',
+					preferredName: 'Fresh',
+					webviewTitle: 'Fresh',
+					iconPath: undefined,
+				}, { postMessage: async () => true, dispose: () => { } } as unknown as IOverlayWebview, {}));
+				freshTabs.push(created);
+				return { input: created };
+			},
+		} as unknown as IEditorService);
+
+		// 1. Reopening Host B `ro` while Host B `rw` is open must NOT match `rw`; opens fresh URI preserving `?hostId=host-b&threadAccess=ro`.
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, {
+			resource: sessionRes,
+			nativeId: id,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro&ignored=1',
+		}), true);
+		assert.strictEqual(rwPosted.length, 0, 'Host B ro must not reuse/navigate Host B rw tab');
+		assert.deepStrictEqual(openedFreshUris, [`openai-codex://route/local/${id}?hostId=host-b&threadAccess=ro`]);
+
+		// 2. Empty destination: concurrent Host B `ro` and Host B `rw` opens must NOT coalesce into one in-flight open!
+		group.editors = [];
+		group.activeEditor = undefined;
+		openedFreshUris.length = 0;
+		gateFirst = true;
+		const pRo = openNativeEditor(inst, 'aexus-codex', folder, {
+			resource: sessionRes,
+			nativeId: id,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		});
+		const pRw = openNativeEditor(inst, 'aexus-codex', folder, {
+			resource: sessionRes,
+			nativeId: id,
+			codexHostQuery: 'hostId=host-b&threadAccess=rw',
+		});
+		await new Promise(resolve => setTimeout(resolve, 10));
+		releaseFirstOpen();
+		assert.deepStrictEqual(await Promise.all([pRo, pRw]), [true, true]);
+		assert.deepStrictEqual(openedFreshUris.sort(), [
+			`openai-codex://route/local/${id}?hostId=host-b&threadAccess=ro`,
+			`openai-codex://route/local/${id}?hostId=host-b&threadAccess=rw`,
+		]);
+
+		// 3 (A1): openAgentSessionInEditor with visible OR hidden Host B `rw` must NOT match/borrow `rw` when Host B `ro` is requested.
+		const hiddenRwTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${id}?hostId=host-b&threadAccess=rw`),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Hidden RW',
+			webviewTitle: 'Hidden RW',
+			iconPath: undefined,
+		}, { postMessage: async () => true, dispose: () => { } } as unknown as IOverlayWebview, {}));
+		hiddenRwTab.agentSessionResource = sessionRes;
+		const visibleGroupA1 = {
+			id: 21,
+			pageHidden: false,
+			editors: [existingRwTab] as EditorInput[],
+			activeEditor: existingRwTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => visibleGroupA1.editors.indexOf(e),
+			openEditor: async (e: EditorInput) => { visibleGroupA1.activeEditor = e; return undefined; },
+		};
+		const hiddenGroupA1 = {
+			id: 22,
+			pageHidden: true,
+			editors: [hiddenRwTab] as EditorInput[],
+			activeEditor: hiddenRwTab as EditorInput | undefined,
+			getIndexOfEditor: (e: EditorInput) => hiddenGroupA1.editors.indexOf(e),
+			openEditor: async (e: EditorInput) => { hiddenGroupA1.editors.push(e); return undefined; },
+			moveEditor: () => { throw new Error('must never borrow hidden Host B rw when Host B ro is requested'); },
+		};
+		inst.stub(IEditorGroupsService, {
+			groups: [visibleGroupA1 as unknown as IEditorGroup, hiddenGroupA1 as unknown as IEditorGroup],
+			activeGroup: visibleGroupA1 as unknown as IEditorGroup,
+		});
+		const nativeDelegated: Array<{ codexHostQuery?: string }> = [];
+		const sessionsA1 = {
+			openNativeEditor: async (_eng: string, _proj: URI | undefined, t?: { codexHostQuery?: string }) => {
+				nativeDelegated.push({ codexHostQuery: t?.codexHostQuery });
+				return true;
+			},
+		} as unknown as IAdeSessionsService;
+		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, {
+			resource: sessionRes,
+			label: 'Host B RO',
+			nativeId: id,
+			projectUri: folder,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		}, sessionsA1);
+		assert.deepStrictEqual(nativeDelegated, [{ codexHostQuery: 'hostId=host-b&threadAccess=ro' }], 'visible Host B rw must not intercept Host B ro');
+		// Now remove visible rw so only hidden rw remains -> still must NOT borrow hidden rw!
+		visibleGroupA1.editors = [];
+		visibleGroupA1.activeEditor = undefined;
+		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, {
+			resource: sessionRes,
+			label: 'Host B RO',
+			nativeId: id,
+			projectUri: folder,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		}, sessionsA1);
+		assert.strictEqual(nativeDelegated.length, 2, 'hidden Host B rw must not be borrowed for Host B ro');
+		assert.deepStrictEqual(hiddenGroupA1.editors, [hiddenRwTab], 'hidden Host B rw must stay untouched without an ro placeholder');
+
+		// 4 (A3): Repeated opens of the same unresolved provisional Codex target with codexHostQuery deduplicate to 1 draft editor.
+		const scopedDraftId = '01a2c1f0-5a72-7000-8000-0000000000fe';
+		const scopedDraftRes = URI.from({ scheme: 'aexus-codex', path: '/' + scopedDraftId });
+		const draftGroup = {
+			id: 23,
+			pageHidden: false,
+			editors: [] as EditorInput[],
+			activeEditor: undefined as EditorInput | undefined,
+			openEditor: async (e: EditorInput) => {
+				if (!draftGroup.editors.includes(e)) { draftGroup.editors.push(e); }
+				draftGroup.activeEditor = e;
+				return undefined;
+			},
+		};
+		let draftCreateCount = 0;
+		inst.stub(IEditorGroupsService, {
+			groups: [draftGroup as unknown as IEditorGroup],
+			activeGroup: draftGroup as unknown as IEditorGroup,
+		});
+		inst.stub(IEditorService, {
+			openEditor: async (input: { resource?: URI }) => {
+				draftCreateCount++;
+				const created = store.add(inst.createInstance(CustomEditorInput, {
+					resource: input.resource!,
+					viewType: 'chatgpt.conversationEditor',
+					preferredName: 'Scoped Draft',
+					webviewTitle: 'Scoped Draft',
+					iconPath: undefined,
+				}, { postMessage: async () => true, dispose: () => { } } as unknown as IOverlayWebview, {}));
+				draftGroup.editors.push(created);
+				draftGroup.activeEditor = created;
+				return { input: created };
+			},
+		} as unknown as IEditorService);
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, {
+			resource: scopedDraftRes,
+			nativeId: scopedDraftId,
+			provisional: true,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		}), true);
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-codex', folder, {
+			resource: scopedDraftRes,
+			nativeId: scopedDraftId,
+			provisional: true,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		}), true);
+		assert.strictEqual(draftCreateCount, 1, 'repeated scoped provisional Codex opens must deduplicate to 1 draft editor');
+		assert.strictEqual(draftGroup.editors.length, 1);
+
+		// 5: Overlapping cancellable + ordinary open for the same scoped provisional target creates only 1 draft;
+		//    if the earlier cancellable open cancels before opening, the waiting ordinary open still creates 1 draft.
+		const overlapDraftId = '01a2c1f0-5a72-7000-8000-0000000000ff';
+		const overlapDraftRes = URI.from({ scheme: 'aexus-codex', path: '/' + overlapDraftId });
+		let overlapInfoGate: (() => void) | undefined;
+		inst.stub(ICommandService, {
+			executeCommand: async (cmd: string) => {
+				if (cmd === 'aexus.agentEngines.info') {
+					await new Promise<void>(resolve => { overlapInfoGate = resolve; });
+					return undefined;
+				}
+				return undefined;
+			},
+		});
+		draftGroup.editors = [];
+		draftGroup.activeEditor = undefined;
+		draftCreateCount = 0;
+		const overlapTarget = {
+			resource: overlapDraftRes,
+			nativeId: overlapDraftId,
+			provisional: true,
+			codexHostQuery: 'hostId=host-b&threadAccess=ro',
+		};
+		const pCancellable = openNativeEditor(inst, 'aexus-codex', folder, overlapTarget, () => true);
+		const pOrdinary = openNativeEditor(inst, 'aexus-codex', folder, overlapTarget);
+		await new Promise<void>(resolve => setTimeout(resolve, 0));
+		overlapInfoGate?.();
+		const [resCancellable, resOrdinary] = await Promise.all([pCancellable, pOrdinary]);
+		assert.strictEqual(resCancellable, true);
+		assert.strictEqual(resOrdinary, true);
+		assert.strictEqual(draftCreateCount, 1, 'overlapping cancellable + ordinary open must create only 1 draft');
+		assert.strictEqual(draftGroup.editors.length, 1);
+
+		// Cancelled-first case: cancellable open cancels during async info fetch -> ordinary open retries and creates 1 draft.
+		draftGroup.editors = [];
+		draftGroup.activeEditor = undefined;
+		draftCreateCount = 0;
+		let stillCurrent = true;
+		let infoCallCount = 0;
+		inst.stub(ICommandService, {
+			executeCommand: async (cmd: string) => {
+				if (cmd === 'aexus.agentEngines.info') {
+					infoCallCount++;
+					if (infoCallCount === 1) {
+						await new Promise<void>(resolve => { overlapInfoGate = resolve; });
+					}
+					return undefined;
+				}
+				return undefined;
+			},
+		});
+		const pCancelled = openNativeEditor(inst, 'aexus-codex', folder, overlapTarget, () => stillCurrent);
+		const pWaitingOrdinary = openNativeEditor(inst, 'aexus-codex', folder, overlapTarget);
+		await new Promise<void>(resolve => setTimeout(resolve, 0));
+		stillCurrent = false;
+		overlapInfoGate?.();
+		const [resCancelled, resRetried] = await Promise.all([pCancelled, pWaitingOrdinary]);
+		assert.strictEqual(resCancelled, true);
+		assert.strictEqual(resRetried, true);
+		assert.strictEqual(draftCreateCount, 1, 'ordinary open waiting on a cancelled open must fall through and create 1 draft');
+		assert.strictEqual(draftGroup.editors.length, 1);
 	});
 });

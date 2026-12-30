@@ -4,13 +4,14 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { RunOnceScheduler } from '../../../../base/common/async.js';
-import { Disposable, DisposableStore, IDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { isEqual } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
+import { cancelPendingCodexNavigation, clearCodexWebviewNavigation, clearProvisionalDraftEditor, ensureCodexWebviewReadinessTracked } from './adeNativeEditor.js';
 import { IAdeSessionsService, isGenericSessionTitle } from './adeSessionsService.js';
 
 export const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
@@ -19,7 +20,6 @@ export const CLAUDE_PANEL_VIEW_TYPE = 'mainThreadWebview-claudeVSCodePanel';
 const CODEX_BIND_REQUEST_METHODS = new Set(['thread/start', 'thread/startAeon', 'thread/fork', 'thread/resume']);
 const CODEX_MULTI_THREAD_METHODS = new Set(['thread/list', 'thread/archive', 'thread/unarchive', 'thread/search', 'thread/delete']);
 const CODEX_DIRECT_CONVERSATION_MESSAGE_TYPES = new Set(['show-diff', 'show-plan-summary', 'update-diff-if-open']);
-const CODEX_LOCAL_ROUTE_UUID_RE = /\/local\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
 const CODEX_CHUNK_INSPECT_MAX_BYTES = 16_384;
 const PENDING_REQUEST_TTL_MS = 60_000;
 const MAX_PENDING_REQUESTS = 64;
@@ -592,7 +592,22 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 		if (input.isDisposed()) {
 			return;
 		}
+		clearProvisionalDraftEditor(input);
+		const previousKey = input.agentSessionResource?.toString()
+			?? (input.viewType === CODEX_EDITOR_VIEW_TYPE
+				&& input.resource?.scheme === 'openai-codex'
+				&& input.resource.authority === 'route'
+				&& input.resource.path.startsWith('/local/')
+				? `aexus-codex:${input.resource.path.slice('/local'.length)}`
+				: undefined);
 		const alreadyBound = Boolean(input.agentSessionResource && isEqual(input.agentSessionResource, resource));
+		if (input.viewType === CODEX_EDITOR_VIEW_TYPE) {
+			if (previousKey && previousKey !== resource.toString()) {
+				cancelPendingCodexNavigation(input.webview);
+			} else {
+				cancelPendingCodexNavigation(input.webview, resource);
+			}
+		}
 		if (!alreadyBound) {
 			input.agentSessionResource = resource;
 		}
@@ -748,6 +763,8 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 
 	private attachCodex(input: WebviewInput, store: DisposableStore): void {
 		const pendingRequests = new Map<string, number>();
+		ensureCodexWebviewReadinessTracked(input, input.webview);
+		store.add(toDisposable(() => clearCodexWebviewNavigation(input.webview)));
 
 		if (input.webview.onDidChangeHtml) {
 			store.add(input.webview.onDidChangeHtml(html => {
@@ -844,12 +861,11 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 				return;
 			}
 			if (msg.type === 'navigate-in-new-editor-tab') {
-				if (msg.replaceCurrentEditor === true && typeof msg.path === 'string') {
-					const routeMatch = CODEX_LOCAL_ROUTE_UUID_RE.exec(msg.path);
-					if (routeMatch?.[1]) {
-						this.bindInput(input, URI.from({ scheme: 'aexus-codex', path: '/' + routeMatch[1] }));
-					}
-				}
+				// Never bind the source tab to the destination route here: when
+				// replaceCurrentEditor is true, the Codex extension executes
+				// `await vscode.open(newUri); sourcePanel.dispose();`. Binding the
+				// dying source tab beforehand makes editorCommands.ts deduplicate
+				// vscode.open against it and then dispose the tab immediately.
 				return;
 			}
 			if (msg.type === 'vscode-capn-rpc-message') {

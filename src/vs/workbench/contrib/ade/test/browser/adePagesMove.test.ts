@@ -23,7 +23,7 @@ import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { GroupDirection, GroupLocation, IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
 import { columnToEditorGroup, editorGroupToColumn, isAgentSessionEditorInput } from '../../../../services/editor/common/editorGroupColumn.js';
 import { findGroup } from '../../../../services/editor/common/editorGroupFinder.js';
-import { SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
+import { IEditorService, SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { IViewsService } from '../../../../services/views/common/viewsService.js';
 import { createEditorPart, registerTestEditor, TestEditorInput, workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
@@ -38,7 +38,7 @@ import { IOverlayWebview } from '../../../webview/browser/webview.js';
 import { WebviewInput } from '../../../webviewPanel/browser/webviewEditorInput.js';
 import { IWebviewWorkbenchService } from '../../../webviewPanel/browser/webviewWorkbenchService.js';
 import '../../browser/adeControl.js';
-import { AdePageTab } from '../../browser/adePageTab.js';
+import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
 import { ADE_MAIN_PAGES_BACKUP_KEY, AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
 import {
@@ -48,6 +48,10 @@ import {
 	HIDDEN_PAGE_IDLE_EVICT_MS,
 	MRU_GRACE_PERIOD_MS,
 } from '../../browser/adeSessionHibernation.js';
+import { IExtensionService } from '../../../../services/extensions/common/extensions.js';
+import { INotificationService } from '../../../../../platform/notification/common/notification.js';
+import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
+import { editorCodexHostQuery, isProvisionalDraftEditor, markProvisionalDraftEditor, openNativeEditor } from '../../browser/adeNativeEditor.js';
 import { CODEX_EDITOR_VIEW_TYPE } from '../../browser/adeNativeSessionBinder.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor } from '../../browser/adeSessionsService.js';
 import { IAdeProjectsService } from '../../common/ade.js';
@@ -986,5 +990,281 @@ suite('AdePages', () => {
 		assert.strictEqual(page2Group.pageHidden, false);
 		assert.strictEqual((sideGroup as { readonly pageHidden?: boolean }).pageHidden, false);
 		assert.strictEqual(page3Group.pageHidden, true);
+	});
+
+	test('AdePages loadTab borrowing a live Codex singleton from a hidden page posts navigate-to-route', async () => {
+		const { inst, part, adePages, run, addPage } = await setupPages();
+		await adePages.waitForRestoredForTest();
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		suiteStore.add(registerTestEditor('adePagesCodexBorrowTest', [new SyncDescriptor(CustomEditorInput)]));
+		const codexId = '01a2c1f0-5a72-7000-8000-0000000000f1';
+		const sessionRes = URI.from({ scheme: 'aexus-codex', path: '/' + codexId });
+		const posted: unknown[] = [];
+		const mockWebview = new class extends mock<IOverlayWebview>() {
+			override postMessage = async (msg: unknown) => { posted.push(msg); return true; };
+			override dispose() { }
+		};
+		const liveCodex = suiteStore.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${codexId}`),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Codex Borrow',
+			webviewTitle: 'Codex Borrow',
+			iconPath: undefined,
+		}, mockWebview, {}));
+		liveCodex.agentSessionResource = sessionRes;
+
+		const page1Group = part.activeGroup;
+		await page1Group.openEditor(liveCodex, { pinned: true });
+		const page2Group = await addPage('Page2');
+		await run('switch', 'Page2');
+		assert.notStrictEqual(page2Group, page1Group);
+
+		const placeholder = suiteStore.add(inst.createInstance(AdePageTab, {
+			resource: sessionRes,
+			label: 'Codex Borrow',
+			engineId: 'aexus-codex',
+			projectUri,
+			nativeId: codexId,
+		}));
+		await page2Group.openEditor(placeholder, { pinned: true });
+		await timeout(30);
+
+		assert.strictEqual(page2Group.editors.includes(liveCodex), true, 'live Codex singleton must be borrowed into Page2');
+		assert.deepStrictEqual(posted, [{ type: 'navigate-to-route', path: `/local/${codexId}` }]);
+		for (const ed of page1Group.editors) {
+			if (ed instanceof AdePageTab) {
+				suiteStore.add(ed);
+			}
+		}
+
+		// Scheduled dedup must keep BOTH a hostless bound `/extension/panel/new` Codex editor
+		// AND a `?hostId=host-b` bound Codex editor open on the same page!
+		const hostBId = '01a2c1f0-5a72-7000-8000-0000000000f2';
+		const hostBSession = URI.from({ scheme: 'aexus-codex', path: '/' + hostBId });
+		const hostlessBound = suiteStore.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#hostless-dedup'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Hostless',
+			webviewTitle: 'Hostless',
+			iconPath: undefined,
+		}, new class extends mock<IOverlayWebview>() { override dispose() { } }, {}));
+		hostlessBound.agentSessionResource = hostBSession;
+		const hostBBound = suiteStore.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${hostBId}?hostId=host-b`),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Host B',
+			webviewTitle: 'Host B',
+			iconPath: undefined,
+		}, new class extends mock<IOverlayWebview>() { override dispose() { } }, {}));
+		hostBBound.agentSessionResource = hostBSession;
+
+		await page2Group.openEditor(hostlessBound, { pinned: true });
+		await page2Group.openEditor(hostBBound, { pinned: true });
+		await timeout(30);
+		assert.strictEqual(page2Group.editors.includes(hostlessBound), true, 'hostless bound Codex tab must remain open');
+		assert.strictEqual(page2Group.editors.includes(hostBBound), true, 'host-scoped Host B Codex tab must NOT be closed by scheduled dedup');
+
+		// Copying Host B `threadAccess=ro` alongside competing Host A / hostless / Host B `threadAccess=rw`
+		// preserves exact `codexHostQuery` on the AdePageTab placeholder and borrows ONLY Host B `threadAccess=ro`!
+		const scopedId = '01a2c1f0-5a72-7000-8000-0000000000f3';
+		const scopedSession = URI.from({ scheme: 'aexus-codex', path: '/' + scopedId });
+		const makeScopedCodex = (name: string, query: string, sink: unknown[]) => {
+			const ed = suiteStore.add(inst.createInstance(CustomEditorInput, {
+				resource: URI.parse(query ? `openai-codex://route/local/${scopedId}?${query}` : `openai-codex://route/local/${scopedId}`),
+				viewType: CODEX_EDITOR_VIEW_TYPE,
+				preferredName: name,
+				webviewTitle: name,
+				iconPath: undefined,
+			}, new class extends mock<IOverlayWebview>() {
+				override postMessage = async (msg: unknown) => { sink.push(msg); return true; };
+				override dispose() { }
+			}, {}));
+			ed.agentSessionResource = scopedSession;
+			return ed;
+		};
+		const hostlessPosted: unknown[] = [];
+		const hostAPosted: unknown[] = [];
+		const hostBRwPosted: unknown[] = [];
+		const hostBRoPosted: unknown[] = [];
+		const competingHostless = makeScopedCodex('Scoped Hostless', '', hostlessPosted);
+		const competingHostA = makeScopedCodex('Scoped Host A', 'hostId=host-a&threadAccess=ro', hostAPosted);
+		const competingHostBRw = makeScopedCodex('Scoped Host B RW', 'hostId=host-b&threadAccess=rw', hostBRwPosted);
+		const targetHostBRo = makeScopedCodex('Scoped Host B RO', 'hostId=host-b&threadAccess=ro', hostBRoPosted);
+		await page2Group.openEditor(competingHostless, { pinned: true });
+		await page2Group.openEditor(competingHostA, { pinned: true });
+		await page2Group.openEditor(competingHostBRw, { pinned: true });
+		await page2Group.openEditor(targetHostBRo, { pinned: true });
+
+		// Copy targetHostBRo to Page3 via AdePages copy command (preserving exact codexHostQuery).
+		await run('copy', 'Scoped Host B RO', '--to', 'Page3', '--create');
+		const page3Group = part.groups.find(g => g !== page1Group && g !== page2Group)!;
+		assert.ok(page3Group);
+		const copiedPlaceholder = page3Group.editors.find(e => e instanceof AdePageTab) as AdePageTab | undefined;
+		assert.ok(copiedPlaceholder, 'copy must create an AdePageTab placeholder on Page3');
+		assert.strictEqual(copiedPlaceholder.session.codexHostQuery, 'hostId=host-b&threadAccess=ro');
+		// Verify AdePageTabSerializer round-trips codexHostQuery cleanly.
+		const serialized = new AdePageTabSerializer().serialize(copiedPlaceholder);
+		const deserialized = suiteStore.add(new AdePageTabSerializer().deserialize(inst, serialized) as AdePageTab);
+		assert.strictEqual(deserialized.session.codexHostQuery, 'hostId=host-b&threadAccess=ro');
+
+		await run('switch', 'Page3');
+		await timeout(180);
+		assert.strictEqual(page3Group.editors.includes(targetHostBRo), true, 'must borrow ONLY exact Host B threadAccess=ro singleton');
+		assert.strictEqual(page3Group.editors.includes(competingHostless), false);
+		assert.strictEqual(page3Group.editors.includes(competingHostA), false);
+		assert.strictEqual(page3Group.editors.includes(competingHostBRw), false);
+		assert.deepStrictEqual(hostBRoPosted, [{ type: 'navigate-to-route', path: `/local/${scopedId}?hostId=host-b&threadAccess=ro` }]);
+		assert.strictEqual(hostlessPosted.length, 0);
+		assert.strictEqual(hostAPosted.length, 0);
+		assert.strictEqual(hostBRwPosted.length, 0);
+		for (const ed of page2Group.editors) {
+			if (ed instanceof AdePageTab) {
+				suiteStore.add(ed);
+			}
+		}
+
+		// A2: Moving Host B `ro` onto a page containing Host B `rw` keeps BOTH open (never closes `ro` as a duplicate),
+		//     copying a live scoped provisional draft preserves BOTH `codexHostQuery` and `provisional`,
+		//     and profile backup v2 + restore preserves BOTH `ro`/`rw` and live provisional draft scope/flag!
+		await run('switch', 'Page2');
+		await run('move', 'Scoped Host B RO', '--from', 'Page3', '--to', 'Page2');
+		assert.strictEqual(page2Group.editors.includes(competingHostBRw), true, 'Host B rw must remain on Page2');
+		assert.strictEqual(page2Group.editors.includes(targetHostBRo), true, 'Host B ro must move onto Page2 alongside rw without being closed as duplicate');
+
+		const liveDraftId = '01a2c1f0-5a72-7000-8000-0000000000f9';
+		const liveDraftSession = URI.from({ scheme: 'aexus-codex', path: '/' + liveDraftId });
+		const liveScopedDraft = suiteStore.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#live-scoped-draft'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Live Scoped Draft',
+			webviewTitle: 'Live Scoped Draft',
+			iconPath: undefined,
+		}, new class extends mock<IOverlayWebview>() {
+			override postMessage = async () => true;
+			override dispose() { }
+		}, {}));
+		markProvisionalDraftEditor(liveScopedDraft, liveDraftSession, 'hostId=host-b&threadAccess=ro');
+		await page2Group.openEditor(liveScopedDraft, { pinned: true });
+
+		await run('copy', 'Live Scoped Draft', '--from', 'Page2', '--to', 'Page3');
+		const copiedDraftPlaceholder = page3Group.editors.find(
+			(e): e is AdePageTab => e instanceof AdePageTab && e.session.resource.toString() === liveDraftSession.toString(),
+		);
+		assert.ok(copiedDraftPlaceholder, 'copying a live scoped provisional draft must create an AdePageTab on Page3');
+		suiteStore.add(copiedDraftPlaceholder);
+		assert.strictEqual(copiedDraftPlaceholder.session.codexHostQuery, 'hostId=host-b&threadAccess=ro', 'copied live draft must preserve codexHostQuery');
+		assert.strictEqual(copiedDraftPlaceholder.session.provisional, true, 'copied live draft must preserve provisional=true');
+
+		// Trigger profile backup flush and verify snapshot stores both `ro` and `rw` with distinct `codexHostQuery`,
+		// plus the live scoped provisional draft with `provisional: true` and `codexHostQuery`,
+		// and restoring from backup recreates distinct `AdePageTab` placeholders for all of them!
+		adePages.flushProfileBackupForTest();
+		const backupStorage = inst.get(IStorageService);
+		const rawBackup = backupStorage.getObject<{ pages?: Array<{ name: string; tabs: Array<{ uri: string; codexHostQuery?: string; provisional?: boolean }> }> }>(ADE_MAIN_PAGES_BACKUP_KEY, StorageScope.PROFILE);
+		const page2Backup = rawBackup?.pages?.find(p => p.name === 'Page2');
+		const backedUpScoped = (page2Backup?.tabs ?? []).filter(t => t.uri === scopedSession.toString());
+		const backedUpQueries = backedUpScoped.map(t => t.codexHostQuery ?? '').sort();
+		assert.ok(backedUpQueries.includes('hostId=host-b&threadAccess=ro'), 'backup must preserve Host B ro codexHostQuery');
+		assert.ok(backedUpQueries.includes('hostId=host-b&threadAccess=rw'), 'backup must preserve Host B rw codexHostQuery');
+		const backedUpDraft = (page2Backup?.tabs ?? []).find(t => t.uri === liveDraftSession.toString()) as { uri: string; codexHostQuery?: string; provisional?: boolean; nativeId?: string } | undefined;
+		assert.strictEqual(backedUpDraft?.provisional, true, 'backup must preserve provisional=true on live provisional draft');
+		assert.strictEqual(backedUpDraft?.codexHostQuery, 'hostId=host-b&threadAccess=ro', 'backup must preserve codexHostQuery on live provisional draft');
+		assert.strictEqual(backedUpDraft?.nativeId, liveDraftId, 'backup must preserve derivable nativeId on live provisional Codex draft');
+
+		// Verify AdePages.loadTab() reopening for BOTH the derived-nativeId-present backup AND the nativeId-stripped backup
+		// with NO cached session metadata and undefined info lookup: both must open /extension/panel/new (never /local/<placeholder>)
+		// while preserving codexHostQuery and provisional state!
+		const backupWithoutDraftNativeId = structuredClone(rawBackup);
+		const page2BackupClone = backupWithoutDraftNativeId?.pages?.find(p => p.name === 'Page2');
+		const draftBackupClone = (page2BackupClone?.tabs ?? []).find(t => t.uri === liveDraftSession.toString()) as { nativeId?: string } | undefined;
+		if (draftBackupClone) {
+			delete draftBackupClone.nativeId;
+		}
+
+		const verifyBackupRestoreAndReopen = async (backupPayload: typeof rawBackup, expectedNativeId: string | undefined, tag: string) => {
+			const restoreStore = suiteStore.add(new DisposableStore());
+			const restoreInst = workbenchInstantiationService(undefined, restoreStore);
+			const restoreStorage = restoreInst.get(IStorageService);
+			const primaryWsUri = URI.file('/appdata/Projects/default/projects.code-workspace');
+			restoreStorage.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, primaryWsUri.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+			restoreStorage.store(ADE_MAIN_PAGES_BACKUP_KEY, backupPayload, StorageScope.PROFILE, StorageTarget.MACHINE);
+			restoreInst.stub(IWorkspaceContextService, new TestContextService(new Workspace('primary', [], primaryWsUri)));
+			restoreInst.stub(ICommandService, { executeCommand: async () => undefined });
+			restoreInst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+			restoreInst.stub(IExtensionService, {
+				getExtension: (async () => ({ identifier: { value: 'openai.chatgpt', _lower: 'openai.chatgpt' }, extensionLocation: URI.file('/ext/codex') })) as unknown as IExtensionService['getExtension'],
+				activateById: async () => undefined,
+			});
+			restoreInst.stub(IProjectNavigationService, { bindCodingAgentProject: () => { } });
+			restoreInst.stub(INotificationService, { warn: () => { }, error: () => { }, status: () => ({ close: () => { } }) });
+			restoreInst.stub(IAdeSessionsService, {
+				onDidChangeEngines: Event.None,
+				getEngineName: () => 'Codex',
+				getIcon: () => undefined,
+				getSessionMeta: () => undefined,
+				catalog: async () => [],
+				openNativeEditor: (engineId: string, project?: URI, target?: { resource: URI; nativeId?: string; label?: string; provisional?: boolean; unmaterialized?: boolean; codexHostQuery?: string }, isCurrent?: () => boolean) =>
+					openNativeEditor(restoreInst, engineId, project, target, isCurrent),
+			});
+			restoreInst.stub(IViewsService, {});
+			restoreInst.stub(IChatService, {});
+			restoreInst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+			restoreStore.add(registerTestEditor(`adePagesBackupScopeRestore_${tag}`, [new SyncDescriptor(AdePageTab), new SyncDescriptor(CustomEditorInput)]));
+			const restoredPart = await createEditorPart(restoreInst, restoreStore);
+			restoreInst.stub(IEditorGroupsService, restoredPart);
+			const reopenedDraftUris: URI[] = [];
+			let reopenedDraftInput: CustomEditorInput | undefined;
+			restoreInst.stub(IEditorService, {
+				openEditor: async (input: { resource?: URI }) => {
+					if (input.resource) {
+						reopenedDraftUris.push(input.resource);
+					}
+					const created = restoreStore.add(restoreInst.createInstance(CustomEditorInput, {
+						resource: input.resource!,
+						viewType: CODEX_EDITOR_VIEW_TYPE,
+						preferredName: 'Reopened Scoped Draft',
+						webviewTitle: 'Reopened Scoped Draft',
+						iconPath: undefined,
+					}, new class extends mock<IOverlayWebview>() {
+						override postMessage = async () => true;
+						override dispose() { }
+					}, {}));
+					reopenedDraftInput = created;
+					await restoredPart.activeGroup.openEditor(created, { pinned: true });
+					return { input: created };
+				},
+			} as unknown as IEditorService);
+			const restoredPages = restoreStore.add(restoreInst.createInstance(AdePages));
+			await restoredPart.whenRestored;
+			await restoredPages.waitForRestoredForTest();
+			for (const group of restoredPart.groups) {
+				for (const editor of group.editors) {
+					restoreStore.add(editor);
+				}
+			}
+			const restoredTabs = restoredPart.groups.flatMap(g => g.editors).filter((e): e is AdePageTab => e instanceof AdePageTab && e.session.resource.toString() === scopedSession.toString());
+			const restoredQueries = restoredTabs.map(t => t.session.codexHostQuery ?? '').sort();
+			assert.ok(restoredQueries.includes('hostId=host-b&threadAccess=ro'), `[${tag}] restore must recreate Host B ro AdePageTab`);
+			assert.ok(restoredQueries.includes('hostId=host-b&threadAccess=rw'), `[${tag}] restore must recreate Host B rw AdePageTab`);
+			const restoredDraftTab = restoredPart.groups.flatMap(g => g.editors).find((e): e is AdePageTab => e instanceof AdePageTab && e.session.resource.toString() === liveDraftSession.toString());
+			assert.ok(restoredDraftTab, `[${tag}] restore must recreate live scoped provisional draft AdePageTab`);
+			assert.strictEqual(restoredDraftTab.session.provisional, true, `[${tag}] restored draft AdePageTab must preserve provisional=true`);
+			assert.strictEqual(restoredDraftTab.session.codexHostQuery, 'hostId=host-b&threadAccess=ro', `[${tag}] restored draft AdePageTab must preserve codexHostQuery`);
+			assert.strictEqual(restoredDraftTab.session.nativeId, expectedNativeId, `[${tag}] restored draft nativeId mismatch`);
+
+			// Activate the restored provisional AdePageTab -> triggers AdePages.loadTab() with no metadata & undefined info lookup.
+			const restoredDraftGroup = restoredPart.groups.find(g => g.editors.includes(restoredDraftTab))!;
+			restoredPart.activateGroup(restoredDraftGroup.id, true);
+			await restoredDraftGroup.openEditor(restoredDraftTab, { pinned: true });
+			await timeout(180);
+			assert.strictEqual(reopenedDraftUris.length, 1, `[${tag}] restored provisional draft must reopen cleanly`);
+			assert.strictEqual(reopenedDraftUris[0].path, '/extension/panel/new', `[${tag}] reopened provisional draft must open /extension/panel/new, never /local/<placeholder>`);
+			assert.ok(reopenedDraftInput, `[${tag}] reopened provisional draft must create a live Codex editor`);
+			assert.strictEqual(isProvisionalDraftEditor(reopenedDraftInput), true, `[${tag}] reopened draft must remain marked provisional`);
+			assert.strictEqual(editorCodexHostQuery(reopenedDraftInput), 'hostId=host-b&threadAccess=ro', `[${tag}] reopened draft must preserve codexHostQuery`);
+		};
+
+		await verifyBackupRestoreAndReopen(rawBackup, liveDraftId, 'withDerivedNativeId');
+		await verifyBackupRestoreAndReopen(backupWithoutDraftNativeId, undefined, 'withoutNativeId');
 	});
 });

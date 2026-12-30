@@ -19,6 +19,7 @@ import { IQuickInputService, IQuickPickItem, IQuickPickSeparator } from '../../.
 import { IWorkspaceContextService } from '../../../../platform/workspace/common/workspace.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
+import { isProvisionalDraftEditor, nativeSessionResource, navigateCodexEditorToConversation } from './adeNativeEditor.js';
 import { IAdeSessionsService, openAgentSessionInEditor } from './adeSessionsService.js';
 import { ChatSessionStatus, IChatSessionsService } from '../../chat/common/chatSessionsService.js';
 import { ITerminalService } from '../../terminal/browser/terminal.js';
@@ -28,6 +29,7 @@ export const AEXUS_OMNI_JUMP_COMMAND_ID = 'aexus.omniJump';
 export const AEXUS_NEXT_PENDING_SESSION_COMMAND_ID = 'aexus.nextPendingSession';
 export const AEXUS_TOGGLE_COMPLETION_CHIME_COMMAND_ID = 'aexus.ade.toggleCompletionChime';
 export const AEXUS_COMPLETION_CHIME_CONFIG_KEY = 'aexus.ade.completionChime';
+export const AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY = 'aexus.ade.muteAllAudio';
 
 interface IOmniJumpItem extends IQuickPickItem {
 	readonly kind: 'host' | 'folder' | 'terminal' | 'editor';
@@ -54,7 +56,7 @@ async function getCachedCloudHosts(cloudHosts: IAdeCloudHostBackendService | und
 	return cachedHosts;
 }
 
-function buildOmniJumpItems(
+export function buildOmniJumpItems(
 	query: string,
 	projects: IAdeProjectsService | undefined,
 	editors: IAdeEditorService | undefined,
@@ -148,7 +150,15 @@ function buildOmniJumpItems(
 				description: editor.getDescription() || formatProjectDisplayPath(resource),
 				iconClass: ThemeIcon.asClassName(Codicon.file),
 				run: async side => {
-					await editorService.openEditor({ resource, options: { pinned: true } }, side ? SIDE_GROUP : undefined);
+					const pane = await editorService.openEditor({ resource, options: { pinned: true } }, side ? SIDE_GROUP : undefined);
+					const targetEditor = pane?.input ?? editor;
+					if (isProvisionalDraftEditor(targetEditor) || isProvisionalDraftEditor(editor)) {
+						return;
+					}
+					const sessionRes = nativeSessionResource(targetEditor) ?? nativeSessionResource(editor);
+					if (sessionRes?.scheme === 'aexus-codex') {
+						navigateCodexEditorToConversation(targetEditor, sessionRes);
+					}
 				},
 			});
 		}
@@ -265,7 +275,15 @@ registerAction2(class ToggleAdeCompletionChimeAction extends Action2 {
 	async run(accessor: ServicesAccessor): Promise<void> {
 		const config = accessor.get(IConfigurationService);
 		const notifications = accessor.get(INotificationService);
-		const current = config.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) !== false;
+		if (config.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) !== false) {
+			notifications.status(
+				`$(mute) ${localize('adeAllAudioMuted', "All audio is muted (aexus.ade.muteAllAudio)")}`,
+				{ hideAfter: 2500 },
+			);
+			return;
+		}
+		const current = config.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) === false
+			&& config.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) === true;
 		const next = !current;
 		await config.updateValue(AEXUS_COMPLETION_CHIME_CONFIG_KEY, next, ConfigurationTarget.USER);
 		notifications.status(
@@ -339,7 +357,11 @@ export class AdeCompletionChimeContribution extends Disposable implements IWorkb
 					pendingSessions.delete(key);
 				}
 			}
-			if (completed && configuration.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) !== false) {
+			if (
+				completed
+				&& configuration.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) === false
+				&& configuration.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) === true
+			) {
 				playSoftCompletionChime();
 			}
 		}));

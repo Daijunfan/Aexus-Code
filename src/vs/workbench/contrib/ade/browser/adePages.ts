@@ -37,8 +37,18 @@ import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { IAdeInterruptedSessionsService } from './adeInterruptedSessions.js';
+import { editorCodexHostQuery, isProvisionalDraftEditor, navigateCodexEditorToConversation, normalizeCodexHostQuery, sanitizeCodexConversationId } from './adeNativeEditor.js';
 import { AdePageTab } from './adePageTab.js';
 import { borrowSingletonSessionEditor, IAdeEngineSession, IAdeSessionsService, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
+
+function editorDedupKey(editor: EditorInput): string | undefined {
+	const base = sessionKey(editor);
+	if (!base) {
+		return undefined;
+	}
+	const query = editorCodexHostQuery(editor);
+	return query ? `${base}\0${query}` : base;
+}
 
 const key = 'aexus.mainPages.v1';
 export const ADE_MAIN_PAGES_BACKUP_KEY = 'aexus.mainPagesBackup.v2';
@@ -59,6 +69,7 @@ interface IPersistedPageTabBackup {
 	readonly projectUri?: string;
 	readonly nativeId?: string;
 	readonly provisional?: boolean;
+	readonly codexHostQuery?: string;
 	readonly sticky: boolean;
 	readonly active?: boolean;
 }
@@ -380,10 +391,12 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				const active = group?.activeEditor === editor;
 				const sKey = sessionKey(editor);
 				if (sKey) {
-					if (seenKeys.has(sKey)) {
+					const dedupKey = editorDedupKey(editor) ?? sKey;
+					if (seenKeys.has(dedupKey)) {
 						continue;
 					}
-					seenKeys.add(sKey);
+					seenKeys.add(dedupKey);
+					const codexHostQuery = editorCodexHostQuery(editor) || undefined;
 					if (editor instanceof AdePageTab) {
 						tabs.push({
 							kind: 'session',
@@ -393,19 +406,24 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 							projectUri: editor.session.projectUri.toString(),
 							nativeId: editor.session.nativeId,
 							provisional: editor.session.provisional,
+							...(codexHostQuery ? { codexHostQuery } : {}),
 							sticky,
 							active,
 						});
 					} else {
 						const parsed = URI.parse(sKey);
 						const meta = this.sessions.getSessionMeta?.(parsed);
+						const provisional = isProvisionalDraftEditor(editor) || meta?.provisional || undefined;
+						const nativeId = meta?.nativeId || (parsed.scheme === 'aexus-codex' ? sanitizeCodexConversationId(parsed.path.replace(/^\/+/, '')) : undefined);
 						tabs.push({
 							kind: 'session',
 							uri: sKey,
 							label: this.sessions.getSessionTitle?.(parsed) || editor.getName() || meta?.label || sKey,
 							engineId: meta?.engineId || parsed.scheme,
 							projectUri: meta?.projectUri?.toString() || URI.from({ scheme: Schemas.file, path: '/' }).toString(),
-							nativeId: meta?.nativeId,
+							nativeId,
+							...(provisional ? { provisional } : {}),
+							...(codexHostQuery ? { codexHostQuery } : {}),
 							sticky,
 							active,
 						});
@@ -512,13 +530,15 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 						} catch {
 							continue;
 						}
+						const codexHostQuery = normalizeCodexHostQuery(savedTab.codexHostQuery) || undefined;
 						const tabInput = this.factory.createInstance(AdePageTab, {
 							resource,
 							projectUri,
 							label: savedTab.label || resource.path,
 							engineId: savedTab.engineId || resource.scheme,
 							nativeId: savedTab.nativeId,
-							provisional: savedTab.provisional,
+							provisional: Boolean(savedTab.provisional),
+							...(codexHostQuery ? { codexHostQuery } : {}),
 							hibernated: true,
 						});
 						await targetGroup.openEditor(tabInput, {
@@ -761,7 +781,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			}
 
 			const source = this.part.getGroup(tab.id)!;
-			const duplicate = info.uri ? this.listedTabs(page).find(t => tabKey(t.editor) === info.uri) : undefined;
+			const moveKey = editorDedupKey(tab.editor) ?? tabKey(tab.editor);
+			const duplicate = moveKey ? this.listedTabs(page).find(t => (editorDedupKey(t.editor) ?? tabKey(t.editor)) === moveKey) : undefined;
 			const destination = duplicate ? this.part.getGroup(duplicate.id)! : this.group(page);
 			if (duplicate && (tab.editor instanceof AdePageTab || !(duplicate.editor instanceof AdePageTab))) {
 				const closed = tab.editor instanceof ChatEditorInput
@@ -788,12 +809,16 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const key = sessionKey(editor);
 		if (!key) { return undefined; }
 		const resource = URI.parse(key);
+		const codexHostQuery = editorCodexHostQuery(editor) || undefined;
+		const provisional = editor instanceof AdePageTab
+			? editor.session.provisional
+			: (isProvisionalDraftEditor(editor) || undefined);
 		if (editor instanceof AdePageTab) {
-			return { ...editor.session, label: this.sessions.getSessionTitle?.(resource) || editor.session.label };
+			return { ...editor.session, ...(codexHostQuery ? { codexHostQuery } : {}), label: this.sessions.getSessionTitle?.(resource) || editor.session.label };
 		}
 		const meta = this.sessions.getSessionMeta?.(resource);
 		if (meta) {
-			return { ...meta, label: this.sessions.getSessionTitle?.(resource) || meta.label || editor.getName() };
+			return { ...meta, ...(provisional ? { provisional } : {}), ...(codexHostQuery ? { codexHostQuery } : {}), label: this.sessions.getSessionTitle?.(resource) || meta.label || editor.getName() };
 		}
 		const info = await Promise.resolve(this.factory.invokeFunction(accessor => {
 			try {
@@ -804,6 +829,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		})).catch(() => undefined);
 		return {
 			...info,
+			...(provisional ? { provisional } : {}),
+			...(codexHostQuery ? { codexHostQuery } : {}),
 			resource,
 			label: this.sessions.getSessionTitle?.(resource) || info?.label || editor.getName(),
 			engineId: info?.engineId || resource.scheme,
@@ -842,7 +869,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			}
 			const sourcePage = this.owner(tab.id)!;
 			const info = describeTab(tab, this.part.getGroup(tab.id));
-			const uri = sessionKey(tab.editor);
+			const uri = editorDedupKey(tab.editor);
 			if (!uri) {
 				skipped.push({ ref: typeof request === 'string' ? request : info.uri ?? info.title, reason: 'not-session' });
 				continue;
@@ -1054,7 +1081,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private openSessionsOnPage(page: Page) {
 		const open = new Map<string, Tab>();
 		for (const tab of this.tabs(page)) {
-			const key = sessionKey(tab.editor);
+			const key = editorDedupKey(tab.editor);
 			if (!key) { continue; }
 			const existing = open.get(key);
 			if (!existing) {
@@ -1074,11 +1101,11 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		return open;
 	}
 
-	private findSingletonOnOtherPages(currentPage: Page, uri: string): Tab | undefined {
+	private findSingletonOnOtherPages(currentPage: Page, dedupKey: string): Tab | undefined {
 		for (const page of this.pages) {
 			if (page === currentPage) { continue; }
 			for (const tab of this.tabs(page)) {
-				if (sessionKey(tab.editor) === uri && isSingletonSessionEditor(tab.editor)) {
+				if (isSingletonSessionEditor(tab.editor) && editorDedupKey(tab.editor) === dedupKey) {
 					return tab;
 				}
 			}
@@ -1090,8 +1117,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	private listedTabs(page: Page) {
 		const tabs = this.tabs(page);
 		if (!this.opening.size) { return tabs; }
-		const resolved = new Set(tabs.filter(({ editor }) => !(editor instanceof AdePageTab)).map(({ editor }) => sessionKey(editor)));
-		return tabs.filter(({ editor }) => !(editor instanceof AdePageTab) || !resolved.has(sessionKey(editor)));
+		const resolved = new Set(tabs.filter(({ editor }) => !(editor instanceof AdePageTab)).map(({ editor }) => editorDedupKey(editor)));
+		return tabs.filter(({ editor }) => !(editor instanceof AdePageTab) || !resolved.has(editorDedupKey(editor)));
 	}
 
 	// Allow the same session to stay open across multiple pages; only deduplicate
@@ -1100,7 +1127,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		for (const page of this.pages) {
 			const open = this.openSessionsOnPage(page);
 			for (const { id, editor } of this.tabs(page)) {
-				const key = sessionKey(editor);
+				const key = editorDedupKey(editor);
 				const keep = key && open.get(key);
 				if (!keep || this.opening.has(editor) || editor.isDirty()) { continue; }
 				if (keep.id === id && keep.editor === editor) { continue; }
@@ -1133,18 +1160,21 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		const sticky = Boolean(group.isSticky?.(tab));
 		this.opening.add(tab);
 		try {
-			const uri = sessionKey(tab);
+			const dedupKey = editorDedupKey(tab);
 			const page = this.owner(group.id) ?? this.current;
 			// 1. If already resolved on this same page, reveal it and close this placeholder.
-			const onSamePage = uri && this.openSessionsOnPage(page).get(uri);
+			const onSamePage = dedupKey && this.openSessionsOnPage(page).get(dedupKey);
 			if (onSamePage && onSamePage.editor !== tab) {
 				await this.part.getGroup(onSamePage.id)?.openEditor(onSamePage.editor, { pinned: true });
+				if (tab.session.resource.scheme === 'aexus-codex' && !tab.session.unmaterialized && !tab.session.provisional) {
+					navigateCodexEditorToConversation(onSamePage.editor, tab.session.nativeId ?? tab.session.resource);
+				}
 				await group.closeEditor(tab, { preserveFocus: true });
 				return;
 			}
 			// 2. If a single-instance panel (Claude/Codex/Pi/OpenCode/Kilo) is live on another page,
 			//    borrow it seamlessly while leaving a lightweight placeholder on that hidden page.
-			const otherSingleton = uri && this.findSingletonOnOtherPages(page, uri);
+			const otherSingleton = dedupKey && this.findSingletonOnOtherPages(page, dedupKey);
 			if (otherSingleton) {
 				const sourceGroup = this.part.getGroup(otherSingleton.id);
 				if (sourceGroup && await borrowSingletonSessionEditor(this.factory, sourceGroup, otherSingleton.editor, group, tab.session, index)) {
@@ -1152,6 +1182,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 						group.stickEditor?.(otherSingleton.editor);
 					} else {
 						group.unstickEditor?.(otherSingleton.editor);
+					}
+					if (tab.session.resource.scheme === 'aexus-codex' && !tab.session.unmaterialized && !tab.session.provisional) {
+						navigateCodexEditorToConversation(otherSingleton.editor, tab.session.nativeId ?? tab.session.resource);
 					}
 					await group.closeEditor(tab, { preserveFocus: true });
 					return;
@@ -1170,7 +1203,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			let actualGroup: IEditorGroup | undefined;
 			let actual: EditorInput | undefined;
 			for (const candidateGroup of visibleGroups) {
-				const found = candidateGroup.editors.find(e => !(e instanceof AdePageTab) && sessionKey(e) === uri);
+				const found = candidateGroup.editors.find(e => !(e instanceof AdePageTab) && editorDedupKey(e) === dedupKey);
 				if (found) {
 					actualGroup = candidateGroup;
 					actual = found;

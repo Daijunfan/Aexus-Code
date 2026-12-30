@@ -30,6 +30,7 @@ import {
 	isCodexStartupErrorHtml,
 	isNativeWebviewStreaming,
 } from '../../browser/adeNativeSessionBinder.js';
+import { navigateCodexEditorToConversation } from '../../browser/adeNativeEditor.js';
 import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
 import { AdeSessionsService, IAdeSessionsService, isGenericSessionTitle, MAX_SESSION_TITLE_LENGTH } from '../../browser/adeSessionsService.js';
 
@@ -511,11 +512,12 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		assert.strictEqual(boundUri(), `aexus-codex:/${diffId}`);
 		assert.strictEqual(codexInput.getName(), 'Plan Summary Thread');
 
-		// 5. navigate-in-new-editor-tab with replaceCurrentEditor=true binds /local/<uuid>; false does not.
+		// 5. navigate-in-new-editor-tab must NEVER prematurely bind the source tab (even when replaceCurrentEditor=true),
+		//    otherwise editorCommands.ts deduplicates vscode.open(newUri) against the dying tab right before dispose().
 		fireFromWebview({ type: 'navigate-in-new-editor-tab', replaceCurrentEditor: false, path: `/local/${ignoredId}` });
 		assert.strictEqual(boundUri(), `aexus-codex:/${diffId}`);
 		fireFromWebview({ type: 'navigate-in-new-editor-tab', replaceCurrentEditor: true, path: `/local/${pvzId}` });
-		assert.strictEqual(boundUri(), `aexus-codex:/${pvzId}`);
+		assert.strictEqual(boundUri(), `aexus-codex:/${diffId}`);
 
 		// 6. Real codex-host-chunked-message-v1 token envelope ({ marker, kind: 'chunk', sequence: 1, tokens }) extracts thread.id + name without buffering multi-MB transcripts.
 		fireFromWebview({ type: 'mcp-request', request: { id: 'chunk-req-1', method: 'thread/resume', params: {} } });
@@ -878,5 +880,128 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		await service.rename({ engineId: 'aexus-codex', resource: sessions[2].resource }, 'User Renamed\n  Title');
 		assert.strictEqual(service.getSessionTitle(sessions[2].resource), 'User Renamed Title');
 		assert.strictEqual(service.isCustomSessionTitle(sessions[2].resource), true);
+	});
+
+	test('navigate-in-new-editor-tab with replaceCurrentEditor=true does not prematurely bind an unbound /extension/panel/new tab', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		const mockWv = createMockOverlayWebview(store);
+		const newTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/extension/panel/new#c1111111-2222-3333-4444-555555555555'),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: undefined,
+			webviewTitle: undefined,
+			iconPath: undefined,
+		}, mockWv.webview, {}));
+
+		const group = { id: 1, editors: [newTab] } as unknown as IEditorGroup;
+		inst.stub(IEditorGroupsService, {
+			groups: [group],
+			onDidAddGroup: Event.None,
+		} as unknown as IEditorGroupsService);
+		inst.stub(IEditorService, {
+			editors: [newTab],
+			onDidEditorsChange: Event.None,
+			onDidVisibleEditorsChange: Event.None,
+			onDidActiveEditorChange: Event.None,
+		});
+		inst.stub(IAdeSessionsService, {
+			getSessionTitle: () => undefined,
+			getEngineName: () => 'Codex',
+			notifySessionBound: () => { },
+			syncTitles: () => { },
+		});
+
+		store.add(inst.createInstance(AdeNativeSessionBinder));
+
+		const boundUri = () => newTab.agentSessionResource?.toString();
+		const targetId = '01a2c1f0-5a72-7000-8000-000000000001';
+		mockWv.onMessage.fire({ message: { type: 'navigate-in-new-editor-tab', replaceCurrentEditor: true, path: `/local/${targetId}` } });
+		assert.strictEqual(boundUri(), undefined, 'dying source tab must remain unbound before vscode.open runs');
+
+		// In-place turn on /extension/panel/new (no replaceCurrentEditor) still binds cleanly
+		// and marks the webview ready via AdeNativeSessionBinder.
+		mockWv.onMessage.fire({
+			message: {
+				type: 'vscode-capn-rpc-message',
+				message: ['push', ['pipeline', 0, ['startTurnWithOutcome'], [[{ conversationId: targetId }]]]],
+			},
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${targetId}`);
+
+		// After HTML reload resets readiness, pre-mount bootstrap messages (vscode-capn-rpc-connect)
+		// must NOT mark ready or consume replay; navigateCodexEditorToConversation sends ONCE when `ready` arrives.
+		const posted: unknown[] = [];
+		(mockWv.webview as unknown as { postMessage: (msg: unknown) => Promise<boolean> }).postMessage = async (msg: unknown) => {
+			posted.push(msg);
+			return true;
+		};
+		mockWv.onDidChangeHtml.fire('<html><body>Codex reloaded</body></html>');
+		assert.strictEqual(navigateCodexEditorToConversation(newTab, targetId), true);
+		assert.strictEqual(posted.length, 0, 'cold/reloaded webview must defer postMessage until app ready');
+		mockWv.onMessage.fire({ message: { type: 'vscode-capn-rpc-connect', sessionId: 's-1' } });
+		assert.strictEqual(posted.length, 0, 'vscode-capn-rpc-connect must not consume pending navigation');
+		mockWv.onMessage.fire({ message: { type: 'ready' } });
+		assert.strictEqual(posted.length, 1, 'cold/reloaded webview must send navigate-to-route once on ready');
+		assert.deepStrictEqual(posted[0], { type: 'navigate-to-route', path: `/local/${targetId}` });
+		mockWv.onMessage.fire({ message: { type: 'heartbeat' } });
+		assert.strictEqual(posted.length, 1, 'subsequent inbound messages must not replay again');
+
+		// Rebinding to a different conversation cancels pending nav and purges queued navigate-to-route;
+		// disposing the tab/binder also purges queued navigate-to-route.
+		let stripCalls = 0;
+		(mockWv.webview as unknown as Record<symbol, unknown>)[Symbol.for('aexus.codexStripPendingNav')] = () => { stripCalls++; };
+		mockWv.onDidChangeHtml.fire('<html><body>Codex reload 2</body></html>');
+		assert.strictEqual(navigateCodexEditorToConversation(newTab, targetId), true);
+		const otherId = '01a2c1f0-5a72-7000-8000-000000000009';
+		mockWv.onMessage.fire({
+			message: {
+				type: 'vscode-capn-rpc-message',
+				message: ['push', ['pipeline', 0, ['startTurnWithOutcome'], [[{ conversationId: otherId }]]]],
+			},
+		});
+		assert.strictEqual(boundUri(), `aexus-codex:/${otherId}`);
+		assert.ok(stripCalls >= 1, 'rebinding to a different conversation must purge queued navigate-to-route');
+		const countBeforeReady = posted.length;
+		mockWv.onMessage.fire({ message: { type: 'ready' } });
+		assert.strictEqual(posted.length, countBeforeReady, 'cancelled pending nav must not replay after conversation switch');
+
+		// Initially unbound `/local/A` switching to `B` must cancel pending `/local/A` across BOTH 50ms timer AND `ready`!
+		const unboundIdA = '01a2c1f0-5a72-7000-8000-0000000000a1';
+		const unboundIdB = '01a2c1f0-5a72-7000-8000-0000000000b2';
+		const unboundWv = createMockOverlayWebview(store);
+		const unboundPosted: unknown[] = [];
+		(unboundWv.webview as unknown as { postMessage: (msg: unknown) => Promise<boolean> }).postMessage = async (msg: unknown) => {
+			unboundPosted.push(msg);
+			return true;
+		};
+		const unboundLocalATab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse(`openai-codex://route/local/${unboundIdA}`),
+			viewType: CODEX_EDITOR_VIEW_TYPE,
+			preferredName: 'Local A',
+			webviewTitle: 'Local A',
+			iconPath: undefined,
+		}, unboundWv.webview, {}));
+		const unboundUri = () => unboundLocalATab.agentSessionResource?.toString();
+		assert.strictEqual(unboundUri(), undefined);
+		const group2 = { id: 2, editors: [unboundLocalATab] } as unknown as IEditorGroup;
+		const inst2 = workbenchInstantiationService(undefined, store);
+		inst2.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		inst2.stub(IEditorGroupsService, { groups: [group2], onDidAddGroup: Event.None } as unknown as IEditorGroupsService);
+		inst2.stub(IEditorService, { editors: [unboundLocalATab], onDidEditorsChange: Event.None, onDidVisibleEditorsChange: Event.None, onDidActiveEditorChange: Event.None });
+		inst2.stub(IAdeSessionsService, { getSessionTitle: () => undefined, getEngineName: () => 'Codex', notifySessionBound: () => { }, syncTitles: () => { } });
+		store.add(inst2.createInstance(AdeNativeSessionBinder));
+
+		assert.strictEqual(navigateCodexEditorToConversation(unboundLocalATab, unboundIdA), true);
+		unboundWv.onMessage.fire({
+			message: {
+				type: 'vscode-capn-rpc-message',
+				message: ['push', ['pipeline', 0, ['startTurnWithOutcome'], [[{ conversationId: unboundIdB }]]]],
+			},
+		});
+		assert.strictEqual(unboundUri(), `aexus-codex:/${unboundIdB}`);
+		await new Promise(resolve => setTimeout(resolve, 75));
+		unboundWv.onMessage.fire({ message: { type: 'ready' } });
+		assert.deepStrictEqual(unboundPosted, [], 'switching initially unbound /local/A to B must cancel pending /local/A across 50ms timer and ready');
 	});
 });

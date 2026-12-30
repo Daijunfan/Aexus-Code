@@ -14,10 +14,12 @@ export interface IShowToastController {
 	onDidDisposeToast: (toast: IDisposable) => void;
 }
 
-export async function showBrowserToast(controller: IShowToastController, options: IToastOptions, token: CancellationToken): Promise<IToastResult> {
+export async function showBrowserToast(controller: IShowToastController, options: IToastOptions, token: CancellationToken, muteAllAudio: boolean | (() => boolean) = true): Promise<IToastResult> {
 	const toast = await triggerBrowserToast(options.title, {
 		detail: options.body,
-		sticky: !options.silent
+		sticky: !options.silent,
+		silent: options.silent,
+		muteAllAudio,
 	});
 
 	if (!toast) {
@@ -55,17 +57,21 @@ interface INotification extends IDisposable {
 	readonly onError: Event<void>;
 }
 
-async function triggerBrowserToast(message: string, options?: { detail?: string; sticky?: boolean }): Promise<INotification | undefined> {
+async function triggerBrowserToast(message: string, options?: { detail?: string; sticky?: boolean; silent?: boolean; muteAllAudio?: boolean | (() => boolean) }): Promise<INotification | undefined> {
 	const permission = await Notification.requestPermission();
 	if (permission !== 'granted') {
 		return;
 	}
+
+	const muted = typeof options?.muteAllAudio === 'function' ? options.muteAllAudio() : (options?.muteAllAudio ?? true);
+	const silent = muted ? true : (options?.silent ?? true);
 
 	const disposables = new DisposableStore();
 
 	const notification = new Notification(message, {
 		body: options?.detail,
 		requireInteraction: options?.sticky,
+		silent,
 	});
 
 	const onClick = disposables.add(new Emitter<void>());

@@ -5,6 +5,7 @@
 
 import { IJSONSchema } from '../../../../base/common/jsonSchema.js';
 import { KeyChord, KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
+import { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas, matchesScheme } from '../../../../base/common/network.js';
 import { IDialogService } from '../../../../platform/dialogs/common/dialogs.js';
 import { extname, isEqual } from '../../../../base/common/resources.js';
@@ -38,7 +39,7 @@ import { EditorGroupLayout, GroupDirection, GroupLocation, GroupsOrder, IEditorG
 import { mainWindow } from '../../../../base/browser/window.js';
 import { IEditorResolverService } from '../../../services/editor/common/editorResolverService.js';
 import { OpenWithEditorPicker } from '../../../services/editor/browser/openWithEditorPicker.js';
-import { ACTIVE_GROUP, IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
+import { IEditorService, SIDE_GROUP } from '../../../services/editor/common/editorService.js';
 import { IPathService } from '../../../services/path/common/pathService.js';
 import { ITextFileService } from '../../../services/textfile/common/textfiles.js';
 import { IUntitledTextEditorService } from '../../../services/untitled/common/untitledTextEditorService.js';
@@ -118,6 +119,402 @@ export const TOGGLE_MODAL_EDITOR_MAXIMIZED_COMMAND_ID = 'workbench.action.toggle
 export const NAVIGATE_MODAL_EDITOR_PREVIOUS_COMMAND_ID = 'workbench.action.navigateModalEditorPrevious';
 export const NAVIGATE_MODAL_EDITOR_NEXT_COMMAND_ID = 'workbench.action.navigateModalEditorNext';
 export const TOGGLE_MODAL_EDITOR_SIDEBAR_COMMAND_ID = 'workbench.action.toggleModalEditorSidebar';
+
+const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
+const CODEX_SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9._:-]+$/;
+const CODEX_WEBVIEW_READY_SYMBOL = Symbol.for('aexus.codexWebviewReady');
+const CODEX_PENDING_NAV_SYMBOL = Symbol.for('aexus.codexPendingNav');
+const CODEX_READINESS_TRACKED_SYMBOL = Symbol.for('aexus.codexReadinessTracked');
+const CODEX_STRIP_PENDING_NAV_SYMBOL = Symbol.for('aexus.codexStripPendingNav');
+const CODEX_NAV_COALESCE_DELAY_MS = 50;
+const CODEX_WEBVIEW_READY_MESSAGES = new Set([
+	'ready',
+	'navigate-in-new-editor-tab',
+	'show-diff',
+	'show-plan-summary',
+	'update-diff-if-open',
+	'thread-prewarm-start',
+]);
+
+interface ICodexPendingNavHandle extends IDisposable {
+	readonly hasSent?: () => boolean;
+	readonly targetPath?: string;
+}
+
+interface ICodexWebviewLike {
+	postMessage(message: unknown): Promise<boolean>;
+	readonly currentHtml?: string;
+	readonly onMessage?: (listener: (e: unknown) => unknown) => IDisposable;
+	readonly onDidChangeHtml?: (listener: (html: string) => unknown) => IDisposable;
+	[CODEX_WEBVIEW_READY_SYMBOL]?: boolean;
+	[CODEX_PENDING_NAV_SYMBOL]?: ICodexPendingNavHandle;
+	[CODEX_READINESS_TRACKED_SYMBOL]?: boolean;
+	[CODEX_STRIP_PENDING_NAV_SYMBOL]?: () => void;
+}
+
+interface ICodexWebviewEditorInput extends EditorInput {
+	readonly viewType?: string;
+	readonly webview?: ICodexWebviewLike;
+}
+
+function isCodexWebviewExplicitReadyMessage(raw: unknown): boolean {
+	if (!raw || typeof raw !== 'object') {
+		return false;
+	}
+	const msg = raw as { readonly type?: unknown; readonly message?: unknown };
+	if (msg.type === 'ready') {
+		return true;
+	}
+	if (msg.message && typeof msg.message === 'object') {
+		return (msg.message as { readonly type?: unknown }).type === 'ready';
+	}
+	return false;
+}
+
+function isCodexWebviewAppReadyMessage(raw: unknown): boolean {
+	if (!raw || typeof raw !== 'object') {
+		return false;
+	}
+	const msg = raw as { readonly type?: unknown; readonly message?: unknown };
+	if (typeof msg.type === 'string') {
+		return CODEX_WEBVIEW_READY_MESSAGES.has(msg.type);
+	}
+	if (msg.message && typeof msg.message === 'object') {
+		const innerType = (msg.message as { readonly type?: unknown }).type;
+		return typeof innerType === 'string' && CODEX_WEBVIEW_READY_MESSAGES.has(innerType);
+	}
+	return false;
+}
+
+function hasCodexHostQuery(uri: URI | undefined): boolean {
+	if (!uri?.query) {
+		return false;
+	}
+	const params = new URLSearchParams(uri.query);
+	return params.has('hostId') || params.has('threadAccess');
+}
+
+function extractSafeCodexConversationId(uri: URI): string | undefined {
+	if (uri.scheme !== 'openai-codex' || uri.authority !== 'route' || !uri.path.startsWith('/local/')) {
+		return undefined;
+	}
+	const id = uri.path.slice('/local/'.length);
+	if (!id || id === '.' || id === '..' || id.includes('..') || !CODEX_SAFE_CONVERSATION_ID_RE.test(id)) {
+		return undefined;
+	}
+	return id;
+}
+
+function ensureCodexWebviewReadinessTracked(editor: EditorInput, webview: ICodexWebviewLike): void {
+	if (editor.isDisposed() || webview[CODEX_READINESS_TRACKED_SYMBOL]) {
+		return;
+	}
+	const hasOnMessage = typeof webview.onMessage === 'function';
+	const hasOnDidChangeHtml = typeof webview.onDidChangeHtml === 'function';
+	if (!hasOnMessage && !hasOnDidChangeHtml) {
+		return;
+	}
+	webview[CODEX_READINESS_TRACKED_SYMBOL] = true;
+	let cleaned = false;
+	let hasLoadedHtml = Boolean(webview.currentHtml || webview[CODEX_WEBVIEW_READY_SYMBOL]);
+	let msgSub: IDisposable | undefined;
+	let htmlSub: IDisposable | undefined;
+	let disposeSub: IDisposable | undefined;
+	const cleanup = () => {
+		if (cleaned) {
+			return;
+		}
+		cleaned = true;
+		msgSub?.dispose();
+		msgSub = undefined;
+		htmlSub?.dispose();
+		htmlSub = undefined;
+		disposeSub?.dispose();
+		disposeSub = undefined;
+		webview[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+		webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+		webview[CODEX_WEBVIEW_READY_SYMBOL] = false;
+		webview[CODEX_READINESS_TRACKED_SYMBOL] = false;
+	};
+	disposeSub = editor.onWillDispose(cleanup);
+	if (hasOnMessage) {
+		msgSub = webview.onMessage!(event => {
+			if (cleaned || editor.isDisposed()) {
+				cleanup();
+				return;
+			}
+			if (isCodexWebviewAppReadyMessage(event)) {
+				hasLoadedHtml = true;
+				webview[CODEX_WEBVIEW_READY_SYMBOL] = true;
+			}
+		});
+	}
+	if (hasOnDidChangeHtml) {
+		htmlSub = webview.onDidChangeHtml!(() => {
+			if (cleaned || editor.isDisposed()) {
+				cleanup();
+				return;
+			}
+			if (hasLoadedHtml && webview[CODEX_PENDING_NAV_SYMBOL]?.hasSent?.()) {
+				webview[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+				webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+				webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+			}
+			hasLoadedHtml = true;
+			webview[CODEX_WEBVIEW_READY_SYMBOL] = false;
+		});
+	}
+}
+
+function codexHostQueryCompatible(incomingUri: URI, candidateUri: URI | undefined): boolean {
+	if (!incomingUri.query && !candidateUri?.query) {
+		return true;
+	}
+	const incomingParams = new URLSearchParams(incomingUri.query);
+	const candidateParams = new URLSearchParams(candidateUri?.query ?? '');
+	for (const key of ['hostId', 'threadAccess']) {
+		const incomingVal = incomingParams.get(key) ?? '';
+		const candidateVal = candidateParams.get(key) ?? '';
+		if (incomingVal !== candidateVal) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function navigateCodexWebviewToRoute(editor: EditorInput, uri: URI): boolean {
+	if (editor.isDisposed() || !extractSafeCodexConversationId(uri)) {
+		return false;
+	}
+	const candidate = editor as ICodexWebviewEditorInput;
+	const webview = candidate.webview;
+	if (candidate.viewType !== CODEX_EDITOR_VIEW_TYPE || typeof webview?.postMessage !== 'function') {
+		return false;
+	}
+	ensureCodexWebviewReadinessTracked(editor, webview);
+	const routePath = uri.query ? `${uri.path}?${uri.query}` : uri.path;
+	if (webview[CODEX_PENDING_NAV_SYMBOL]) {
+		webview[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+		webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+	}
+
+	const payload = { type: 'navigate-to-route', path: routePath };
+	const sendOnce = () => {
+		void Promise.resolve(webview.postMessage(payload)).catch(() => { /* ignore */ });
+	};
+
+	if (webview[CODEX_WEBVIEW_READY_SYMBOL] || typeof webview.onMessage !== 'function') {
+		sendOnce();
+		return true;
+	}
+
+	// Cold / reviving / late-attached webview: coalesce rapid superseding requests into a
+	// single 50ms send (unblocking already-mounted late-attached webviews without flooding
+	// _firstLoadPendingMessages) AND keep a one-shot `ready` listener to replay once React mounts.
+	let disposed = false;
+	let sent = false;
+	let msgSub: IDisposable | undefined;
+	let disposeSub: IDisposable | undefined;
+	let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const handle: ICodexPendingNavHandle = {
+		hasSent: () => sent,
+		targetPath: routePath,
+		dispose: () => {
+			if (disposed) {
+				return;
+			}
+			disposed = true;
+			if (coalesceTimer !== undefined) {
+				clearTimeout(coalesceTimer);
+				coalesceTimer = undefined;
+			}
+			msgSub?.dispose();
+			msgSub = undefined;
+			disposeSub?.dispose();
+			disposeSub = undefined;
+			if (webview[CODEX_PENDING_NAV_SYMBOL] === handle) {
+				webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+			}
+		},
+	};
+	webview[CODEX_PENDING_NAV_SYMBOL] = handle;
+	disposeSub = editor.onWillDispose(() => {
+		handle.dispose();
+		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+	});
+	coalesceTimer = setTimeout(() => {
+		coalesceTimer = undefined;
+		if (!disposed && !editor.isDisposed() && !webview[CODEX_WEBVIEW_READY_SYMBOL]) {
+			sent = true;
+			sendOnce();
+		}
+	}, CODEX_NAV_COALESCE_DELAY_MS);
+	msgSub = webview.onMessage(event => {
+		if (disposed || editor.isDisposed()) {
+			handle.dispose();
+			return;
+		}
+		if (!isCodexWebviewAppReadyMessage(event)) {
+			return;
+		}
+		const shouldReplay = !sent || isCodexWebviewExplicitReadyMessage(event);
+		webview[CODEX_WEBVIEW_READY_SYMBOL] = true;
+		handle.dispose();
+		if (shouldReplay) {
+			sendOnce();
+		}
+	});
+	return true;
+}
+
+function findOpenCodexEditor(
+	editorGroupsService: IEditorGroupsService,
+	uri: URI,
+	viewId?: string,
+): { group: IEditorGroup; editor: EditorInput; hidden: boolean } | undefined {
+	const conversationId = extractSafeCodexConversationId(uri);
+	if (!conversationId) {
+		return undefined;
+	}
+	const targetSessionKey = `aexus-codex:/${conversationId}`;
+	const matchesEditor = (editor: EditorInput) => {
+		if (editor.isDisposed()) {
+			return false;
+		}
+		if (viewId && editor.editorId !== viewId) {
+			return false;
+		}
+		if (!codexHostQueryCompatible(uri, editor.resource)) {
+			return false;
+		}
+		const bound = (editor as EditorInput & { readonly agentSessionResource?: URI }).agentSessionResource;
+		if (URI.isUri(bound)) {
+			return bound.toString() === targetSessionKey;
+		}
+		if (editor.resource && (isEqual(editor.resource, uri) || extractSafeCodexConversationId(editor.resource) === conversationId)) {
+			return true;
+		}
+		return false;
+	};
+	const visibleGroups: IEditorGroup[] = [];
+	const hiddenGroups: IEditorGroup[] = [];
+	for (const group of editorGroupsService.groups) {
+		if ((group as { readonly pageHidden?: boolean }).pageHidden) {
+			hiddenGroups.push(group);
+		} else {
+			visibleGroups.push(group);
+		}
+	}
+	for (const group of visibleGroups) {
+		const editor = group.editors.find(matchesEditor);
+		if (editor) {
+			return { group, editor, hidden: false };
+		}
+	}
+	for (const group of hiddenGroups) {
+		const editor = group.editors.find(matchesEditor);
+		if (editor) {
+			return { group, editor, hidden: true };
+		}
+	}
+	return undefined;
+}
+
+async function revealExistingCodexEditor(
+	accessor: ServicesAccessor,
+	editorGroupsService: IEditorGroupsService,
+	existing: { group: IEditorGroup; editor: EditorInput; hidden: boolean },
+	uri: URI,
+	options?: ITextEditorOptions,
+): Promise<boolean> {
+	if (existing.editor.isDisposed()) {
+		return false;
+	}
+	if (!existing.hidden) {
+		await existing.group.openEditor(existing.editor, { pinned: true, ...options });
+		if (existing.editor.isDisposed()) {
+			return false;
+		}
+		navigateCodexWebviewToRoute(existing.editor, uri);
+		return true;
+	}
+	const hostScoped = hasCodexHostQuery(uri) || hasCodexHostQuery(existing.editor.resource);
+	let borrowedExactEditor = false;
+	if (!hostScoped) {
+		const conversationId = extractSafeCodexConversationId(uri);
+		const targetSessionUri = URI.from({ scheme: 'aexus-codex', path: conversationId ? `/${conversationId}` : uri.path.slice('/local'.length) });
+		const borrowed = await accessor.get(ICommandService)
+			.executeCommand<boolean>('_aexus.borrowSessionEditor', targetSessionUri)
+			.catch(() => false);
+		if (existing.editor.isDisposed()) {
+			return false;
+		}
+		borrowedExactEditor = Boolean(borrowed && editorGroupsService.activeGroup?.activeEditor === existing.editor);
+	}
+	const activeGroup = editorGroupsService.activeGroup;
+	if (!borrowedExactEditor && activeGroup && existing.group.getIndexOfEditor(existing.editor) >= 0) {
+		existing.group.moveEditor(existing.editor, activeGroup, { pinned: true });
+	}
+	const currentActiveGroup = editorGroupsService.activeGroup;
+	if (existing.editor.isDisposed() || !currentActiveGroup || currentActiveGroup.activeEditor !== existing.editor) {
+		return false;
+	}
+	navigateCodexWebviewToRoute(existing.editor, uri);
+	return true;
+}
+
+export async function tryHandleExistingCodexOpen(
+	accessor: ServicesAccessor,
+	editorGroupsService: IEditorGroupsService,
+	uri: URI | undefined,
+	optionsArg?: ITextEditorOptions,
+): Promise<boolean> {
+	if (uri?.scheme !== 'openai-codex') {
+		return false;
+	}
+	const existing = findOpenCodexEditor(editorGroupsService, uri, CODEX_EDITOR_VIEW_TYPE);
+	if (!existing || existing.editor.isDisposed()) {
+		return false;
+	}
+	if (optionsArg?.preserveFocus) {
+		return true;
+	}
+	return revealExistingCodexEditor(accessor, editorGroupsService, existing, uri, optionsArg);
+}
+
+export async function tryHandleExistingCodexOpenWith(
+	accessor: ServicesAccessor,
+	editorService: IEditorService,
+	editorGroupsService: IEditorGroupsService,
+	uri: URI,
+	id: string,
+	columnArg?: EditorGroupColumn | ITextEditorOptions,
+	optionsArg?: ITextEditorOptions,
+): Promise<boolean> {
+	if (id !== CODEX_EDITOR_VIEW_TYPE || uri.scheme !== 'openai-codex') {
+		return false;
+	}
+	const preserveFocus = Boolean(
+		optionsArg?.preserveFocus
+		|| (isObject(columnArg) && (columnArg as ITextEditorOptions).preserveFocus),
+	);
+	const effectiveOptions = optionsArg ?? (isObject(columnArg) ? columnArg as ITextEditorOptions : undefined);
+	const existing = findOpenCodexEditor(editorGroupsService, uri, id);
+	// Codex replays openWith with preserveFocus: true for every restored tab.
+	// Resolving or borrowing an existing custom editor again moves it into the active page,
+	// steals focus, or starts its renderer before the tab is visible.
+	if (preserveFocus &&
+		(existing || editorService.findEditors(uri).some(({ editor }) => !editor.isDisposed() && editor.editorId === id))) {
+		return true;
+	}
+	if (existing && !existing.editor.isDisposed()) {
+		return revealExistingCodexEditor(accessor, editorGroupsService, existing, uri, effectiveOptions);
+	}
+	return false;
+}
 
 export const API_OPEN_EDITOR_COMMAND_ID = '_workbench.open';
 export const API_OPEN_DIFF_EDITOR_COMMAND_ID = '_workbench.diff';
@@ -455,69 +852,6 @@ function registerOpenEditorAPICommands(): void {
 		}
 	});
 
-	const findOpenCodexEditor = (
-		editorGroupsService: IEditorGroupsService,
-		uri: URI,
-		viewId?: string,
-	): { group: IEditorGroup; editor: EditorInput; hidden: boolean } | undefined => {
-		if (uri.scheme !== 'openai-codex' || uri.authority !== 'route' || !uri.path.startsWith('/local/')) {
-			return undefined;
-		}
-		const targetSessionKey = `aexus-codex:${uri.path.slice('/local'.length)}`;
-		const matchesEditor = (editor: EditorInput) => {
-			if (viewId && editor.editorId !== viewId) {
-				return false;
-			}
-			if (editor.resource && isEqual(editor.resource, uri)) {
-				return true;
-			}
-			const bound = (editor as EditorInput & { readonly agentSessionResource?: URI }).agentSessionResource;
-			return Boolean(URI.isUri(bound) && bound.toString() === targetSessionKey);
-		};
-		const visibleGroups: IEditorGroup[] = [];
-		const hiddenGroups: IEditorGroup[] = [];
-		for (const group of editorGroupsService.groups) {
-			if ((group as { readonly pageHidden?: boolean }).pageHidden) {
-				hiddenGroups.push(group);
-			} else {
-				visibleGroups.push(group);
-			}
-		}
-		for (const group of visibleGroups) {
-			const editor = group.editors.find(matchesEditor);
-			if (editor) {
-				return { group, editor, hidden: false };
-			}
-		}
-		for (const group of hiddenGroups) {
-			const editor = group.editors.find(matchesEditor);
-			if (editor) {
-				return { group, editor, hidden: true };
-			}
-		}
-		return undefined;
-	};
-
-	const revealExistingCodexEditor = async (
-		accessor: ServicesAccessor,
-		editorGroupsService: IEditorGroupsService,
-		existing: { group: IEditorGroup; editor: EditorInput; hidden: boolean },
-		uri: URI,
-		options?: ITextEditorOptions,
-	): Promise<void> => {
-		if (!existing.hidden) {
-			await existing.group.openEditor(existing.editor, { pinned: true, ...options });
-			return;
-		}
-		const targetSessionUri = URI.from({ scheme: 'aexus-codex', path: uri.path.slice('/local'.length) });
-		const borrowed = await accessor.get(ICommandService)
-			.executeCommand<boolean>('_aexus.borrowSessionEditor', targetSessionUri)
-			.catch(() => false);
-		if (!borrowed) {
-			existing.group.moveEditor(existing.editor, editorGroupsService.activeGroup, { pinned: true });
-		}
-	};
-
 	CommandsRegistry.registerCommand(API_OPEN_EDITOR_COMMAND_ID, async function (accessor: ServicesAccessor, resourceArg: UriComponents | string, columnAndOptions?: [EditorGroupColumn?, ITextEditorOptions?], label?: string, context?: IOpenEvent<unknown>) {
 		const editorService = accessor.get(IEditorService);
 		const editorGroupsService = accessor.get(IEditorGroupsService);
@@ -534,15 +868,8 @@ function registerOpenEditorAPICommands(): void {
 		const parsedCodexUri = URI.isUri(resourceOrString)
 			? resourceOrString
 			: (matchesScheme(resourceOrString, 'openai-codex') ? URI.parse(resourceOrString) : undefined);
-		if (parsedCodexUri?.scheme === 'openai-codex') {
-			const existing = findOpenCodexEditor(editorGroupsService, parsedCodexUri, 'chatgpt.conversationEditor');
-			if (existing) {
-				if (optionsArg?.preserveFocus) {
-					return;
-				}
-				await revealExistingCodexEditor(accessor, editorGroupsService, existing, parsedCodexUri, optionsArg);
-				return;
-			}
+		if (await tryHandleExistingCodexOpen(accessor, editorGroupsService, parsedCodexUri, optionsArg)) {
+			return;
 		}
 
 		// use editor options or editor view column or resource scheme
@@ -631,19 +958,8 @@ function registerOpenEditorAPICommands(): void {
 		const [columnArg, optionsArg] = columnAndOptions ?? [];
 
 		const uri = URI.from(resource, true);
-		if (id === 'chatgpt.conversationEditor' && uri.scheme === 'openai-codex') {
-			const existing = findOpenCodexEditor(editorGroupsService, uri, id);
-			// Codex replays openWith for every restored tab without specifying a column.
-			// Resolving an existing custom editor again moves it into the active page
-			// and starts its renderer before the tab is visible.
-			if (columnArg === ACTIVE_GROUP && optionsArg?.preserveFocus &&
-				(existing || editorService.findEditors(uri).some(({ editor }) => editor.editorId === id))) {
-				return;
-			}
-			if (existing) {
-				await revealExistingCodexEditor(accessor, editorGroupsService, existing, uri, optionsArg);
-				return;
-			}
+		if (await tryHandleExistingCodexOpenWith(accessor, editorService, editorGroupsService, uri, id, columnArg, optionsArg)) {
+			return;
 		}
 
 		await editorService.openEditor({ resource: uri, options: { pinned: true, ...optionsArg, override: id } }, columnToEditorGroup(editorGroupsService, configurationService, columnArg));

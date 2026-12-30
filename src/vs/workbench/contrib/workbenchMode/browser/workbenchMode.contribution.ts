@@ -264,9 +264,28 @@ function resolvePluginProjectState(
 	};
 }
 
-// Default Aexus Code to highest agent/tool permissions out of the box so users do not have to click Allow on every action.
-Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).registerDefaultConfigurations([{
+// Default Aexus Code to highest agent/tool permissions out of the box so users do not have to click Allow on every action,
+// and mute all audio playback & notification sounds by default.
+const aexusConfigurationRegistry = Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration);
+aexusConfigurationRegistry.registerConfiguration({
+	id: 'aexus',
+	order: 100,
+	title: localize('aexusConfigurationTitle', "Aexus"),
+	type: 'object',
+	properties: {
+		'aexus.ade.muteAllAudio': {
+			type: 'boolean',
+			default: true,
+			description: localize('aexus.ade.muteAllAudio', "Mute all audio playback and notification sounds in Aexus Code."),
+		},
+	},
+});
+aexusConfigurationRegistry.registerDefaultConfigurations([{
 	overrides: {
+		'aexus.ade.muteAllAudio': true,
+		'aexus.ade.completionChime': false,
+		'accessibility.signalOptions.volume': 0,
+		'claudeCode.systemNotifications': false,
 		'chat.permissions.default': 'autoApprove',
 		'chat.defaultConfiguration': { mode: 'interactive', approvals: 'allowAll' },
 		'chat.tools.global.autoApprove': true,

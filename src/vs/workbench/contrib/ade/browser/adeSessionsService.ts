@@ -35,7 +35,7 @@ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/com
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
-import { isExplicitBuiltInChatFallback, nativeSessionResource, openNativeEditor } from './adeNativeEditor.js';
+import { editorCodexHostQuery, isExplicitBuiltInChatFallback, isProvisionalDraftEditor, nativeSessionResource, navigateCodexEditorToConversation, normalizeCodexHostQuery, openNativeEditor } from './adeNativeEditor.js';
 import { AdeSessionSelection, AdeSessionTree } from './adeSessionTree.js';
 import { IChatWidgetService } from '../../chat/browser/chat.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
@@ -129,6 +129,7 @@ export interface IAdeEngineSession extends IAdeSession {
 	readonly secretary?: boolean;
 	readonly customLabel?: boolean;
 	readonly titlePending?: boolean;
+	readonly codexHostQuery?: string;
 	readonly projectUri: URI;
 	readonly label: string;
 	readonly updated?: number;
@@ -167,11 +168,14 @@ export function isSingletonSessionEditor(editor: EditorInput): boolean {
 		&& typeId !== 'workbench.input.adeExtensionWebview';
 }
 
-export function findSessionInGroups(groups: readonly IEditorGroup[], key: string): { group: IEditorGroup; editor: EditorInput } | undefined {
+export function findSessionInGroups(groups: readonly IEditorGroup[], key: string, codexHostQuery?: string): { group: IEditorGroup; editor: EditorInput } | undefined {
+	const checkCodexScope = key.startsWith('aexus-codex:');
+	const targetHostQuery = checkCodexScope ? normalizeCodexHostQuery(codexHostQuery) : '';
 	let placeholder: { group: IEditorGroup; editor: EditorInput } | undefined;
 	for (const group of groups) {
 		for (const editor of group.editors) {
 			if (sessionKey(editor) !== key) { continue; }
+			if (checkCodexScope && editorCodexHostQuery(editor) !== targetHostQuery) { continue; }
 			if (editor.typeId !== 'workbench.input.adePageTab') {
 				return { group, editor };
 			}
@@ -195,13 +199,21 @@ export async function borrowSingletonSessionEditor(
 	const sticky = Boolean(sourceGroup.isSticky?.(existing));
 
 	let fullSession: IAdeEngineSession;
+	const codexHostQuery = normalizeCodexHostQuery(session.codexHostQuery ?? editorCodexHostQuery(existing)) || undefined;
+	const provisional = session.provisional || isProvisionalDraftEditor(existing) || undefined;
 	if (session.projectUri && session.engineId) {
-		fullSession = session as IAdeEngineSession;
+		fullSession = {
+			...(session as IAdeEngineSession),
+			...(provisional ? { provisional } : {}),
+			...(codexHostQuery ? { codexHostQuery } : {}),
+		};
 	} else {
 		const info = await instantiation.invokeFunction(accessor => accessor.get(ICommandService).executeCommand<Partial<IAdeEngineSession> | undefined>('aexus.agentEngines.info', session.resource)).catch(() => undefined);
 		fullSession = {
 			...info,
 			...session,
+			...(provisional ? { provisional } : {}),
+			...(codexHostQuery ? { codexHostQuery } : {}),
 			resource: session.resource,
 			label: session.label || info?.label || existing.getName(),
 			engineId: session.engineId || info?.engineId || session.resource.scheme,
@@ -298,9 +310,10 @@ export async function openAgentSessionInEditor(
 	// Only the page loader should turn an existing placeholder into a native editor.
 	if (!isCurrent && isStandaloneAgentSessionResource(session.resource)) {
 		const key = session.resource.toString();
+		const targetCodexHostQuery = session.resource.scheme === 'aexus-codex' ? normalizeCodexHostQuery(session.codexHostQuery) : '';
 		// 1. If already open on the current page, reveal it right here without duplicating —
 		//    unless it is a degraded ChatEditorInput that is eligible for native UI upgrade.
-		const onCurrentPage = findSessionInGroups(currentPageGroups, key);
+		const onCurrentPage = findSessionInGroups(currentPageGroups, key, session.codexHostQuery);
 		if (onCurrentPage) {
 			if (sessions?.openNativeEditor && onCurrentPage.editor instanceof ChatEditorInput && !session.secretary && !session.nativeUnsupported) {
 				const { eligible, info, projectUri } = await resolveNativeUpgradeTarget();
@@ -320,13 +333,26 @@ export async function openAgentSessionInEditor(
 				}
 			}
 			await onCurrentPage.group.openEditor(onCurrentPage.editor, { pinned: true });
+			if (session.resource.scheme === 'aexus-codex' && !session.unmaterialized && !session.provisional) {
+				const revealed = onCurrentPage.editor instanceof WebviewInput
+					? onCurrentPage.editor
+					: (onCurrentPage.group.activeEditor
+						&& sessionKey(onCurrentPage.group.activeEditor) === key
+						&& editorCodexHostQuery(onCurrentPage.group.activeEditor) === targetCodexHostQuery
+						? onCurrentPage.group.activeEditor
+						: onCurrentPage.editor);
+				navigateCodexEditorToConversation(revealed, session.nativeId ?? session.resource);
+			}
 			return;
 		}
 		// 2. If a single-instance third-party panel is open on a hidden page, hand it off to
 		//    the current page while leaving a lightweight AdePageTab in its original slot.
-		onHiddenPage = findSessionInGroups(hiddenPageGroups, key);
+		onHiddenPage = findSessionInGroups(hiddenPageGroups, key, session.codexHostQuery);
 		if (onHiddenPage && isSingletonSessionEditor(onHiddenPage.editor) && groupsService?.activeGroup) {
 			if (await borrowSingletonSessionEditor(instantiation, onHiddenPage.group, onHiddenPage.editor, groupsService.activeGroup, session)) {
+				if (session.resource.scheme === 'aexus-codex' && !session.unmaterialized && !session.provisional) {
+					navigateCodexEditorToConversation(onHiddenPage.editor, session.nativeId ?? session.resource);
+				}
 				return;
 			}
 		}

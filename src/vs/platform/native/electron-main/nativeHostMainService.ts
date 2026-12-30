@@ -57,6 +57,7 @@ import { IApplicationStorageMainService } from '../../storage/electron-main/stor
 
 const DRAG_PREVIEW_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const DRAG_PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
+const AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY = 'aexus.ade.muteAllAudio';
 
 export interface INativeHostMainService extends AddFirstParameterToFunctions<ICommonNativeHostService, Promise<unknown> /* only methods, not events */, number | undefined /* window ID */> { }
 
@@ -93,6 +94,19 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
 		this.onDidChangeAgentHostEditorState = this.agentsWindowInvitations.onDidChange;
 		this._register(windowsMainService.onDidDestroyWindow(window => this.agentsWindowInvitations.resetWindow(window.id, false)));
 		this._register(lifecycleMainService.onWillLoadWindow(event => this.agentsWindowInvitations.resetWindow(event.window.id, event.reason === LoadReason.RELOAD)));
+
+		// Global audio mute (defaults to muted; applies to all existing and newly created webContents)
+		this.syncAllWebContentsAudioMute();
+		const onWebContentsCreated = (_event: Electron.Event, contents: Electron.WebContents) => {
+			this.applyAudioMuteToWebContents(contents);
+		};
+		app.on('web-contents-created', onWebContentsCreated);
+		this._register(toDisposable(() => app.off('web-contents-created', onWebContentsCreated)));
+		this._register(this.configurationService.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY)) {
+				this.syncAllWebContentsAudioMute();
+			}
+		}));
 
 		// Events
 		{
@@ -1496,6 +1510,25 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
 	private readonly activeToasts = this._register(new DisposableMap<string>());
 	private readonly activeToastDedupeKeys = new Map<string, string>();
 
+	private isAudioMuted(): boolean {
+		return this.configurationService.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) !== false;
+	}
+
+	private applyAudioMuteToWebContents(contents: Electron.WebContents): void {
+		if (!contents.isDestroyed()) {
+			contents.setAudioMuted(this.isAudioMuted());
+		}
+	}
+
+	private syncAllWebContentsAudioMute(): void {
+		const muted = this.isAudioMuted();
+		for (const contents of webContents.getAllWebContents()) {
+			if (!contents.isDestroyed()) {
+				contents.setAudioMuted(muted);
+			}
+		}
+	}
+
 	async showToast(windowId: number | undefined, options: IToastOptions): Promise<IToastResult> {
 		if (!Notification.isSupported()) {
 			return { supported: false, clicked: false };
@@ -1507,7 +1540,7 @@ export class NativeHostMainService extends Disposable implements INativeHostMain
 		const toast = new Notification({
 			title: options.title,
 			body: options.body,
-			silent: options.silent,
+			silent: this.isAudioMuted() ? true : options.silent,
 			actions: options.actions?.map(action => ({
 				type: 'button',
 				text: action

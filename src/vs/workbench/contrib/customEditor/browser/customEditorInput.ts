@@ -332,6 +332,23 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 		}
 	}
 
+	private codexHostQueryMatches(otherResource: URI): boolean {
+		if (this.resource.scheme !== 'openai-codex' && otherResource.scheme !== 'openai-codex') {
+			return true;
+		}
+		if (!this.resource.query && !otherResource.query) {
+			return true;
+		}
+		const thisParams = new URLSearchParams(this.resource.query);
+		const otherParams = new URLSearchParams(otherResource.query);
+		for (const key of ['hostId', 'threadAccess']) {
+			if ((thisParams.get(key) ?? '') !== (otherParams.get(key) ?? '')) {
+				return false;
+			}
+		}
+		return true;
+	}
+
 	public override matches(other: EditorInput | IUntypedEditorInput): boolean {
 		if (super.matches(other)) {
 			return true;
@@ -339,7 +356,10 @@ export class CustomEditorInput extends LazilyResolvedWebviewEditorInput {
 		return this === other || (other instanceof CustomEditorInput
 			&& this.viewType === other.viewType
 			&& (isEqual(this.resource, other.resource)
-				|| (!!this.agentSessionResource && !!other.agentSessionResource && isEqual(this.agentSessionResource, other.agentSessionResource))));
+				|| (!!this.agentSessionResource
+					&& !!other.agentSessionResource
+					&& isEqual(this.agentSessionResource, other.agentSessionResource)
+					&& this.codexHostQueryMatches(other.resource))));
 	}
 
 	public override copy(): EditorInput {

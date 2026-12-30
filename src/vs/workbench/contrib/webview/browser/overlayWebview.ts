@@ -81,6 +81,7 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		this._extension = initInfo.extension;
 		this._options = initInfo.options;
 		this._contentOptions = initInfo.contentOptions;
+		(this as unknown as Record<symbol, unknown>)[Symbol.for('aexus.codexStripPendingNav')] = () => this._stripPendingNavigateToRouteMessages();
 	}
 
 	public get isFocused() {
@@ -175,6 +176,7 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		const oldOwner = this._owner;
 
 		if (this._windowId !== targetWindow.vscodeWindowId) {
+			const isCrossWindowRemount = Boolean(this._webview.value || this._windowId !== undefined);
 			// moving to a new window
 			this.release(oldOwner);
 			// since we are moving to a new window, we need to dispose the webview and recreate
@@ -182,6 +184,9 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 			this._webviewEvents.clear();
 			this._overlayLayout?.dispose();
 			this._overlayLayout = undefined;
+			if (isCrossWindowRemount) {
+				this._resetCodexNavigationState();
+			}
 		}
 
 		this._owner = owner;
@@ -455,12 +460,24 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 
 	public readonly intrinsicContentSize = observableValue<{ readonly width: number; readonly height: number } | undefined>('WebviewIntrinsicContentSize', undefined);
 
+	private _stripPendingNavigateToRouteMessages(): void {
+		for (const entry of Array.from(this._firstLoadPendingMessages)) {
+			if (entry.message && typeof entry.message === 'object' && (entry.message as { readonly type?: unknown }).type === 'navigate-to-route') {
+				this._firstLoadPendingMessages.delete(entry);
+				entry.resolve(false);
+			}
+		}
+	}
+
 	public async postMessage(message: unknown, transfer?: readonly ArrayBuffer[]): Promise<boolean> {
 		if (this._webview.value) {
 			return this._webview.value.postMessage(message, transfer);
 		}
 
 		if (this._isFirstLoad) {
+			if (message && typeof message === 'object' && (message as { readonly type?: unknown }).type === 'navigate-to-route') {
+				this._stripPendingNavigateToRouteMessages();
+			}
 			let resolve: (x: boolean) => void;
 			const p = new Promise<boolean>(r => resolve = r);
 			this._firstLoadPendingMessages.add({ message, transfer, resolve: resolve! });
@@ -470,8 +487,20 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		return false;
 	}
 
+	private _resetCodexNavigationState(): void {
+		const tracked = this as unknown as Record<symbol, unknown>;
+		const pending = tracked[Symbol.for('aexus.codexPendingNav')] as { dispose?(): void } | undefined;
+		pending?.dispose?.();
+		tracked[Symbol.for('aexus.codexPendingNav')] = undefined;
+		tracked[Symbol.for('aexus.codexWebviewReady')] = false;
+		this._stripPendingNavigateToRouteMessages();
+	}
+
 	focus(): void { this._webview.value?.focus(); }
-	reload(): void { this._webview.value?.reload(); }
+	reload(): void {
+		this._resetCodexNavigationState();
+		this._webview.value?.reload();
+	}
 	selectAll(): void { this._webview.value?.selectAll(); }
 	copy(): void { this._webview.value?.copy(); }
 	paste(): void { this._webview.value?.paste(); }

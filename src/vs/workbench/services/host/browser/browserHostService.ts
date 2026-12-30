@@ -751,7 +751,7 @@ export class BrowserHostService extends Disposable implements IHostService {
 		return showBrowserToast({
 			onDidCreateToast: disposable => this.activeToasts.add(disposable),
 			onDidDisposeToast: disposable => this.activeToasts.deleteAndDispose(disposable)
-		}, options, token);
+		}, options, token, () => this.configurationService.getValue<boolean>('aexus.ade.muteAllAudio') !== false);
 	}
 
 	private async clearToasts(): Promise<void> {

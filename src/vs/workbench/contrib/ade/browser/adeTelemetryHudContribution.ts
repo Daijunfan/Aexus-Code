@@ -27,6 +27,7 @@ import { AdeChatBillingContribution } from './adeChatBilling.js';
 import { onDidUpdateAdeSessionUsage } from './adeContextUsageTracker.js';
 import {
 	AEXUS_COMPLETION_CHIME_CONFIG_KEY,
+	AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY,
 	AEXUS_NEXT_PENDING_SESSION_COMMAND_ID,
 	AEXUS_TOGGLE_COMPLETION_CHIME_COMMAND_ID,
 	pendingSessions,
@@ -227,7 +228,8 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 		this._register(onDidUpdateAdeBilling(() => this.updateStatusBar()));
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
 			if (
-				e.affectsConfiguration(AEXUS_COMPLETION_CHIME_CONFIG_KEY)
+				e.affectsConfiguration(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY)
+				|| e.affectsConfiguration(AEXUS_COMPLETION_CHIME_CONFIG_KEY)
 				|| e.affectsConfiguration(ADE_MODEL_PRICING_OVERRIDES_CONFIG_KEY)
 			) {
 				this.updateStatusBar();
@@ -277,7 +279,9 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 
 	updateStatusBar(): void {
 		const pendingCount = pendingSessions.size;
-		const chimeMuted = this.configurationService.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) === false;
+		const allAudioMuted = this.configurationService.getValue<boolean>(AEXUS_MUTE_ALL_AUDIO_CONFIG_KEY) !== false;
+		const chimeMuted = allAudioMuted
+			|| this.configurationService.getValue<boolean>(AEXUS_COMPLETION_CHIME_CONFIG_KEY) !== true;
 		const unrecognizedModels = this.getUnrecognizedModels();
 		const daily = getAdeDailyBilling();
 
@@ -295,11 +299,13 @@ export class AdeTelemetryHudContribution extends Disposable implements IWorkbenc
 		};
 
 		const hudText = formatTelemetryHudPillText(snapshot);
-		const baseTooltip = localize(
-			'adeTelemetryHudTooltip',
-			"Aexus Telemetry HUD — Click to {0} completion chime",
-			chimeMuted ? 'unmute' : 'mute',
-		);
+		const baseTooltip = allAudioMuted
+			? localize('adeTelemetryHudAllAudioMutedTooltip', "Aexus Telemetry HUD — All audio muted (aexus.ade.muteAllAudio)")
+			: localize(
+				'adeTelemetryHudTooltip',
+				"Aexus Telemetry HUD — Click to {0} completion chime",
+				chimeMuted ? 'unmute' : 'mute',
+			);
 		const hudTooltip = [
 			baseTooltip,
 			daily.estimatedTurns ? localize('adeEstimatedTurnCount', "Estimated cost for {0} turn(s)", daily.estimatedTurns) : undefined,

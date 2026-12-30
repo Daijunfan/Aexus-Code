@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { generateUuid } from '../../../../base/common/uuid.js';
+import { IDisposable } from '../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -45,6 +46,8 @@ export function nativeSessionResource(editor: EditorInput | undefined): URI | un
 	}
 	const bound = editor instanceof WebviewInput ? editor.agentSessionResource : bindings.get(editor);
 	if (bound) { return bound; }
+	const provisional = provisionalDraftBindings.get(editor);
+	if (provisional) { return provisional.resource; }
 	const uri = editor.resource;
 	if (uri?.scheme === 'openai-codex' && uri.authority === 'route' && uri.path.startsWith('/local/')) {
 		return URI.from({ scheme: 'aexus-codex', path: uri.path.slice('/local'.length) });
@@ -52,8 +55,362 @@ export function nativeSessionResource(editor: EditorInput | undefined): URI | un
 	return undefined;
 }
 
-export function codexEditorResource(id?: string): URI {
-	return URI.from({ scheme: 'openai-codex', authority: 'route', path: id ? `/local/${id}` : '/extension/panel/new', fragment: id ? '' : generateUuid() });
+const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
+const CODEX_SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9._:-]+$/;
+const CODEX_WEBVIEW_READY_SYMBOL = Symbol.for('aexus.codexWebviewReady');
+const CODEX_PENDING_NAV_SYMBOL = Symbol.for('aexus.codexPendingNav');
+const CODEX_READINESS_TRACKED_SYMBOL = Symbol.for('aexus.codexReadinessTracked');
+const CODEX_STRIP_PENDING_NAV_SYMBOL = Symbol.for('aexus.codexStripPendingNav');
+const CODEX_NAV_COALESCE_DELAY_MS = 50;
+const CODEX_WEBVIEW_READY_MESSAGES = new Set([
+	'ready',
+	'navigate-in-new-editor-tab',
+	'show-diff',
+	'show-plan-summary',
+	'update-diff-if-open',
+	'thread-prewarm-start',
+]);
+
+interface ICodexPendingNavHandle extends IDisposable {
+	readonly hasSent?: () => boolean;
+	readonly targetPath?: string;
+}
+
+interface ICodexTrackedWebview {
+	postMessage(message: unknown): Promise<boolean>;
+	readonly currentHtml?: string;
+	readonly onMessage?: (listener: (e: unknown) => unknown) => IDisposable;
+	readonly onDidChangeHtml?: (listener: (html: string) => unknown) => IDisposable;
+	[CODEX_WEBVIEW_READY_SYMBOL]?: boolean;
+	[CODEX_PENDING_NAV_SYMBOL]?: ICodexPendingNavHandle;
+	[CODEX_READINESS_TRACKED_SYMBOL]?: boolean;
+	[CODEX_STRIP_PENDING_NAV_SYMBOL]?: () => void;
+}
+
+const provisionalDraftBindings = new WeakMap<EditorInput, { readonly resource: URI; readonly codexHostQuery: string }>();
+
+export function markProvisionalDraftEditor(editor: EditorInput, resource: URI, codexHostQuery?: string): void {
+	provisionalDraftBindings.set(editor, { resource, codexHostQuery: normalizeCodexHostQuery(codexHostQuery) });
+}
+
+export function clearProvisionalDraftEditor(editor: EditorInput): void {
+	provisionalDraftBindings.delete(editor);
+}
+
+export function isProvisionalDraftEditor(editor: EditorInput | undefined): boolean {
+	if (!editor) {
+		return false;
+	}
+	const draftEntry = provisionalDraftBindings.get(editor);
+	if (!draftEntry) {
+		return false;
+	}
+	const bound = editor instanceof WebviewInput ? editor.agentSessionResource : bindings.get(editor);
+	if (bound && bound.toString() !== draftEntry.resource.toString()) {
+		provisionalDraftBindings.delete(editor);
+		return false;
+	}
+	return true;
+}
+
+export function editorCodexHostQuery(editor: EditorInput | undefined): string {
+	if (!editor) {
+		return '';
+	}
+	if (editor.resource?.scheme === 'aexus-page-tab') {
+		return normalizeCodexHostQuery(editor.resource.fragment);
+	}
+	const draftEntry = provisionalDraftBindings.get(editor);
+	if (draftEntry) {
+		return draftEntry.codexHostQuery;
+	}
+	return extractCodexHostQuery(editor) ?? '';
+}
+
+function isCodexWebviewExplicitReadyMessage(raw: unknown): boolean {
+	if (!raw || typeof raw !== 'object') {
+		return false;
+	}
+	const msg = raw as { readonly type?: unknown; readonly message?: unknown };
+	if (msg.type === 'ready') {
+		return true;
+	}
+	if (msg.message && typeof msg.message === 'object') {
+		return (msg.message as { readonly type?: unknown }).type === 'ready';
+	}
+	return false;
+}
+
+export function isCodexWebviewAppReadyMessage(raw: unknown): boolean {
+	if (!raw || typeof raw !== 'object') {
+		return false;
+	}
+	const msg = raw as { readonly type?: unknown; readonly message?: unknown };
+	if (typeof msg.type === 'string') {
+		return CODEX_WEBVIEW_READY_MESSAGES.has(msg.type);
+	}
+	if (msg.message && typeof msg.message === 'object') {
+		const innerType = (msg.message as { readonly type?: unknown }).type;
+		return typeof innerType === 'string' && CODEX_WEBVIEW_READY_MESSAGES.has(innerType);
+	}
+	return false;
+}
+
+export function markCodexWebviewReady(webview: unknown): void {
+	if (webview && typeof webview === 'object') {
+		(webview as ICodexTrackedWebview)[CODEX_WEBVIEW_READY_SYMBOL] = true;
+	}
+}
+
+export function resetCodexWebviewReady(webview: unknown): void {
+	if (webview && typeof webview === 'object') {
+		(webview as ICodexTrackedWebview)[CODEX_WEBVIEW_READY_SYMBOL] = false;
+	}
+}
+
+export function ensureCodexWebviewReadinessTracked(editor: EditorInput, webview: unknown): void {
+	if (editor.isDisposed() || !webview || typeof webview !== 'object') {
+		return;
+	}
+	const tracked = webview as ICodexTrackedWebview;
+	if (tracked[CODEX_READINESS_TRACKED_SYMBOL]) {
+		return;
+	}
+	const hasOnMessage = typeof tracked.onMessage === 'function';
+	const hasOnDidChangeHtml = typeof tracked.onDidChangeHtml === 'function';
+	if (!hasOnMessage && !hasOnDidChangeHtml) {
+		return;
+	}
+	tracked[CODEX_READINESS_TRACKED_SYMBOL] = true;
+	let cleaned = false;
+	let hasLoadedHtml = Boolean(tracked.currentHtml || tracked[CODEX_WEBVIEW_READY_SYMBOL]);
+	let msgSub: IDisposable | undefined;
+	let htmlSub: IDisposable | undefined;
+	let disposeSub: IDisposable | undefined;
+	const cleanup = () => {
+		if (cleaned) {
+			return;
+		}
+		cleaned = true;
+		msgSub?.dispose();
+		msgSub = undefined;
+		htmlSub?.dispose();
+		htmlSub = undefined;
+		disposeSub?.dispose();
+		disposeSub = undefined;
+		tracked[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+		tracked[CODEX_PENDING_NAV_SYMBOL] = undefined;
+		tracked[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+		tracked[CODEX_WEBVIEW_READY_SYMBOL] = false;
+		tracked[CODEX_READINESS_TRACKED_SYMBOL] = false;
+	};
+	disposeSub = editor.onWillDispose(cleanup);
+	if (hasOnMessage) {
+		msgSub = tracked.onMessage!(event => {
+			if (cleaned || editor.isDisposed()) {
+				cleanup();
+				return;
+			}
+			if (isCodexWebviewAppReadyMessage(event)) {
+				hasLoadedHtml = true;
+				tracked[CODEX_WEBVIEW_READY_SYMBOL] = true;
+			}
+		});
+	}
+	if (hasOnDidChangeHtml) {
+		htmlSub = tracked.onDidChangeHtml!(() => {
+			if (cleaned || editor.isDisposed()) {
+				cleanup();
+				return;
+			}
+			if (hasLoadedHtml && tracked[CODEX_PENDING_NAV_SYMBOL]?.hasSent?.()) {
+				tracked[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+				tracked[CODEX_PENDING_NAV_SYMBOL] = undefined;
+				tracked[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+			}
+			hasLoadedHtml = true;
+			tracked[CODEX_WEBVIEW_READY_SYMBOL] = false;
+		});
+	}
+}
+
+export function extractCodexHostQuery(editorOrUri: EditorInput | URI | undefined): string | undefined {
+	const resource = URI.isUri(editorOrUri) ? editorOrUri : editorOrUri?.resource;
+	if (!resource || resource.scheme !== 'openai-codex' || !resource.query) {
+		return undefined;
+	}
+	const sourceParams = new URLSearchParams(resource.query);
+	const preserved = new URLSearchParams();
+	for (const key of ['hostId', 'threadAccess']) {
+		const value = sourceParams.get(key);
+		if (value !== null) {
+			preserved.set(key, value);
+		}
+	}
+	const out = preserved.toString();
+	return out || undefined;
+}
+
+export function cancelPendingCodexNavigation(webview: unknown, onlyIfDifferentFrom?: URI): void {
+	if (webview && typeof webview === 'object') {
+		const tracked = webview as ICodexTrackedWebview;
+		if (onlyIfDifferentFrom && onlyIfDifferentFrom.scheme === 'aexus-codex') {
+			const pendingPath = tracked[CODEX_PENDING_NAV_SYMBOL]?.targetPath;
+			const targetId = sanitizeCodexConversationId(onlyIfDifferentFrom);
+			if (pendingPath && targetId) {
+				const pendingBase = pendingPath.split('?')[0];
+				if (pendingBase === `/local/${targetId}`) {
+					return;
+				}
+			}
+		}
+		tracked[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+		tracked[CODEX_PENDING_NAV_SYMBOL] = undefined;
+		tracked[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+	}
+}
+
+export function clearCodexWebviewNavigation(webview: unknown): void {
+	if (webview && typeof webview === 'object') {
+		cancelPendingCodexNavigation(webview);
+		(webview as ICodexTrackedWebview)[CODEX_WEBVIEW_READY_SYMBOL] = false;
+	}
+}
+
+export function sanitizeCodexConversationId(idOrResource: string | URI | undefined): string | undefined {
+	let raw: string | undefined;
+	if (typeof idOrResource === 'string') {
+		raw = idOrResource.trim();
+	} else if (URI.isUri(idOrResource) && idOrResource.scheme === 'aexus-codex') {
+		raw = idOrResource.path.replace(/^\/+/, '').trim();
+	}
+	if (!raw || raw === '.' || raw === '..' || raw.includes('..') || !CODEX_SAFE_CONVERSATION_ID_RE.test(raw)) {
+		return undefined;
+	}
+	return raw;
+}
+
+export function postCodexNavigateToRoute(editor: EditorInput | undefined, routePath: string): boolean {
+	if (!editor || editor.isDisposed()) {
+		return false;
+	}
+	if (!(editor instanceof WebviewInput) || editor.viewType !== CODEX_EDITOR_VIEW_TYPE) {
+		return false;
+	}
+	const webview = editor.webview as unknown as ICodexTrackedWebview | undefined;
+	if (typeof webview?.postMessage !== 'function') {
+		return false;
+	}
+	ensureCodexWebviewReadinessTracked(editor, webview);
+
+	if (webview[CODEX_PENDING_NAV_SYMBOL]) {
+		webview[CODEX_PENDING_NAV_SYMBOL]?.dispose();
+		webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+	}
+
+	const payload = { type: 'navigate-to-route', path: routePath };
+	const sendOnce = () => {
+		void Promise.resolve(webview.postMessage(payload)).catch(() => { /* ignore */ });
+	};
+
+	if (webview[CODEX_WEBVIEW_READY_SYMBOL] || typeof webview.onMessage !== 'function') {
+		sendOnce();
+		return true;
+	}
+
+	// Cold / reviving / late-attached webview: coalesce rapid superseding requests into a
+	// single 50ms send (unblocking already-mounted late-attached webviews without flooding
+	// _firstLoadPendingMessages) AND keep a one-shot `ready` listener to replay once React mounts.
+	let disposed = false;
+	let sent = false;
+	let msgSub: IDisposable | undefined;
+	let disposeSub: IDisposable | undefined;
+	let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+
+	const handle: ICodexPendingNavHandle = {
+		hasSent: () => sent,
+		targetPath: routePath,
+		dispose: () => {
+			if (disposed) {
+				return;
+			}
+			disposed = true;
+			if (coalesceTimer !== undefined) {
+				clearTimeout(coalesceTimer);
+				coalesceTimer = undefined;
+			}
+			msgSub?.dispose();
+			msgSub = undefined;
+			disposeSub?.dispose();
+			disposeSub = undefined;
+			if (webview[CODEX_PENDING_NAV_SYMBOL] === handle) {
+				webview[CODEX_PENDING_NAV_SYMBOL] = undefined;
+			}
+		},
+	};
+	webview[CODEX_PENDING_NAV_SYMBOL] = handle;
+	disposeSub = editor.onWillDispose(() => {
+		handle.dispose();
+		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
+	});
+	coalesceTimer = setTimeout(() => {
+		coalesceTimer = undefined;
+		if (!disposed && !editor.isDisposed() && !webview[CODEX_WEBVIEW_READY_SYMBOL]) {
+			sent = true;
+			sendOnce();
+		}
+	}, CODEX_NAV_COALESCE_DELAY_MS);
+	msgSub = webview.onMessage(event => {
+		if (disposed || editor.isDisposed()) {
+			handle.dispose();
+			return;
+		}
+		if (!isCodexWebviewAppReadyMessage(event)) {
+			return;
+		}
+		const shouldReplay = !sent || isCodexWebviewExplicitReadyMessage(event);
+		webview[CODEX_WEBVIEW_READY_SYMBOL] = true;
+		handle.dispose();
+		if (shouldReplay) {
+			sendOnce();
+		}
+	});
+	return true;
+}
+
+export function navigateCodexEditorToConversation(editor: EditorInput | undefined, idOrResource: string | URI | undefined): boolean {
+	if (!editor || editor.isDisposed() || isProvisionalDraftEditor(editor)) {
+		return false;
+	}
+	if (!(editor instanceof WebviewInput) || editor.viewType !== CODEX_EDITOR_VIEW_TYPE) {
+		return false;
+	}
+	const id = sanitizeCodexConversationId(idOrResource);
+	if (!id) {
+		return false;
+	}
+	const querySuffix = extractCodexHostQuery(editor);
+	const routePath = querySuffix ? `/local/${id}?${querySuffix}` : `/local/${id}`;
+	return postCodexNavigateToRoute(editor, routePath);
+}
+
+export function normalizeCodexHostQuery(query: string | undefined): string {
+	if (!query) {
+		return '';
+	}
+	return extractCodexHostQuery(URI.from({ scheme: 'openai-codex', authority: 'route', path: '/local/x', query })) ?? '';
+}
+
+export function codexEditorResource(id?: string, codexHostQuery?: string): URI {
+	const query = id ? normalizeCodexHostQuery(codexHostQuery) : '';
+	return URI.from({
+		scheme: 'openai-codex',
+		authority: 'route',
+		path: id ? `/local/${id}` : '/extension/panel/new',
+		...(query ? { query } : {}),
+		fragment: id ? '' : generateUuid(),
+	});
 }
 
 interface NativeTarget {
@@ -65,12 +422,19 @@ interface NativeTarget {
 	readonly secretary?: boolean;
 	readonly nativeUnsupported?: boolean;
 	readonly projectUri?: URI;
+	readonly codexHostQuery?: string;
+}
+
+interface IInFlightNativeOpenResult {
+	readonly result: boolean;
+	readonly cancelled: boolean;
+	readonly opened?: EditorInput;
 }
 
 const REMOTE_NATIVE_UNSUPPORTED_TTL_MS = 5 * 60 * 1000;
 const remoteNativeUnsupportedUntil = new Map<string, number>();
 const explicitBuiltInChatFallbacks = new WeakSet<EditorInput>();
-const inFlightNativeOpens = new Map<string, { readonly promise: Promise<boolean>; readonly cancellable: boolean }>();
+const inFlightNativeOpens = new Map<string, { readonly promise: Promise<IInFlightNativeOpenResult>; readonly cancellable: boolean }>();
 
 function remoteUnsupportedKey(alias: string, engine?: string): string {
 	const hostKey = alias.trim().toLowerCase();
@@ -133,33 +497,50 @@ export async function openRemoteConversation(instantiation: IInstantiationServic
 export async function openNativeEditor(
 	instantiation: IInstantiationService, engineId: string, project?: URI, target?: NativeTarget, isCurrent?: () => boolean,
 ): Promise<boolean> {
-	const coalesceKey = target?.resource.toString();
+	const targetHostScope = normalizeAdeShortEngineId(engineId) === 'codex' ? normalizeCodexHostQuery(target?.codexHostQuery) : '';
+	const coalesceKey = target ? (targetHostScope ? `${target.resource.toString()}\0${targetHostScope}` : target.resource.toString()) : undefined;
 	if (coalesceKey) {
-		const existing = inFlightNativeOpens.get(coalesceKey);
-		if (existing && (!existing.cancellable || Boolean(isCurrent))) {
-			return existing.promise;
-		}
-		const entry: { promise: Promise<boolean>; readonly cancellable: boolean } = {
-			promise: undefined!,
-			cancellable: Boolean(isCurrent),
-		};
-		entry.promise = doOpenNativeEditor(instantiation, engineId, project, target, isCurrent).finally(() => {
-			if (inFlightNativeOpens.get(coalesceKey) === entry) {
-				inFlightNativeOpens.delete(coalesceKey);
+		while (true) {
+			const existing = inFlightNativeOpens.get(coalesceKey);
+			if (existing) {
+				const settled = await existing.promise;
+				if (isCurrent && !isCurrent()) {
+					return true;
+				}
+				if (!settled.cancelled) {
+					if (existing.cancellable && !isCurrent && settled.result && settled.opened && !settled.opened.isDisposed()) {
+						const groups = instantiation.invokeFunction(accessor => accessor.get(IEditorGroupsService));
+						const group = groups.groups.find(g => !(g as { readonly pageHidden?: boolean }).pageHidden && g.editors.includes(settled.opened!));
+						if (group) {
+							await group.openEditor(settled.opened, { pinned: true, preserveFocus: false });
+						}
+					}
+					return settled.result;
+				}
+				continue;
 			}
-		});
-		inFlightNativeOpens.set(coalesceKey, entry);
-		return entry.promise;
+			const entry: { promise: Promise<IInFlightNativeOpenResult>; readonly cancellable: boolean } = {
+				promise: undefined!,
+				cancellable: Boolean(isCurrent),
+			};
+			entry.promise = doOpenNativeEditor(instantiation, engineId, project, target, isCurrent).finally(() => {
+				if (inFlightNativeOpens.get(coalesceKey) === entry) {
+					inFlightNativeOpens.delete(coalesceKey);
+				}
+			});
+			inFlightNativeOpens.set(coalesceKey, entry);
+			return (await entry.promise).result;
+		}
 	}
-	return doOpenNativeEditor(instantiation, engineId, project, target, isCurrent);
+	return (await doOpenNativeEditor(instantiation, engineId, project, target, isCurrent)).result;
 }
 
 async function doOpenNativeEditor(
 	instantiation: IInstantiationService, engineId: string, project?: URI, target?: NativeTarget, isCurrent?: () => boolean,
-): Promise<boolean> {
+): Promise<IInFlightNativeOpenResult> {
 	const engine = normalizeAdeShortEngineId(engineId);
 	const extensionId = ADE_ENGINE_EXTENSIONS[engine as AdeEngineId];
-	if (!extensionId || target?.secretary) { return false; }
+	if (!extensionId || target?.secretary) { return { result: false, cancelled: false }; }
 
 	const { editors, groups, commands, extensions, projects, notifications } = instantiation.invokeFunction(accessor => ({
 		editors: accessor.get(IEditorService), groups: accessor.get(IEditorGroupsService), commands: accessor.get(ICommandService), extensions: accessor.get(IExtensionService),
@@ -168,71 +549,81 @@ async function doOpenNativeEditor(
 
 	const info = target && (!target.nativeId || !project || target.provisional)
 		? await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource) : undefined;
-	if (isCurrent && !isCurrent()) { return true; }
+	if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 	const folder = project ?? URI.revive(info?.projectUri);
-	if (info?.secretary) { return false; }
+	if (info?.secretary) { return { result: false, cancelled: false }; }
 	if (!folder) { throw new Error(localize('nativeMissingFolder', "Cannot open the session without its project.")); }
-	const id = info?.unmaterialized || target?.unmaterialized ? undefined : info?.nativeId ?? target?.nativeId;
-	if (target && !info && !target.nativeId) { throw new Error(localize('nativeMissingId', "Could not resolve this conversation's native ID.")); }
+	const isDraft = Boolean(info?.unmaterialized || target?.unmaterialized || (info ? info.provisional : target?.provisional));
+	const id = isDraft ? undefined : (info?.nativeId ?? target?.nativeId);
+	if (target && !info && !target.nativeId && !(engine === 'codex' && Boolean(target.provisional))) { throw new Error(localize('nativeMissingId', "Could not resolve this conversation's native ID.")); }
 
 	if (folder.scheme === AEXUS_SSH_SCHEME) {
 		const alias = folder.authority;
 		if (isRemoteNativeUnsupported(alias, engine)) {
-			return false;
+			return { result: false, cancelled: false };
 		}
 		const sshCtx = await commands.executeCommand<{ readonly os?: string; readonly alias?: string } | undefined>('aexus.ade.getCloudHostSshContext', alias).catch(() => undefined);
-		if (isCurrent && !isCurrent()) { return true; }
+		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 		if (sshCtx?.os === 'windows') {
 			// Windows SSH hosts do not run the POSIX aexus-code-server; open directly in
 			// Aexus Code's built-in ChatEditorInput which natively supports Windows SSH.
-			return false;
+			return { result: false, cancelled: false };
 		}
 		const canonicalAlias = sshCtx?.alias?.trim() || alias;
 		if (canonicalAlias && isRemoteNativeUnsupported(canonicalAlias, engine)) {
-			return false;
+			return { result: false, cancelled: false };
 		}
 		const targetFolder = canonicalAlias && canonicalAlias !== folder.authority ? folder.with({ authority: canonicalAlias }) : folder;
 		await commands.executeCommand('_aexus.openRemoteTab', nativeRemoteRequest(targetFolder, engine, id), target?.resource, target?.label ?? info?.label);
-		return true;
+		return { result: true, cancelled: false };
 	}
 	if (engine === 'antigravity' && target && id && folder.scheme === Schemas.file) {
 		const agyInfo = info ?? await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource).catch(() => undefined);
-		if (isCurrent && !isCurrent()) { return true; }
+		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 		if (agyInfo?.nativeUnsupported) {
 			// antigravity-cli conversations live in ~/.gemini/antigravity-cli and cannot be opened
 			// by google.google-antigravity's --app_data_dir=antigravity hub; fall back to ChatEditorInput.
-			return false;
+			return { result: false, cancelled: false };
 		}
 	}
 	const extension = await extensions.getExtension(extensionId);
-	if (!extension && target?.resource) { return false; }
+	if (!extension && target?.resource) { return { result: false, cancelled: false }; }
 	if (folder.scheme === Schemas.vscodeRemote && extension?.extensionLocation.scheme !== Schemas.vscodeRemote) {
 		notifications.error(localize('missingRemoteNativeAgent', "Install or enable {0} on the remote host to open this conversation.", extensionId));
-		return true;
+		return { result: true, cancelled: false };
 	}
 	if (!extension) {
 		notifications.warn(localize('missingNativeAgent', "Install or enable {0} to open this conversation.", extensionId));
 		if (!isCurrent) { await commands.executeCommand('workbench.extensions.search', '@id:' + extensionId); }
-		return true;
+		return { result: true, cancelled: false };
 	}
 	if (folder) { projects.bindCodingAgentProject(extensionId, folder); }
 	await extensions.activateById(extension.identifier, { extensionId: extension.identifier, startup: false, activationEvent: 'onStartupFinished' });
 
-	if (isCurrent && !isCurrent()) { return true; }
+	if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 	// A deferred page tab may finish resolving while its page menu is open.
 	// Stay on the current page: only reuse an editor already open in a visible current-page group.
 	const reveal = { pinned: true, preserveFocus: !!isCurrent };
+	const targetCodexHostQuery = engine === 'codex' ? normalizeCodexHostQuery(target?.codexHostQuery ?? info?.codexHostQuery) : '';
 	const currentPageGroups = groups.groups.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
-	const previousGroup = target && currentPageGroups.find(g => g.editors.some(editor => nativeSessionResource(editor)?.toString() === target.resource.toString()));
-	const previous = target && previousGroup?.editors.find(editor => nativeSessionResource(editor)?.toString() === target.resource.toString());
+	const matchesTarget = (editor: EditorInput) => !editor.isDisposed()
+		&& nativeSessionResource(editor)?.toString() === target?.resource.toString()
+		&& (engine !== 'codex' || editorCodexHostQuery(editor) === targetCodexHostQuery);
+	const previousGroup = target && currentPageGroups.find(g => g.editors.some(matchesTarget));
+	const previous = target && previousGroup?.editors.find(matchesTarget);
 	if (previous && previousGroup && !(engine === 'pi' && previous.typeId === 'workbench.input.adeExtensionWebview')) {
 		await previousGroup.openEditor(previous, reveal);
-		return true;
+		if (!previous.isDisposed()) {
+			if (engine === 'codex' && id && !isDraft) {
+				navigateCodexEditorToConversation(previous, id);
+			}
+			return { result: true, cancelled: false, opened: previous };
+		}
 	}
 	if (target && !isCurrent && groups.activeGroup) {
 		const hiddenPageGroups = groups.groups.filter(g => Boolean((g as { readonly pageHidden?: boolean }).pageHidden));
-		const hiddenGroup = hiddenPageGroups.find(g => g.editors.some(editor => nativeSessionResource(editor)?.toString() === target.resource.toString()));
-		const hiddenEditor = hiddenGroup?.editors.find(editor => nativeSessionResource(editor)?.toString() === target.resource.toString());
+		const hiddenGroup = hiddenPageGroups.find(g => g.editors.some(matchesTarget));
+		const hiddenEditor = hiddenGroup?.editors.find(matchesTarget);
 		if (hiddenGroup && hiddenEditor) {
 			const { borrowSingletonSessionEditor, isSingletonSessionEditor } = await import('./adeSessionsService.js');
 			if (isSingletonSessionEditor(hiddenEditor)) {
@@ -241,8 +632,11 @@ async function doOpenNativeEditor(
 					label: target.label || info?.label || hiddenEditor.getName(),
 					projectUri: folder,
 				});
-				if (borrowed) {
-					return true;
+				if (borrowed && !hiddenEditor.isDisposed()) {
+					if (engine === 'codex' && id && !isDraft) {
+						navigateCodexEditorToConversation(hiddenEditor, id);
+					}
+					return { result: true, cancelled: false, opened: hiddenEditor };
 				}
 			}
 		}
@@ -250,10 +644,11 @@ async function doOpenNativeEditor(
 
 	if (engine === 'pi') {
 		const file = id ? await commands.executeCommand<string | undefined>('aexus.agentEngines.piSessionFile', id) : undefined;
+		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 		if (id && !file) { throw new Error(adeBi('Pi session file not found.', '找不到该 Pi 会话的历史文件。')); }
 		const panel = await openPiEditor(instantiation, file, isCurrent);
 		if (target) { bindSession(panel, target.resource); }
-		return true;
+		return { result: true, cancelled: false, opened: panel };
 	}
 
 	if (engine === 'codex') {
@@ -263,10 +658,25 @@ async function doOpenNativeEditor(
 			void Promise.resolve(commands.executeCommand('aexus.agentEngines.prepareCodexImages', id))
 				.catch(error => console.warn('Unable to recover Codex clipboard images', error));
 		}
-		if (isCurrent && !isCurrent()) { return true; }
-		const pane = await editors.openEditor({ resource: codexEditorResource(id), options: { ...reveal, override: 'chatgpt.conversationEditor' } });
-		if (pane?.input && target) { bindSession(pane.input, target.resource); }
-		return true;
+		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
+		const pane = await editors.openEditor({ resource: codexEditorResource(id, targetCodexHostQuery), options: { ...reveal, override: CODEX_EDITOR_VIEW_TYPE } });
+		const opened = pane?.input;
+		if (!opened || opened.isDisposed()) {
+			return { result: false, cancelled: false };
+		}
+		if (target) {
+			if (isDraft) {
+				// Never bind a provisional/unmaterialized placeholder UUID onto agentSessionResource:
+				// CustomEditorInputSerializer would otherwise persist it and restore `/local/<placeholder>`.
+				if (!opened.resource || opened.resource.path === '/extension/panel/new') {
+					markProvisionalDraftEditor(opened, target.resource, targetCodexHostQuery);
+				}
+			} else {
+				bindSession(opened, target.resource);
+				clearProvisionalDraftEditor(opened);
+			}
+		}
+		return { result: true, cancelled: false, opened };
 	}
 
 	if (engine === 'claude') {
@@ -283,9 +693,9 @@ async function doOpenNativeEditor(
 		else { await commands.executeCommand('opencode-ui.newSessionAndOpen', workspace); }
 	} else {
 		const view = panelViews.get(engine);
-		if (!view) { return false; }
+		if (!view) { return { result: false, cancelled: false }; }
 		const { AdeExtensionWebviewEditorInput } = await import('./adeSessionEditor.js');
-		if (isCurrent && !isCurrent()) { return true; }
+		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 		const input = instantiation.createInstance(AdeExtensionWebviewEditorInput, engine, view, extensionId, engineId, {
 			projectId: folder?.toString(), session: target?.resource.toString(), nativeId: id,
 			label: target?.label || info?.label, draft: target ? undefined : generateUuid(),
@@ -294,12 +704,12 @@ async function doOpenNativeEditor(
 		if (id && engine !== 'antigravity') {
 			notifications.status(localize('nativePickHistory', "Select this conversation from {0} history.", input.getName()));
 		}
-		return true;
+		return { result: true, cancelled: false, opened: input };
 	}
 	const active = editors.activeEditor;
 	const KNOWN_NATIVE_CONVERSATION_VIEW_TYPES = new Set<string>([
 		'mainThreadWebview-claudeVSCodePanel',
-		'chatgpt.conversationEditor',
+		CODEX_EDITOR_VIEW_TYPE,
 		'mainThreadWebview-piAgent.session',
 		'mainThreadWebview-kilo-code.new.TabPanel',
 		'mainThreadWebview-opencode-ui.panel',
@@ -312,5 +722,5 @@ async function doOpenNativeEditor(
 	) {
 		active.agentSessionResource = target?.resource;
 	}
-	return true;
+	return { result: true, cancelled: false, opened: active };
 }

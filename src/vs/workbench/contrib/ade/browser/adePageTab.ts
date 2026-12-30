@@ -31,7 +31,7 @@ export class AdePageTab extends EditorInput {
 		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
 	) {
 		super();
-		this.resource = URI.from({ scheme: 'aexus-page-tab', path: '/' + session.engineId, query: session.resource.toString() });
+		this.resource = URI.from({ scheme: 'aexus-page-tab', path: '/' + session.engineId, query: session.resource.toString(), fragment: session.codexHostQuery ?? '' });
 		if (sessions.onDidRenameSession) {
 			this._register(sessions.onDidRenameSession(e => {
 				if (e.resource.toString() === session.resource.toString()) { this._onDidChangeLabel.fire(); }
@@ -73,9 +73,9 @@ export class AdePageTab extends EditorInput {
 export class AdePageTabSerializer implements IEditorSerializer {
 	canSerialize(input: EditorInput) { return input instanceof AdePageTab; }
 	serialize(input: AdePageTab) {
-		const { resource, projectUri, engineId, nativeId, provisional, hibernated } = input.session;
+		const { resource, projectUri, engineId, nativeId, provisional, hibernated, codexHostQuery } = input.session;
 		const label = input.getName() || input.session.label;
-		return JSON.stringify({ resource, projectUri, label, engineId, nativeId, provisional, hibernated });
+		return JSON.stringify({ resource, projectUri, label, engineId, nativeId, provisional, hibernated, ...(codexHostQuery ? { codexHostQuery } : {}) });
 	}
 	deserialize(factory: IInstantiationService, text: string) {
 		const session = JSON.parse(text);
