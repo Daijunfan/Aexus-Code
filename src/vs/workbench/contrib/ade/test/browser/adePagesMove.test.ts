@@ -21,7 +21,7 @@ import { Workspace } from '../../../../../platform/workspace/test/common/testWor
 import { ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY } from '../../../../browser/actions/workspaceCommands.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { GroupDirection, GroupLocation, IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
-import { columnToEditorGroup, editorGroupToColumn } from '../../../../services/editor/common/editorGroupColumn.js';
+import { columnToEditorGroup, editorGroupToColumn, isAgentSessionEditorInput } from '../../../../services/editor/common/editorGroupColumn.js';
 import { findGroup } from '../../../../services/editor/common/editorGroupFinder.js';
 import { SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
@@ -868,8 +868,60 @@ suite('AdePages', () => {
 		assert.strictEqual(editorGroupToColumn(part, main), 1, 'Hidden Page 1 must not collide with active Page 2 ViewColumn.One (0)');
 		assert.strictEqual(editorGroupToColumn(part, page3Group), 2, 'Hidden Page 3 gets distinct column after hidden Page 1');
 		const countBeforeHighColumn = part.count;
-		assert.strictEqual(columnToEditorGroup(part, config, 6), SIDE_GROUP, 'Out-of-range viewColumn with hidden pages must return SIDE_GROUP');
+		assert.strictEqual(columnToEditorGroup(part, config, 6), page2Group.id, 'Synthetic hidden-page column must stay in activeGroup instead of spawning splits');
 		assert.strictEqual(part.count, countBeforeHighColumn, 'Out-of-range viewColumn must not spawn empty split panes');
+
+		// Cross-window isolation: column 1 in window 1 must NEVER resolve to an auxiliary window's group,
+		// AND when a hidden Page exists in window 1 while an auxiliary window is active, synthetic column 2
+		// must NOT call addGroup and must stay in the active auxiliary window.
+		let auxAddGroupCalls = 0;
+		const win1Visible = { id: 10, windowId: 1, isLocked: false, activeEditor: undefined, editors: [], isPinned: () => false, pinEditor: () => { } } as unknown as IEditorGroup;
+		const win1Hidden = { id: 11, windowId: 1, pageHidden: true, isLocked: false, activeEditor: undefined, editors: [], isPinned: () => false, pinEditor: () => { } } as unknown as IEditorGroup;
+		const win2Aux = { id: 20, windowId: 2, isLocked: false, activeEditor: undefined, editors: [], isPinned: () => false, pinEditor: () => { } } as unknown as IEditorGroup;
+		let crossWindowActive: IEditorGroup = win1Visible;
+		const crossWindowGroups = {
+			get activeGroup() { return crossWindowActive; },
+			getGroups: () => [win1Visible, win1Hidden, win2Aux],
+			getGroup: (id: number) => [win1Visible, win1Hidden, win2Aux].find(g => g.id === id),
+			addGroup: () => { auxAddGroupCalls++; return win2Aux; },
+		} as unknown as IEditorGroupsService;
+		assert.strictEqual(columnToEditorGroup(crossWindowGroups, config, 1), win1Visible.id, 'Column 1 in window 1 must never target window 2 auxiliary group');
+		crossWindowActive = win2Aux;
+		assert.strictEqual(columnToEditorGroup(crossWindowGroups, config, 2), win2Aux.id, 'Synthetic column with hidden main-window page must stay in active auxiliary window');
+		assert.strictEqual(auxAddGroupCalls, 0, 'Synthetic column must not spawn splits in auxiliary window');
+
+		// Pinned agent session + active file on 1-group page: extension SIDE_GROUP stays in activeGroup (no skinny split),
+		// while a pure code group with NO agent session preserves native SIDE_GROUP.
+		const pinnedSessionEd = suiteStore.add(new SessionInput('PinnedClaude'));
+		const fileEd = suiteStore.add(new TestEditorInput(URI.file('/projects/Atlas/src/app.ts'), 'adePagesTest'));
+		const groupWithPinnedSession = {
+			id: 30,
+			windowId: 1,
+			isLocked: false,
+			activeEditor: fileEd,
+			editors: [pinnedSessionEd, fileEd],
+			isPinned: (e: EditorInput) => e === pinnedSessionEd,
+			pinEditor: () => { },
+		} as unknown as IEditorGroup;
+		const pureCodeGroup = {
+			id: 31,
+			windowId: 1,
+			isLocked: false,
+			activeEditor: fileEd,
+			editors: [fileEd],
+			isPinned: () => true,
+			pinEditor: () => { },
+		} as unknown as IEditorGroup;
+		assert.strictEqual(
+			columnToEditorGroup({ activeGroup: groupWithPinnedSession, getGroups: () => [groupWithPinnedSession], getGroup: () => groupWithPinnedSession } as unknown as IEditorGroupsService, config, SIDE_GROUP),
+			groupWithPinnedSession.id,
+			'[Claude (pinned), File1 (active)] + SIDE_GROUP must stay in activeGroup',
+		);
+		assert.strictEqual(
+			columnToEditorGroup({ activeGroup: pureCodeGroup, getGroups: () => [pureCodeGroup], getGroup: () => pureCodeGroup } as unknown as IEditorGroupsService, config, SIDE_GROUP),
+			SIDE_GROUP,
+			'Pure code group with no agent session must preserve native SIDE_GROUP',
+		);
 
 		// 3. revealIfOpened / revealIfVisible never teleports to hidden Page3 even when the same file is open there.
 		const sharedInput = new TestEditorInput(sharedUri, 'adePagesTest');
@@ -880,9 +932,15 @@ suite('AdePages', () => {
 		assert.strictEqual(revealGroup, page2Group, 'revealIfOpened/revealIfVisible must ignore pageHidden Page3');
 		assert.strictEqual((await run('list')).find(p => p.active)?.name, 'Page2');
 
-		// 4. SIDE_GROUP from Page2 creates a visible split INSIDE Page2 (not hidden Page3) without crushing Page2's width.
+		// 4. Extension-originated SIDE_GROUP / out-of-range ViewColumn while an agent session is active
+		//    on a 1-group Page pins the session and opens full-width in activeGroup (no skinny split).
 		const claudeInput = await put(page2Group, new SessionInput('ClaudeSession'));
 		assert.strictEqual(page2Group.activeEditor, claudeInput);
+		assert.strictEqual(columnToEditorGroup(part, config, SIDE_GROUP), page2Group.id, 'Extension SIDE_GROUP from active agent session on 1-group page opens full-width in activeGroup');
+		assert.strictEqual(columnToEditorGroup(part, config, 6), page2Group.id, 'Extension out-of-range column from active agent session on 1-group page opens full-width in activeGroup');
+
+		// Native workbench findGroup(..., SIDE_GROUP) (e.g. manual user split) still creates a visible split
+		// INSIDE Page2 (not hidden Page3) without crushing Page2's width.
 		const [sideGroup] = await inst.invokeFunction(accessor =>
 			findGroup(accessor, { editor: sharedInput, options: { pinned: true, revealIfOpened: true } }, SIDE_GROUP),
 		);
@@ -894,8 +952,10 @@ suite('AdePages', () => {
 		assert.strictEqual(part.groups.filter(g => !g.pageHidden).length, 2, 'Active Page2 now owns 2 visible split groups');
 		assert.ok(part.getSize(page2Group).width > page2Group.minimumWidth, 'Splitting a single-group page must not crush source group to minimumWidth');
 
-		// 5. Subsequent SIDE_GROUP and ViewColumn.Two reuse the visible split on Page2, and page switching preserves both splits.
+		// 5. Once a visible non-session split exists on Page2, extension SIDE_GROUP & ViewColumn.Two reuse it,
+		//    and page switching preserves both splits.
 		assert.strictEqual(part.findGroup({ direction: GroupDirection.RIGHT }, page2Group), sideGroup);
+		assert.strictEqual(columnToEditorGroup(part, config, SIDE_GROUP), sideGroup.id, 'Extension SIDE_GROUP reuses existing visible code split on active page');
 		const [reusedSideGroup] = await inst.invokeFunction(accessor =>
 			findGroup(accessor, { editor: sharedInput, options: { pinned: true } }, SIDE_GROUP),
 		);
@@ -904,6 +964,19 @@ suite('AdePages', () => {
 		assert.strictEqual(editorGroupToColumn(part, sideGroup), 1);
 
 		await sideGroup.openEditor(sharedInput, { pinned: true });
+		// Remote SSH files (aexus-ssh://) and virtual tool outputs (aexus-remote-virtual://) must NEVER
+		// be misclassified as agent sessions: code splits holding them are still reused, and opening
+		// SIDE_GROUP from an aexus-ssh:// file keeps native SIDE_GROUP behavior.
+		const sshFile = suiteStore.add(new TestEditorInput(URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md'), 'adePagesTest'));
+		const virtualOutput = suiteStore.add(new TestEditorInput(URI.parse('aexus-remote-virtual://bupt208/Bash%20output?abc'), 'adePagesTest'));
+		assert.strictEqual(isAgentSessionEditorInput(sshFile), false, 'aexus-ssh:// file must not be classified as agent session');
+		assert.strictEqual(isAgentSessionEditorInput(virtualOutput), false, 'aexus-remote-virtual:// output must not be classified as agent session');
+		await sideGroup.openEditor(sshFile, { pinned: true });
+		part.activateGroup(page2Group.id, true);
+		assert.strictEqual(columnToEditorGroup(part, config, SIDE_GROUP), sideGroup.id, 'Code split holding aexus-ssh:// file must still be reused');
+		part.activateGroup(sideGroup.id, true);
+		assert.strictEqual(columnToEditorGroup(part, config, SIDE_GROUP), SIDE_GROUP, 'SIDE_GROUP from an aexus-ssh:// file must keep native SIDE_GROUP');
+		part.activateGroup(page2Group.id, true);
 		await run('switch', 'Page3');
 		assert.strictEqual(page2Group.pageHidden, true);
 		assert.strictEqual((sideGroup as { readonly pageHidden?: boolean }).pageHidden, true);

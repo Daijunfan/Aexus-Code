@@ -36,7 +36,6 @@ import {
 import {
 	ADE_ENABLED_ENGINES_CONFIG_KEY,
 	ADE_ENGINE_DISPLAY_NAMES,
-	ADE_ENGINE_EXTENSIONS,
 	ADE_REGISTERED_ENGINES,
 	AdeEngineId,
 	DEFAULT_ENABLED_ADE_ENGINES,
@@ -129,7 +128,7 @@ import {
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { AdeSessionsService, borrowSingletonSessionEditor, findSessionInGroups, IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, isSingletonSessionEditor, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
-import { AdeNativeSessionBinder, CLAUDE_PANEL_VIEW_TYPE } from './adeNativeSessionBinder.js';
+import { AdeNativeSessionBinder, CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE } from './adeNativeSessionBinder.js';
 import {
 	AdeInterruptedSessionsContribution,
 	AdeInterruptedSessionsService,
@@ -1103,7 +1102,6 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	private readonly folder: URI;
 	private readonly viewId: string | null | undefined;
 	private readonly viewPort: string | null | undefined;
-	private readonly agentExtensionId: string | undefined;
 	private readonly showTabsGraceMs: number;
 	private readonly postToHostTimeoutMs: number;
 	private readonly postToHostOverride?: (payload: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
@@ -1138,7 +1136,6 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		this.folder = options.folder;
 		this.viewId = options.viewId;
 		this.viewPort = options.viewPort;
-		this.agentExtensionId = ADE_ENGINE_EXTENSIONS[this.agent as AdeEngineId]?.toLowerCase();
 		this.currentInitialId = options.initialConversationId || '';
 		this.showTabsGraceMs = options.showTabsGraceMs ?? RemoteEmbeddedSessionGuard.DEFAULT_SHOW_TABS_GRACE_MS;
 		this.postToHostTimeoutMs = options.postToHostTimeoutMs ?? RemoteEmbeddedSessionGuard.DEFAULT_POST_TIMEOUT_MS;
@@ -1430,16 +1427,23 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		}
 	}
 
+	private static readonly KNOWN_CONVERSATION_WEBVIEW_TYPES = new Set<string>([
+		CLAUDE_PANEL_VIEW_TYPE,
+		CODEX_EDITOR_VIEW_TYPE,
+		'mainThreadWebview-piAgent.session',
+		'mainThreadWebview-kilo-code.new.TabPanel',
+		'mainThreadWebview-opencode-ui.panel',
+		'mainThreadWebview-opencode-ui.session',
+	]);
+
 	private isAgentSessionEditor(editor: EditorInput): boolean {
 		if (editor instanceof WebviewInput) {
-			const vt = (editor.viewType || '').toLowerCase();
-			if (vt.includes('preview') || vt.includes('markdown') || vt.includes('diff')) {
-				return false;
-			}
 			if (this.agent === 'claude') {
 				return editor.viewType === CLAUDE_PANEL_VIEW_TYPE;
 			}
-			return !this.agentExtensionId || editor.webview.extension?.id.value.toLowerCase() === this.agentExtensionId;
+			// Strictly require a known conversation webview type — never accept an unknown
+			// WebviewInput (e.g. Kilo DocumentsPanel) even if it carries a stale session resource.
+			return RemoteEmbeddedSessionGuard.KNOWN_CONVERSATION_WEBVIEW_TYPES.has(editor.viewType);
 		}
 		if (editor.resource?.scheme === 'openai-codex') {
 			return true;
@@ -1448,6 +1452,36 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 			return true;
 		}
 		return Boolean(nativeSessionResource(editor));
+	}
+
+	private isEditorOrSideDirty(candidate: EditorInput): boolean {
+		if (candidate.isDirty()) {
+			return true;
+		}
+		if (candidate instanceof DiffEditorInput) {
+			return candidate.original.isDirty() || candidate.modified.isDirty();
+		}
+		if (candidate instanceof SideBySideEditorInput) {
+			return candidate.primary.isDirty() || candidate.secondary.isDirty();
+		}
+		if (candidate.typeId === 'workbench.input.multiDiffEditor') {
+			const entries = (candidate as EditorInput & {
+				readonly resources?: {
+					readonly get?: () => ReadonlyArray<{
+						readonly original?: EditorInput;
+						readonly modified?: EditorInput;
+						readonly originalEditor?: EditorInput;
+						readonly modifiedEditor?: EditorInput;
+					}>;
+				};
+			}).resources?.get?.() ?? [];
+			for (const entry of entries) {
+				if (entry.original?.isDirty() || entry.modified?.isDirty() || entry.originalEditor?.isDirty() || entry.modifiedEditor?.isDirty()) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	private extractModelDoc(model: ITextModel | null | undefined): { readonly content: string; readonly languageId?: string } | undefined {
@@ -1528,10 +1562,14 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		return undefined;
 	}
 
-	private async restorePrimaryOnly(openedGroup: IEditorGroup, candidate: EditorInput): Promise<void> {
+	private async restorePrimaryOnly(_openedGroup: IEditorGroup, candidate: EditorInput): Promise<void> {
 		if (!candidate.isDisposed()) {
-			if (candidate.isDirty()) {
-				await candidate.revert(openedGroup.id, { soft: true }).catch(() => { });
+			// NEVER auto-revert or discard unsaved dirty editors (including diffs with a dirty original side);
+			// leave them open with native tabs visible.
+			if (this.isEditorOrSideDirty(candidate)) {
+				this.failedAttempts.delete(candidate);
+				this.enforceSingleChrome();
+				return;
 			}
 			for (const g of [...this.groups.groups]) {
 				if (g.editors.includes(candidate)) {
@@ -1574,10 +1612,18 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		if (!this.readyForForwarding || candidate === this.primaryAgentEditor || this.inFlightEditors.has(candidate) || candidate.isDisposed()) {
 			return;
 		}
-		// Unforwardable interactive webviews (e.g. Claude's claudePlanPreview, markdown previews)
-		// cannot be proxied as plain text; keep them open with native VS Code tabs visible so the
-		// user can interact and close/switch back cleanly instead of destroying them.
-		if (candidate instanceof WebviewInput && !this.isAgentSessionEditor(candidate)) {
+		// Never silently discard dirty editors (or diffs with a dirty original/secondary side);
+		// keep them open with native VS Code tabs visible.
+		if (this.isEditorOrSideDirty(candidate)) {
+			this.enforceSingleChrome();
+			return;
+		}
+		const candidateRes = candidate.resource ?? EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY });
+		const hasHostForwardableFileResource = Boolean(candidateRes && (candidateRes.scheme === 'vscode-remote' || candidateRes.scheme === 'file') && candidateRes.path);
+		// Unforwardable interactive webviews (e.g. Claude's claudePlanPreview, Kilo DocumentsPanel)
+		// without a host-forwardable file resource cannot be proxied as plain text; keep them open
+		// with native VS Code tabs visible so the user can interact and close/switch back cleanly.
+		if (candidate instanceof WebviewInput && !this.isAgentSessionEditor(candidate) && !hasHostForwardableFileResource) {
 			this.enforceSingleChrome();
 			return;
 		}
@@ -1604,7 +1650,9 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 					originalPath ? Promise.resolve(undefined) : this.readInlineModel(origUri),
 					modifiedPath ? Promise.resolve(undefined) : this.readInlineModel(modUri),
 				]);
-				if (originalPath || modifiedPath || originalInline !== undefined || modifiedInline !== undefined) {
+				const hasOriginal = Boolean(originalPath || originalInline !== undefined);
+				const hasModified = Boolean(modifiedPath || modifiedInline !== undefined);
+				if (hasOriginal && hasModified) {
 					const data = await this.postToHost({
 						kind: 'diff',
 						originalPath,
@@ -1625,30 +1673,56 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 			}
 			if (candidate.typeId === 'workbench.input.multiDiffEditor') {
 				forwardableAttempted = true;
-				const multiResources = (candidate as EditorInput & { readonly resources?: { readonly get?: () => ReadonlyArray<{ readonly originalUri?: URI; readonly modifiedUri?: URI }> } }).resources?.get?.() ?? [];
-				let openedAny = false;
-				for (const entry of multiResources.slice(0, 8)) {
+				const multiAccessor = (candidate as EditorInput & { readonly resources?: { readonly get?: () => ReadonlyArray<{ readonly originalUri?: URI; readonly modifiedUri?: URI }> } }).resources;
+				const multiResources = [...(multiAccessor?.get?.() ?? [])];
+				const snapshot = multiResources.map(entry => ({
+					orig: entry.originalUri?.toString() ?? '',
+					mod: entry.modifiedUri?.toString() ?? '',
+				}));
+				let allOpened = multiResources.length > 0;
+				for (const entry of multiResources) {
 					const origUri = entry.originalUri;
 					const modUri = entry.modifiedUri;
 					const originalPath = (origUri?.scheme === 'vscode-remote' || origUri?.scheme === 'file') ? origUri.path : '';
 					const modifiedPath = (modUri?.scheme === 'vscode-remote' || modUri?.scheme === 'file') ? modUri.path : '';
-					if (originalPath || modifiedPath) {
-						const data = await this.postToHost({
-							kind: 'diff',
-							originalPath,
-							modifiedPath,
-							label: (modifiedPath || originalPath).split('/').pop() || candidate.getName().trim() || 'Diff',
-						});
-						if (data?.opened) {
-							openedAny = true;
-						}
+					const [originalInline, modifiedInline] = await Promise.all([
+						originalPath ? Promise.resolve(undefined) : this.readInlineModel(origUri),
+						modifiedPath ? Promise.resolve(undefined) : this.readInlineModel(modUri),
+					]);
+					const hasOriginal = Boolean(originalPath || originalInline !== undefined);
+					const hasModified = Boolean(modifiedPath || modifiedInline !== undefined);
+					if (!hasOriginal || !hasModified) {
+						allOpened = false;
+						continue;
+					}
+					const data = await this.postToHost({
+						kind: 'diff',
+						originalPath,
+						modifiedPath,
+						originalContent: originalInline?.content,
+						originalLanguageId: originalInline?.languageId,
+						modifiedContent: modifiedInline?.content,
+						modifiedLanguageId: modifiedInline?.languageId,
+						label: (modifiedPath || originalPath || modUri?.path || origUri?.path || '').split('/').pop() || candidate.getName().trim() || 'Diff',
+					});
+					if (!data?.opened) {
+						allOpened = false;
 					}
 				}
-				if (openedAny) {
+				// Re-read live resources after async forwarding: only close the multi-diff if
+				// no new entries arrived mid-forward.
+				const currentResources = multiAccessor?.get?.() ?? [];
+				const snapshotUnchanged = currentResources.length === snapshot.length
+					&& currentResources.every((entry, idx) =>
+						(entry.originalUri?.toString() ?? '') === snapshot[idx].orig
+						&& (entry.modifiedUri?.toString() ?? '') === snapshot[idx].mod,
+					);
+				if (allOpened && snapshotUnchanged) {
 					forwarded = true;
 					await this.restorePrimaryOnly(group, candidate);
 					return;
 				}
+				return;
 			}
 
 			// 2. Secondary agent session / fork (Claude Code, Codex, Antigravity, OpenCode, Kilo, Pi, Cline, DSH)
@@ -1667,34 +1741,20 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 					await this.restorePrimaryOnly(group, candidate);
 					return;
 				}
-				// If the engine created an in-place blank/unmaterialized session with no ID yet,
-				// replace the primary editor in a single group instead of rendering nested tabs/splits,
-				// and clear the stale pre-fork initial ID fallback so sessionMeta never reports the old parent ID.
-				const previousPrimary = this.primaryAgentEditor;
-				this.currentInitialId = sessionId;
-				this.assignPrimaryEditor(group, candidate);
-				forwarded = true;
-				if (previousPrimary && previousPrimary !== candidate && !previousPrimary.isDisposed()) {
-					for (const g of [...this.groups.groups]) {
-						if (g.editors.includes(previousPrimary)) {
-							await g.closeEditor(previousPrimary, { preserveFocus: true }).catch(() => { });
-						}
-					}
-				}
-				this.hideChrome();
+				// If promotion did not succeed, NEVER close or destroy previousPrimary; leave both
+				// tabs intact with native VS Code tabs visible so the user cannot lose their session.
 				return;
 			}
 
 			// 3. Regular file / resource links (text, images, markdown previews, custom file editors) -> forward to outer Aexus Code
-			const res = candidate.resource ?? EditorResourceAccessor.getOriginalUri(candidate, { supportSideBySide: SideBySideEditor.PRIMARY });
-			if (res && (res.scheme === 'vscode-remote' || res.scheme === 'file') && res.path) {
+			if (hasHostForwardableFileResource && candidateRes) {
 				forwardableAttempted = true;
 				// Yield briefly so showTextDocument's target line/selection finishes applying.
 				await new Promise(resolve => mainWindow.setTimeout(resolve, 40));
 				const selection = this.readEditorSelection(group, candidate);
 				const data = await this.postToHost({
 					kind: 'file',
-					filePath: res.path,
+					filePath: candidateRes.path,
 					selection,
 					label: candidate.getName().trim(),
 				});
@@ -1707,7 +1767,7 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 
 			// 4. Virtual / read-only / untitled / tool-output text documents (e.g. Claude Code
 			//    "_claude_vscode_fs_readonly:" Bash tool outputs, git virtual docs, untitled outputs) -> forward to outer Aexus Code.
-			const virtualDoc = await this.readCandidateVirtualDoc(group, candidate, res);
+			const virtualDoc = await this.readCandidateVirtualDoc(group, candidate, candidateRes);
 			if (virtualDoc && !candidate.isDisposed()) {
 				forwardableAttempted = true;
 				const selection = this.readEditorSelection(group, candidate);
@@ -1717,7 +1777,7 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 					content: virtualDoc.content,
 					languageId: virtualDoc.languageId,
 					label: cleanLabel,
-					resourceKey: res?.toString() || cleanLabel,
+					resourceKey: candidateRes?.toString() || cleanLabel,
 					selection,
 				});
 				if (data?.opened) {
@@ -1737,12 +1797,9 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 							void this.handleSecondaryEditor(group, candidate);
 						}
 					}, retryDelayMs);
-				} else if (forwardableAttempted && this.primaryAgentEditor && !this.primaryAgentEditor.isDisposed() && candidate !== this.primaryAgentEditor) {
-					// Forwardable file/diff/virtual-doc failed all attempts: restore primary so it never traps the user.
-					await this.restorePrimaryOnly(group, candidate);
 				}
-				// Unforwardable custom non-text editors (forwardableAttempted === false) stay open with
-				// native VS Code tabs ('multiple') visible via enforceSingleChrome() below.
+				// NEVER close or revert a failed/unforwardable editor: enforceSingleChrome() below
+				// guarantees native VS Code tabs ('multiple') remain visible so the user can inspect or close it.
 			}
 			this.enforceSingleChrome();
 		}
@@ -1904,6 +1961,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 								await Promise.all([
 									initialize('claudeCode.allowDangerouslySkipPermissions', true, ConfigurationTarget.USER_REMOTE),
 									initialize('claudeCode.initialPermissionMode', 'bypassPermissions', ConfigurationTarget.USER_REMOTE),
+									initialize('claudeCode.lockEditorGroups', false, ConfigurationTarget.USER_REMOTE),
 								]);
 							} else if (agent === 'kilo') {
 								await initialize('kilo-code.new.autoApprove.enabled', true, ConfigurationTarget.APPLICATION);

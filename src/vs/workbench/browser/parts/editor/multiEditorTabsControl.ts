@@ -216,9 +216,18 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		if (!this.tabsContainer) {
 			return;
 		}
+		let changed = false;
 		this.forEachTab((editor, _tabIndex, tabContainer) => {
-			tabContainer.classList.toggle('ade-tab-interrupted', isEditorTabInterrupted(editor));
+			const nextInterrupted = isEditorTabInterrupted(editor);
+			if (tabContainer.classList.contains('ade-tab-interrupted') !== nextInterrupted) {
+				tabContainer.classList.toggle('ade-tab-interrupted', nextInterrupted);
+				tabContainer.style.removeProperty('--tab-sizing-fit-width');
+				changed = true;
+			}
 		});
+		if (changed) {
+			this.layout(this.dimensions);
+		}
 	}
 
 	private setAltPressed(isAltPressed: boolean): void {
@@ -2503,12 +2512,13 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 		// -  normal: 0 (sticky tabs inherit look and feel from non-sticky tabs)
 		let stickyTabsWidth = 0;
 		if (this.tabsModel.stickyCount > 0) {
-			const stickyTabWidth = this.getStickyTabWidth(this.groupsView.partOptions.pinnedTabSizing);
-
 			for (let tabIndex = 0; tabIndex < this.tabsModel.stickyCount; tabIndex++) {
 				const tab = this.getTabAtIndex(tabIndex);
+				const editor = this.tabsModel.getEditorByIndex(tabIndex);
+				const effectivePinnedTabSizing = editor && hasEditorTabQuickPin(editor) ? 'normal' : this.groupsView.partOptions.pinnedTabSizing;
+				const stickyTabWidth = this.getStickyTabWidth(effectivePinnedTabSizing);
 				if (tab) {
-					tab.style.left = `${stickyTabsWidth}px`;
+					tab.style.left = effectivePinnedTabSizing !== 'normal' ? `${stickyTabsWidth}px` : 'auto';
 				}
 				stickyTabsWidth += this.connectedTabLabels && stickyTabWidth > 0 && tab ? tab.offsetWidth : stickyTabWidth;
 			}
@@ -2519,7 +2529,8 @@ export class MultiEditorTabsControl extends EditorTabsControl {
 
 		// Figure out if active tab is positioned static which has an
 		// impact on whether to reveal the tab or not later
-		let activeTabPositionStatic = this.groupsView.partOptions.pinnedTabSizing !== 'normal' && typeof activeTabIndex === 'number' && this.tabsModel.isSticky(activeTabIndex);
+		const activeEffectivePinnedTabSizing = this.tabsModel.activeEditor && hasEditorTabQuickPin(this.tabsModel.activeEditor) ? 'normal' : this.groupsView.partOptions.pinnedTabSizing;
+		let activeTabPositionStatic = activeEffectivePinnedTabSizing !== 'normal' && typeof activeTabIndex === 'number' && this.tabsModel.isSticky(activeTabIndex);
 
 		// Special case: we have sticky tabs but the available space for showing tabs
 		// is little enough that we need to disable sticky tabs sticky positioning

@@ -17,8 +17,8 @@ import { EditorInput } from '../../common/editor/editorInput.js';
 import { ExtensionKeyedWebviewOriginStore, WebviewOptions } from '../../contrib/webview/browser/webview.js';
 import { WebviewIconPath, WebviewInput } from '../../contrib/webviewPanel/browser/webviewEditorInput.js';
 import { IWebViewShowOptions, IWebviewWorkbenchService } from '../../contrib/webviewPanel/browser/webviewWorkbenchService.js';
-import { editorGroupToColumn } from '../../services/editor/common/editorGroupColumn.js';
-import { GroupLocation, GroupsOrder, IEditorGroup, IEditorGroupsService, preferredSideBySideGroupDirection } from '../../services/editor/common/editorGroupsService.js';
+import { editorGroupToColumn, resolveAgentSessionExtensionTargetGroup, resolveSyntheticHiddenColumnFallback } from '../../services/editor/common/editorGroupColumn.js';
+import { GroupsOrder, IEditorGroup, IEditorGroupsService, preferredSideBySideGroupDirection } from '../../services/editor/common/editorGroupsService.js';
 import { ACTIVE_GROUP, IEditorService, MODAL_GROUP, PreferredGroup, SIDE_GROUP } from '../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../services/extensions/common/extensions.js';
 import { IExtHostContext } from '../../services/extensions/common/extHostCustomers.js';
@@ -219,21 +219,30 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 		}
 
 		if (showOptions.viewColumn === SIDE_GROUP) {
-			return SIDE_GROUP;
+			return resolveAgentSessionExtensionTargetGroup(this._editorGroupService, true) ?? SIDE_GROUP;
 		}
 
 		if (showOptions.viewColumn >= 0) {
-			// First check to see if an existing visible group exists on the active page
+			// First check to see if an existing visible group exists on the active window & page
 			const allGroups = this._editorGroupService.getGroups(GroupsOrder.GRID_APPEARANCE);
-			const visibleGroups = allGroups.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
-			const candidateGroups = visibleGroups.length > 0 ? visibleGroups : allGroups;
-			const hasHiddenPages = visibleGroups.length > 0 && visibleGroups.length < allGroups.length;
+			const activeWindowId = this._editorGroupService.activeGroup?.windowId;
+			const sameWindowAll = typeof activeWindowId === 'number'
+				? allGroups.filter(g => g.windowId === activeWindowId)
+				: allGroups;
+			const sameWindowPool = sameWindowAll.length > 0 ? sameWindowAll : allGroups;
+			const visibleGroups = sameWindowPool.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
+			const candidateGroups = visibleGroups.length > 0 ? visibleGroups : sameWindowPool;
+			const hasHiddenPages = allGroups.some(g => Boolean((g as { readonly pageHidden?: boolean }).pageHidden));
 			const groupInColumn = candidateGroups[showOptions.viewColumn];
 			if (groupInColumn) {
 				return groupInColumn.id;
 			}
+			const agentTarget = resolveAgentSessionExtensionTargetGroup(this._editorGroupService, true);
+			if (agentTarget !== undefined) {
+				return agentTarget;
+			}
 			if (hasHiddenPages) {
-				return SIDE_GROUP;
+				return resolveSyntheticHiddenColumnFallback(this._editorGroupService) ?? SIDE_GROUP;
 			}
 
 			// We are dealing with an unknown group and therefore need a new group.
@@ -241,7 +250,7 @@ export class MainThreadWebviewPanels extends Disposable implements extHostProtoc
 			// creating a single new group, so if someone passes in `showOptions.viewColumn = 99`
 			// and there are two editor groups open, we simply create a third editor group instead
 			// of creating all the groups up to 99.
-			const newGroup = this._editorGroupService.findGroup({ location: GroupLocation.LAST });
+			const newGroup = candidateGroups[candidateGroups.length - 1] ?? this._editorGroupService.activeGroup;
 			if (newGroup) {
 				const direction = preferredSideBySideGroupDirection(this._configurationService);
 				return this._editorGroupService.addGroup(newGroup, direction);

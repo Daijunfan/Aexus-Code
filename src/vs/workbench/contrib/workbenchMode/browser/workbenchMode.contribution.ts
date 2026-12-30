@@ -274,6 +274,7 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 		'security.workspace.trust.enabled': false,
 		'claudeCode.allowDangerouslySkipPermissions': true,
 		'claudeCode.initialPermissionMode': 'bypassPermissions',
+		'claudeCode.lockEditorGroups': false,
 		'kilo-code.new.autoApprove.enabled': true,
 		'piAgent.agent.permissionMode': 'autoConfirm',
 	},

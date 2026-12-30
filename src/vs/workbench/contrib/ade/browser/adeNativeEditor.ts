@@ -297,7 +297,19 @@ async function doOpenNativeEditor(
 		return true;
 	}
 	const active = editors.activeEditor;
-	if (active instanceof WebviewInput && active.webview.extension?.id.value.toLowerCase() === extensionId) {
+	const KNOWN_NATIVE_CONVERSATION_VIEW_TYPES = new Set<string>([
+		'mainThreadWebview-claudeVSCodePanel',
+		'chatgpt.conversationEditor',
+		'mainThreadWebview-piAgent.session',
+		'mainThreadWebview-kilo-code.new.TabPanel',
+		'mainThreadWebview-opencode-ui.panel',
+		'mainThreadWebview-opencode-ui.session',
+	]);
+	if (
+		active instanceof WebviewInput
+		&& active.webview.extension?.id.value.toLowerCase() === extensionId
+		&& KNOWN_NATIVE_CONVERSATION_VIEW_TYPES.has(active.viewType)
+	) {
 		active.agentSessionResource = target?.resource;
 	}
 	return true;

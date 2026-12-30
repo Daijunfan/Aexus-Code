@@ -9,10 +9,11 @@ Atomically syncs a built `out-vscode-reh-web-min` bundle and matching `product.j
 to `<ssh-host>:~/.aexus-code-server/bin/<ver>/`.
 
 Modes:
-  --side-by-side  Install into `bin/<ver>-commits/<commit12>/` (symlinking `node`,
-                  `node_modules`, `extensions`, `package.json` from `bin/<ver>/`),
-                  atomically switch `bin/<ver>/current-commit`, and NEVER kill any
-                  running `inline-<ver>` daemon (zero-interruption).
+  --side-by-side  Stage into an immutable slot `bin/<ver>-commits/<commit12>-<hash8>/`
+                  (symlinking `node`, `node_modules`, `extensions`, `package.json` from
+                  `bin/<ver>/`), verify commit/files, atomically promote & flip
+                  `bin/<ver>/current-commit`, and NEVER kill any running `inline-<ver>`
+                  daemon (zero-interruption).
   --in-place      Overwrite `bin/<ver>/out/` in place and restart `inline-<ver>`.
   (default: auto) Automatically uses `--side-by-side` whenever an existing
                   `inline-<ver>` daemon is running; otherwise `--in-place`.
@@ -150,24 +151,60 @@ if (fs.existsSync(nlsKeysPath) && fs.existsSync(nlsMessagesPath)) {
 		.digest('hex');
 }
 
-fs.writeFileSync(outProductPath, JSON.stringify(outProduct, null, '\t') + '\n', 'utf8');
-fs.writeFileSync(outMetaPath, `${version}\t${serverCommit}\n`, 'utf8');
+const outProductJson = JSON.stringify(outProduct, null, '\t') + '\n';
+const bundleFiles = [];
+function collectBundleFiles(dir, relPrefix) {
+	for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+		const name = entry.name;
+		if (name.startsWith('._')) {
+			continue;
+		}
+		const fullPath = path.join(dir, name);
+		const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+		if (entry.isDirectory()) {
+			collectBundleFiles(fullPath, relPath);
+		} else if (entry.isFile() && !name.endsWith('.map')) {
+			bundleFiles.push({ relPath, fullPath });
+		}
+	}
+}
+collectBundleFiles(bundleDir, '');
+bundleFiles.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+
+const bundleHasher = crypto.createHash('sha256');
+for (const file of bundleFiles) {
+	bundleHasher.update(file.relPath, 'utf8');
+	bundleHasher.update('\0');
+	bundleHasher.update(fs.readFileSync(file.fullPath));
+	bundleHasher.update('\0');
+}
+bundleHasher.update('product.json\0', 'utf8');
+bundleHasher.update(outProductJson, 'utf8');
+const bundleHash8 = bundleHasher.digest('hex').slice(0, 8);
+const slot = `${serverCommit.slice(0, 12)}-${bundleHash8}`;
+
+fs.writeFileSync(outProductPath, outProductJson, 'utf8');
+fs.writeFileSync(outMetaPath, `${version}\t${serverCommit}\t${slot}\n`, 'utf8');
 NODE
 
-IFS=$'\t' read -r RESOLVED_VERSION COMMIT < "$TMP_DIR/meta.tsv"
-COMMIT12="${COMMIT:0:12}"
+IFS=$'\t' read -r RESOLVED_VERSION COMMIT SLOT < "$TMP_DIR/meta.tsv"
 
-if [[ ! "$COMMIT12" =~ ^[0-9a-f]{12}$ ]]; then
-	echo "Error: invalid commit prefix: $COMMIT12" >&2
+if [[ ! "$SLOT" =~ ^[0-9a-f]{12}-[0-9a-f]{8}$ ]]; then
+	echo "Error: invalid immutable slot id: $SLOT" >&2
 	exit 1
 fi
 
+STAGING_ID="$$-${RANDOM:-0}"
+STAGING_NAME=".staging-${SLOT}-${STAGING_ID}"
+
 # Verify target server installation root exists and resolve auto mode (side-by-side if any daemon is live).
-EFFECTIVE_MODE="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" bash -s -- "$RESOLVED_VERSION" "$COMMIT12" "$SYNC_MODE" <<'REMOTE_PREP'
+EFFECTIVE_ACTION="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" bash -s -- "$RESOLVED_VERSION" "$COMMIT" "$SLOT" "$STAGING_NAME" "$SYNC_MODE" <<'REMOTE_PREP'
 set -euo pipefail
 ver="$1"
-commit12="$2"
-req_mode="$3"
+commit="$2"
+slot="$3"
+staging_name="$4"
+req_mode="$5"
 base_root="$HOME/.aexus-code-server/bin/$ver"
 if [[ ! -d "$base_root" ]]; then
 	echo "Error: remote server directory not found: $base_root" >&2
@@ -204,83 +241,158 @@ if [[ "$mode" == "auto" ]]; then
 fi
 
 if [[ "$mode" == "side-by-side" ]]; then
-	commit_root="$HOME/.aexus-code-server/bin/${ver}-commits/${commit12}"
-	mkdir -p "$commit_root/out"
-	for item in node node_modules extensions package.json; do
-		if [[ -e "$base_root/$item" || -L "$base_root/$item" ]]; then
-			ln -sfn "../../$ver/$item" "$commit_root/$item"
-		fi
-	done
+	commits_dir="$HOME/.aexus-code-server/bin/${ver}-commits"
+	slot_root="$commits_dir/$slot"
+	mkdir -p "$commits_dir"
+	if [[ -d "$slot_root" && -x "$slot_root/node" && -f "$slot_root/out/server-main.js" && -f "$slot_root/out/vs/code/browser/workbench/workbench.js" && -f "$slot_root/product.json" ]] && grep -Fq "\"commit\": \"$commit\"" "$slot_root/product.json"; then
+		printf 'side-by-side-reuse\n'
+	else
+		staging_root="$commits_dir/$staging_name"
+		rm -rf "$staging_root"
+		mkdir -p "$staging_root/out"
+		for item in node node_modules extensions package.json; do
+			if [[ -e "$base_root/$item" || -L "$base_root/$item" ]]; then
+				ln -sfn "../../$ver/$item" "$staging_root/$item"
+			fi
+		done
+		printf 'side-by-side-stage\n'
+	fi
 else
 	mkdir -p "$base_root/out"
+	printf 'in-place\n'
 fi
-
-printf '%s\n' "$mode"
 REMOTE_PREP
 )"
 
-if [[ "$EFFECTIVE_MODE" != "side-by-side" && "$EFFECTIVE_MODE" != "in-place" ]]; then
-	echo "Error: failed to resolve sync mode on $SSH_HOST (got: $EFFECTIVE_MODE)" >&2
+if [[ "$EFFECTIVE_ACTION" != "side-by-side-stage" && "$EFFECTIVE_ACTION" != "side-by-side-reuse" && "$EFFECTIVE_ACTION" != "in-place" ]]; then
+	echo "Error: failed to resolve sync mode on $SSH_HOST (got: $EFFECTIVE_ACTION)" >&2
 	exit 1
 fi
 
-echo "[aexus-sync] host=$SSH_HOST version=$RESOLVED_VERSION commit=$COMMIT mode=$EFFECTIVE_MODE"
+echo "[aexus-sync] host=$SSH_HOST version=$RESOLVED_VERSION commit=$COMMIT slot=$SLOT action=$EFFECTIVE_ACTION"
 
 TMP_REMOTE_PRODUCT=".product.json.tmp.$$"
 
-if [[ "$EFFECTIVE_MODE" == "side-by-side" ]]; then
-	REMOTE_TARGET_REL=".aexus-code-server/bin/${RESOLVED_VERSION}-commits/${COMMIT12}"
+if [[ "$EFFECTIVE_ACTION" == "side-by-side-stage" || "$EFFECTIVE_ACTION" == "side-by-side-reuse" ]]; then
+	if [[ "$EFFECTIVE_ACTION" == "side-by-side-stage" ]]; then
+		REMOTE_STAGING_REL=".aexus-code-server/bin/${RESOLVED_VERSION}-commits/${STAGING_NAME}"
 
-	# Sync full out-vscode-reh-web-min bundle into side-by-side commit slot.
-	COPYFILE_DISABLE=1 rsync -az --delete \
-		--exclude='*.map' \
-		--exclude='._*' \
-		"$BUNDLE_DIR/" "$SSH_HOST:${REMOTE_TARGET_REL}/out/"
+		# Sync full out-vscode-reh-web-min bundle into isolated staging directory (never mutating any live slot).
+		COPYFILE_DISABLE=1 rsync -az --delete \
+			--exclude='*.map' \
+			--exclude='._*' \
+			"$BUNDLE_DIR/" "$SSH_HOST:${REMOTE_STAGING_REL}/out/"
 
-	# Atomically upload product.json into side-by-side commit slot.
-	COPYFILE_DISABLE=1 rsync -az \
-		"$TMP_DIR/product.json" "$SSH_HOST:${REMOTE_TARGET_REL}/$TMP_REMOTE_PRODUCT"
+		# Upload product.json into staging directory.
+		COPYFILE_DISABLE=1 rsync -az \
+			"$TMP_DIR/product.json" "$SSH_HOST:${REMOTE_STAGING_REL}/product.json"
+	fi
 
-	ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" bash -s -- "$RESOLVED_VERSION" "$COMMIT12" "$TMP_REMOTE_PRODUCT" <<'REMOTE_FINISH_SBS'
+	ssh -o BatchMode=yes -o ConnectTimeout=10 "$SSH_HOST" bash -s -- "$RESOLVED_VERSION" "$COMMIT" "$SLOT" "$STAGING_NAME" "$EFFECTIVE_ACTION" <<'REMOTE_FINISH_SBS'
 set -euo pipefail
 ver="$1"
-commit12="$2"
-tmp_product="$3"
+commit="$2"
+slot="$3"
+staging_name="$4"
+action="$5"
 base_root="$HOME/.aexus-code-server/bin/$ver"
 commits_dir="$HOME/.aexus-code-server/bin/${ver}-commits"
-commit_root="$commits_dir/$commit12"
+slot_root="$commits_dir/$slot"
+staging_root="$commits_dir/$staging_name"
 
-mv -f "$commit_root/$tmp_product" "$commit_root/product.json"
+is_pid_live_server() {
+	local pid_file="$1"
+	[[ -f "$pid_file" ]] || return 1
+	local pid
+	pid="$(cat "$pid_file" 2>/dev/null || true)"
+	[[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Fq "server-main.js"
+}
+
+verify_slot_dir() {
+	local dir="$1"
+	[[ -x "$dir/node" ]] || { echo "Error: missing node in $dir" >&2; return 1; }
+	[[ -f "$dir/out/server-main.js" ]] || { echo "Error: missing out/server-main.js in $dir" >&2; return 1; }
+	[[ -f "$dir/out/vs/code/browser/workbench/workbench.js" ]] || { echo "Error: missing workbench.js in $dir" >&2; return 1; }
+	[[ -f "$dir/product.json" ]] || { echo "Error: missing product.json in $dir" >&2; return 1; }
+	grep -Fq "\"commit\": \"$commit\"" "$dir/product.json" || { echo "Error: product.json commit mismatch in $dir" >&2; return 1; }
+	grep -Fq "$commit" "$dir/out/server-main.js" || { echo "Error: server-main.js commit mismatch in $dir" >&2; return 1; }
+	grep -Fq "$commit" "$dir/out/vs/code/browser/workbench/workbench.js" || { echo "Error: workbench.js commit mismatch in $dir" >&2; return 1; }
+}
+
+if [[ "$action" == "side-by-side-stage" ]]; then
+	if ! verify_slot_dir "$staging_root"; then
+		rm -rf "$staging_root"
+		exit 1
+	fi
+	if [[ -d "$slot_root" ]] && verify_slot_dir "$slot_root" 2>/dev/null; then
+		# Identical immutable slot already present intact; never mutate it.
+		rm -rf "$staging_root"
+	else
+		if [[ -d "$slot_root" ]]; then
+			slot_live=0
+			shopt -s nullglob
+			for run_dir in "$HOME/.aexus-code-server/run/inline-${ver}-${slot}" "$HOME/.aexus-code-server/run/inline-${ver}-${slot}"-[sr][0-9]*; do
+				if [[ -d "$run_dir" ]] && is_pid_live_server "$run_dir/server.pid"; then
+					slot_live=1
+					break
+				fi
+			done
+			shopt -u nullglob
+			if [[ "$slot_live" -eq 1 ]]; then
+				rm -rf "$staging_root"
+				echo "Error: existing slot $slot_root failed validation while a live server-main.js daemon is still running; refusing to mutate live slot" >&2
+				exit 1
+			fi
+			rm -rf "$slot_root"
+		fi
+		mv "$staging_root" "$slot_root"
+	fi
+else
+	verify_slot_dir "$slot_root"
+fi
 
 tmp_cur="$base_root/.current-commit.tmp.$$"
-printf '%s\n' "$commit12" > "$tmp_cur"
+printf '%s\n' "$slot" > "$tmp_cur"
 mv -f "$tmp_cur" "$base_root/current-commit"
 
 pruned=0
 kept_live=0
+active_run_prefix="inline-${ver}-${slot}"
 shopt -s nullglob
 for dir in "$commits_dir"/*; do
 	[[ -d "$dir" ]] || continue
 	slug="$(basename "$dir")"
-	[[ "$slug" != "$commit12" ]] || continue
-	run_dir="$HOME/.aexus-code-server/run/inline-${ver}-${slug}"
-	pid=""
-	if [[ -f "$run_dir/server.pid" ]]; then
-		pid="$(cat "$run_dir/server.pid" 2>/dev/null || true)"
-	fi
-	if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && ps -p "$pid" -o args= 2>/dev/null | grep -Fq "server-main.js"; then
+	[[ "$slug" != "$slot" ]] || continue
+	has_live=0
+	for run_dir in "$HOME/.aexus-code-server/run/inline-${ver}-${slug}" "$HOME/.aexus-code-server/run/inline-${ver}-${slug}"-[sr][0-9]*; do
+		[[ -d "$run_dir" ]] || continue
+		run_base="$(basename "$run_dir")"
+		if [[ "$run_base" == "$active_run_prefix" || "$run_base" == "${active_run_prefix}-"* ]]; then
+			continue
+		fi
+		if is_pid_live_server "$run_dir/server.pid"; then
+			has_live=1
+			break
+		fi
+	done
+	if [[ "$has_live" -eq 1 ]]; then
 		kept_live=$((kept_live + 1))
 	else
 		rm -rf "$dir"
-		if [[ -d "$run_dir" ]]; then
+		for run_dir in "$HOME/.aexus-code-server/run/inline-${ver}-${slug}" "$HOME/.aexus-code-server/run/inline-${ver}-${slug}"-[sr][0-9]*; do
+			[[ -d "$run_dir" ]] || continue
+			run_base="$(basename "$run_dir")"
+			if [[ "$run_base" == "$active_run_prefix" || "$run_base" == "${active_run_prefix}-"* ]]; then
+				continue
+			fi
 			rm -rf "$run_dir"
-		fi
+		done
 		pruned=$((pruned + 1))
 	fi
 done
 shopt -u nullglob
 
-echo "[aexus-sync] side-by-side updated: $commit_root (current-commit=$commit12, pruned=$pruned, kept_live=$kept_live)"
+echo "[aexus-sync] side-by-side updated: $slot_root (current-commit=$slot, action=$action, pruned=$pruned, kept_live=$kept_live)"
 REMOTE_FINISH_SBS
 	exit 0
 fi

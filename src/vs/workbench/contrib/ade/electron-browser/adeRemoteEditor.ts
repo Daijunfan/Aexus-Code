@@ -28,7 +28,7 @@ import { IThemeService } from '../../../../platform/theme/common/themeService.js
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { ActiveEditorContext } from '../../../common/contextkeys.js';
-import { EditorExtensions, IEditorFactoryRegistry, IEditorOpenContext, IEditorSerializer } from '../../../common/editor.js';
+import { EditorExtensions, IEditorFactoryRegistry, IEditorOpenContext, IEditorPane, IEditorSerializer } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
@@ -1191,7 +1191,11 @@ registerAction2(class ReloadRemoteAgentSessionAction extends Action2 {
 	}
 });
 
-CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, request: URI, session?: URI, label?: string) => {
+function isOpenedEditorPane(pane: IEditorPane | undefined): boolean {
+	return Boolean(pane && pane.getId() !== 'workbench.editors.errorEditor');
+}
+
+CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, request: URI, session?: URI, label?: string): Promise<boolean> => {
 	const editors = accessor.get(IEditorService);
 	const groups = accessor.get(IEditorGroupsService);
 	const matchesRemote = (e: EditorInput): e is RemoteAgentInput => e instanceof RemoteAgentInput
@@ -1200,12 +1204,13 @@ CommandsRegistry.registerCommand('_aexus.openRemoteTab', async (accessor, reques
 		if (!isGroupOnCurrentPage(group)) { continue; }
 		const previous = group.editors.find(matchesRemote);
 		if (previous) {
-			await group.openEditor(previous, { pinned: true });
-			return;
+			const pane = await group.openEditor(previous, { pinned: true });
+			return isOpenedEditorPane(pane);
 		}
 	}
 	const input = accessor.get(IInstantiationService).createInstance(RemoteAgentInput, request, session, label, undefined);
-	await editors.openEditor(input, { pinned: true });
+	const pane = await editors.openEditor(input, { pinned: true });
+	return isOpenedEditorPane(pane);
 });
 
 CommandsRegistry.registerCommand('_aexus.updateRemoteTabSession', (_accessor, payload?: IRemoteTabSessionMetaPayload) => {
@@ -1271,21 +1276,31 @@ function isRemoteHostSessionEditor(editor: EditorInput | null | undefined): bool
 function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI): IEditorGroup | undefined {
 	const groups = accessor.get(IEditorGroupsService);
 	const rawActiveGroup = groups.activeGroup;
+	const activeWindowId = rawActiveGroup?.windowId;
+	const visibleGroups = groups.groups.filter(g => isGroupOnCurrentPage(g));
+	const sameWindowVisible = typeof activeWindowId === 'number'
+		? visibleGroups.filter(g => g.windowId === activeWindowId)
+		: visibleGroups;
 	const activeGroup = isGroupOnCurrentPage(rawActiveGroup)
 		? rawActiveGroup
-		: groups.groups.find(g => isGroupOnCurrentPage(g));
+		: (sameWindowVisible.find(g => !g.isLocked)
+			?? sameWindowVisible[0]
+			?? visibleGroups.find(g => !g.isLocked)
+			?? visibleGroups[0]);
 	const activeEditor = activeGroup?.activeEditor;
 	// Always pin an active session editor first so opening a clicked file can never replace it in preview mode.
 	if (activeGroup && isRemoteHostSessionEditor(activeEditor)) {
 		try {
 			activeGroup.pinEditor(activeEditor!);
 		} catch { /* ignore */ }
-		// If the user already has another visible non-session split group on the current page, reuse it
-		// (preferring one that already has the clicked resource open); otherwise open as a full-width
-		// new pinned tab right next to the pinned session tab in the same group (avoiding skinny splits).
+		// If the user already has another unlocked visible non-session split group on the same window
+		// and active page, reuse it (preferring one that already has the clicked resource open);
+		// otherwise open as a full-width new pinned tab right next to the pinned session tab in activeGroup.
 		const visibleCodeGroups = groups.groups.filter(g =>
 			g !== activeGroup
+			&& g.windowId === activeGroup.windowId
 			&& isGroupOnCurrentPage(g)
+			&& !g.isLocked
 			&& (!g.activeEditor || !isRemoteHostSessionEditor(g.activeEditor)),
 		);
 		const targetKey = resource?.toString();
@@ -1294,19 +1309,22 @@ function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI):
 			: undefined;
 		return matchingCodeGroup ?? visibleCodeGroups[0] ?? activeGroup;
 	}
-	return activeGroup && activeGroup !== rawActiveGroup ? activeGroup : undefined;
+	if (activeGroup && (activeGroup !== rawActiveGroup || activeGroup.isLocked)) {
+		return activeGroup;
+	}
+	return undefined;
 }
 
 CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 	accessor,
 	rawUri: URI,
 	selection?: { readonly startLineNumber: number; readonly startColumn: number; readonly endLineNumber?: number; readonly endColumn?: number },
-) => {
+): Promise<boolean> => {
 	const resource = URI.revive(rawUri);
-	if (!resource) { return; }
+	if (!resource) { return false; }
 	const editors = accessor.get(IEditorService);
 	const targetGroup = resolveRemoteHostFileGroup(accessor, resource);
-	await editors.openEditor({
+	const pane = await editors.openEditor({
 		resource,
 		options: {
 			pinned: true,
@@ -1319,6 +1337,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteFileInHost', async (
 			} : undefined,
 		},
 	}, targetGroup);
+	return isOpenedEditorPane(pane);
 });
 
 const REMOTE_VIRTUAL_SCHEME = 'aexus-remote-virtual';
@@ -1327,12 +1346,17 @@ const remoteVirtualDocs = new Map<string, { readonly content: string; readonly l
 let remoteVirtualProviderRegistered = false;
 
 function hashVirtualKey(raw: string): string {
-	let h = 2166136261;
+	// Two-pass 64-bit FNV-1a over the complete string so distinct large docs/diffs never collide.
+	let h1 = 2166136261;
+	let h2 = 33554467;
 	for (let i = 0; i < raw.length; i++) {
-		h ^= raw.charCodeAt(i);
-		h = Math.imul(h, 16777619);
+		const code = raw.charCodeAt(i);
+		h1 ^= code;
+		h1 = Math.imul(h1, 16777619);
+		h2 ^= code ^ ((i & 0xff) + 1);
+		h2 = Math.imul(h2, 16777619);
 	}
-	return (h >>> 0).toString(36);
+	return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}-${raw.length.toString(36)}`;
 }
 
 function registerRemoteVirtualDoc(
@@ -1393,7 +1417,7 @@ function registerRemoteVirtualDoc(
 	const cleanLabel = (opts.label || '').replace(/[\r\n]+/g, ' ').trim() || 'Remote Output';
 	const safeLabel = cleanLabel.replace(/[\\/?#]+/g, ' ').trim() || 'Remote Output';
 	const resolvedLanguageId = normalizeLanguageId(opts.languageId);
-	const query = hashVirtualKey(opts.resourceKey || `${safeAlias}:${safeLabel}:${opts.content.slice(0, 256)}`);
+	const query = hashVirtualKey(`${safeAlias}\0${safeLabel}\0${opts.resourceKey || ''}\0${opts.content.length}\0${opts.content}`);
 	const uri = URI.from({ scheme: REMOTE_VIRTUAL_SCHEME, authority: safeAlias, path: '/' + safeLabel, query });
 	const key = uri.toString();
 	if (remoteVirtualDocs.has(key)) {
@@ -1429,8 +1453,8 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 		readonly resourceKey?: string;
 		readonly selection?: { readonly startLineNumber: number; readonly startColumn: number; readonly endLineNumber?: number; readonly endColumn?: number };
 	},
-) => {
-	if (!payload || typeof payload.content !== 'string') { return; }
+): Promise<boolean> => {
+	if (!payload || typeof payload.content !== 'string') { return false; }
 	const { uri: resource, label } = registerRemoteVirtualDoc(accessor, {
 		alias: payload.alias,
 		label: payload.label,
@@ -1441,7 +1465,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 	const editors = accessor.get(IEditorService);
 	const targetGroup = resolveRemoteHostFileGroup(accessor, resource);
 	const selection = payload.selection;
-	await editors.openEditor({
+	const pane = await editors.openEditor({
 		resource,
 		label,
 		options: {
@@ -1455,6 +1479,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteVirtualFileInHost', async (
 			} : undefined,
 		},
 	}, targetGroup);
+	return isOpenedEditorPane(pane);
 });
 
 CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
@@ -1469,8 +1494,8 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 		readonly modifiedLanguageId?: string;
 		readonly label?: string;
 	},
-) => {
-	if (!payload) { return; }
+): Promise<boolean> => {
+	if (!payload) { return false; }
 	const editors = accessor.get(IEditorService);
 	const cleanLabel = (payload.label || '').replace(/[\r\n]+/g, ' ').trim() || undefined;
 	const originalUri = payload.originalUri
@@ -1479,7 +1504,7 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 			? registerRemoteVirtualDoc(accessor, {
 				alias: payload.alias,
 				label: `${cleanLabel || 'Diff'} (original)`,
-				resourceKey: `diff-orig:${cleanLabel || ''}:${payload.originalContent.slice(0, 256)}`,
+				resourceKey: `diff-orig:${cleanLabel || ''}`,
 				content: payload.originalContent,
 				languageId: payload.originalLanguageId,
 			}).uri
@@ -1490,23 +1515,21 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 			? registerRemoteVirtualDoc(accessor, {
 				alias: payload.alias,
 				label: `${cleanLabel || 'Diff'} (modified)`,
-				resourceKey: `diff-mod:${cleanLabel || ''}:${payload.modifiedContent.slice(0, 256)}`,
+				resourceKey: `diff-mod:${cleanLabel || ''}`,
 				content: payload.modifiedContent,
 				languageId: payload.modifiedLanguageId,
 			}).uri
 			: undefined);
-	const targetGroup = resolveRemoteHostFileGroup(accessor, modifiedUri ?? originalUri);
-	if (originalUri && modifiedUri) {
-		await editors.openEditor({
-			original: { resource: originalUri },
-			modified: { resource: modifiedUri },
-			label: cleanLabel,
-			options: { pinned: true, revealIfOpened: true },
-		}, targetGroup);
-		return;
+	if (!originalUri || !modifiedUri) {
+		// Never silently downgrade an incomplete diff payload to a plain single-file open.
+		return false;
 	}
-	const fallback = modifiedUri ?? originalUri;
-	if (fallback) {
-		await editors.openEditor({ resource: fallback, label: cleanLabel, options: { pinned: true, revealIfOpened: true } }, targetGroup);
-	}
+	const targetGroup = resolveRemoteHostFileGroup(accessor, modifiedUri);
+	const pane = await editors.openEditor({
+		original: { resource: originalUri },
+		modified: { resource: modifiedUri },
+		label: cleanLabel,
+		options: { pinned: true, revealIfOpened: true },
+	}, targetGroup);
+	return isOpenedEditorPane(pane);
 });

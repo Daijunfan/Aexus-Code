@@ -274,23 +274,23 @@ function startAssets(root, host, handle, leasePorts) {
 					const filePath = typeof body.filePath === 'string' ? body.filePath : '';
 					if (!filePath) { res.end(JSON.stringify({ opened: false })); return; }
 					const uri = vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: filePath });
-					await vscode.commands.executeCommand('_aexus.openRemoteFileInHost', uri, body.selection);
-					res.end(JSON.stringify({ opened: true }));
+					const opened = Boolean(await vscode.commands.executeCommand('_aexus.openRemoteFileInHost', uri, body.selection));
+					res.end(JSON.stringify({ opened }));
 					return;
 				}
 
 				if (kind === 'virtualFile') {
 					const content = typeof body.content === 'string' ? body.content : undefined;
 					if (content === undefined) { res.end(JSON.stringify({ opened: false })); return; }
-					await vscode.commands.executeCommand('_aexus.openRemoteVirtualFileInHost', {
+					const opened = Boolean(await vscode.commands.executeCommand('_aexus.openRemoteVirtualFileInHost', {
 						alias: remote.alias,
 						content,
 						languageId: typeof body.languageId === 'string' ? body.languageId : undefined,
 						label: typeof body.label === 'string' ? body.label : 'Remote Output',
 						resourceKey: typeof body.resourceKey === 'string' ? body.resourceKey : undefined,
 						selection: body.selection,
-					});
-					res.end(JSON.stringify({ opened: true }));
+					}));
+					res.end(JSON.stringify({ opened }));
 					return;
 				}
 
@@ -299,7 +299,7 @@ function startAssets(root, host, handle, leasePorts) {
 					const modifiedPath = typeof body.modifiedPath === 'string' ? body.modifiedPath : '';
 					const originalUri = originalPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: originalPath }) : undefined;
 					const modifiedUri = modifiedPath ? vscode.Uri.from({ scheme: 'aexus-ssh', authority: remote.alias, path: modifiedPath }) : undefined;
-					await vscode.commands.executeCommand('_aexus.openRemoteDiffInHost', {
+					const opened = Boolean(await vscode.commands.executeCommand('_aexus.openRemoteDiffInHost', {
 						alias: remote.alias,
 						originalUri,
 						modifiedUri,
@@ -308,8 +308,8 @@ function startAssets(root, host, handle, leasePorts) {
 						modifiedContent: typeof body.modifiedContent === 'string' ? body.modifiedContent : undefined,
 						modifiedLanguageId: typeof body.modifiedLanguageId === 'string' ? body.modifiedLanguageId : undefined,
 						label: typeof body.label === 'string' ? body.label : undefined,
-					});
-					res.end(JSON.stringify({ opened: true }));
+					}));
+					res.end(JSON.stringify({ opened }));
 					return;
 				}
 
@@ -360,8 +360,8 @@ function startAssets(root, host, handle, leasePorts) {
 					}
 					const reqUri = vscode.Uri.from({ scheme: 'aexus-native', authority: 'aexus+' + remote.alias, path: folderPath, query: engine, fragment: targetId });
 					const sessUri = vscode.Uri.from({ scheme: 'aexus-' + engine, path: '/' + targetId });
-					await vscode.commands.executeCommand('_aexus.openRemoteTab', reqUri, sessUri, label || undefined);
-					res.end(JSON.stringify({ promoted: true, sessionId: targetId }));
+					const promoted = Boolean(await vscode.commands.executeCommand('_aexus.openRemoteTab', reqUri, sessUri, label || undefined));
+					res.end(JSON.stringify({ promoted, ...(targetId ? { sessionId: targetId } : {}) }));
 					return;
 				}
 
@@ -470,7 +470,7 @@ run="$HOME/.aexus-code-server/run/inline-${version}"
 if test -f "$base_root/current-commit"; then
   cur_commit=$(tr -d '\\r\\n' < "$base_root/current-commit" 2>/dev/null || true)
   case "$cur_commit" in
-    ''|*[!A-Za-z0-9._-]*|*..*) cur_commit='' ;;
+    ''|*[!A-Za-z0-9._-]*|*..*|.*) cur_commit='' ;;
   esac
   if test -n "$cur_commit"; then
     cand_root="$HOME/.aexus-code-server/bin/${version}-commits/$cur_commit"
@@ -484,21 +484,74 @@ test -x "$root/node" || { echo 'Aexus remote server is not installed' >&2; exit 
 mkdir -p "$run"
 chmod 700 "$run"
 read -r new_token
-stamp=$(for f in "$root/out/server-main.js" "$root/out/vs/code/browser/workbench/workbench.js" "$root/out/vs/code/browser/workbench/workbench.css" "$root/product.json"; do stat -c '%Y-%s' "$f" 2>/dev/null || stat -f '%m-%z' "$f" 2>/dev/null || echo 0; done | tr '\n' ':')
-sock="$run/server.sock"
+stamp=$(for f in "$root/out/server-main.js" "$root/out/vs/code/browser/workbench/workbench.js" "$root/out/vs/code/browser/workbench/workbench.css" "$root/product.json"; do stat -c '%Y-%s' "$f" 2>/dev/null || stat -f '%m-%z' "$f" 2>/dev/null || echo 0; done | tr '\\n' ':')
+stamp_hash=$(printf %s "$stamp" | cksum | awk '{print $1}')
+make_sock_path() {
+  _cand="$1/server.sock"
+  if test "$(printf %s "$_cand" | wc -c)" -le 96; then
+    printf %s "$_cand"
+  else
+    _sdir="/tmp/ax-$(id -u)"
+    mkdir -p "$_sdir"
+    chmod 700 "$_sdir"
+    _sh=$(printf %s "$1" | cksum | awk '{print $1}')
+    printf '%s/%s.sock' "$_sdir" "$_sh"
+  fi
+}
+sock_healthy() {
+  test -S "$1" || return 1
+  "$root/node" -e 'const http=require("http");const req=http.get({socketPath:process.argv[1],path:"/",timeout:1500},res=>{res.resume();process.exit(res.statusCode>0?0:1);});req.on("timeout",()=>{req.destroy();process.exit(1);});req.on("error",()=>process.exit(1));' -- "$1" 2>/dev/null
+}
+pid_alive() {
+  test -f "$1" || return 1
+  _p=$(cat "$1" 2>/dev/null || true)
+  test -n "$_p" && kill -0 "$_p" 2>/dev/null && ps -p "$_p" -o args= 2>/dev/null | grep -Fq "server-main.js"
+}
+sock=$(make_sock_path "$run")
 reused=0
-if test "${forceRestart ? 1 : 0}" -eq 0 && test -f "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then
-  oldpid=$(cat "$run/server.pid" 2>/dev/null || true)
-  if test -n "$oldpid" && kill -0 "$oldpid" 2>/dev/null; then
-    reused=1
+force_restart="${forceRestart ? 1 : 0}"
+if pid_alive "$run/server.pid" && test -S "$sock"; then
+  saved_stamp=$(cat "$run/server.stamp" 2>/dev/null || true)
+  if test "$force_restart" -eq 0; then
+    if test -f "$run/key" && test "$saved_stamp" = "$stamp"; then
+      reused=1
+    else
+      # Never kill a live daemon serving active tabs; isolate the updated stamp in its own run dir.
+      run="\${run}-s\${stamp_hash}"
+      mkdir -p "$run"
+      chmod 700 "$run"
+      sock=$(make_sock_path "$run")
+      if pid_alive "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp"; then
+        reused=1
+      fi
+    fi
+  else
+    if sock_healthy "$sock"; then
+      # Socket is healthy and serving live tabs; never kill it on a reconnect retry.
+      if test -f "$run/key" && test "$saved_stamp" = "$stamp"; then
+        reused=1
+      else
+        run="\${run}-s\${stamp_hash}"
+        mkdir -p "$run"
+        chmod 700 "$run"
+        sock=$(make_sock_path "$run")
+        if pid_alive "$run/server.pid" && test -f "$run/key" && test -S "$sock" && test "$(cat "$run/server.stamp" 2>/dev/null)" = "$stamp" && sock_healthy "$sock"; then
+          reused=1
+        fi
+      fi
+    fi
   fi
 fi
 if test "$reused" -eq 0; then
-  if test -f "$run/server.pid"; then
-    oldpid=$(cat "$run/server.pid" 2>/dev/null || true)
-    test -n "$oldpid" && kill "$oldpid" 2>/dev/null || true
+  if pid_alive "$run/server.pid"; then
+    # Never kill a live server-main.js daemon even on forceRestart or transient socket probe failure.
+    run="\${run}-r\${stamp_hash}-$$"
+    mkdir -p "$run"
+    chmod 700 "$run"
+    sock=$(make_sock_path "$run")
+  else
+    rm -f "$sock" "$run/server.pid"
   fi
-  rm -f "$sock"
   printf %s "$new_token" > "$run/key"
   chmod 600 "$run/key"
   printf %s "$stamp" > "$run/server.stamp"
@@ -633,7 +686,7 @@ root="$base_root"
 if test -f "$base_root/current-commit"; then
   cur_commit=$(tr -d '\\r\\n' < "$base_root/current-commit" 2>/dev/null || true)
   case "$cur_commit" in
-    ''|*[!A-Za-z0-9._-]*|*..*) cur_commit='' ;;
+    ''|*[!A-Za-z0-9._-]*|*..*|.*) cur_commit='' ;;
   esac
   if test -n "$cur_commit"; then
     cand_root="$HOME/.aexus-code-server/bin/${version}-commits/$cur_commit"

@@ -8,6 +8,7 @@ import { Emitter, Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { ITextModelService } from '../../../../../editor/common/services/resolverService.js';
 import { IBrowserViewTitleChangeEvent } from '../../../../../platform/browserView/common/browserView.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
@@ -363,53 +364,135 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(input.getName(), 'My Custom Name');
 
 		// _aexus.openRemoteFileInHost pins active session editor and opens file as a full-width tab in activeGroup
-		// (or reuses an existing visible non-session split group on the current page).
-		const openedCalls: Array<{ group: unknown; pinned?: boolean }> = [];
+		// (or reuses an existing unlocked visible non-session split group on the SAME window & active page).
+		const openedCalls: Array<{ ed: unknown; group: unknown; pinned?: boolean }> = [];
+		let openEditorPaneId: string | undefined = 'workbench.editors.files.textFileEditor';
 		let pinnedSession = false;
 		const sessionGroup = {
 			id: 1,
+			windowId: 1,
+			isLocked: false,
 			activeEditor: input,
 			editors: [input],
 			pinEditor: (ed: EditorInput) => { if (ed === input) { pinnedSession = true; } },
 		} as unknown as IEditorGroup;
 		const codeGroup = {
 			id: 2,
+			windowId: 1,
+			isLocked: false,
+			activeEditor: undefined,
+			editors: [],
+		} as unknown as IEditorGroup;
+		const lockedCodeGroup = {
+			id: 3,
+			windowId: 1,
+			isLocked: true,
+			activeEditor: undefined,
+			editors: [],
+		} as unknown as IEditorGroup;
+		const auxWindowCodeGroup = {
+			id: 4,
+			windowId: 2,
+			isLocked: false,
 			activeEditor: undefined,
 			editors: [],
 		} as unknown as IEditorGroup;
 		let allGroups: IEditorGroup[] = [sessionGroup];
+		let currentActiveGroup: IEditorGroup = sessionGroup;
 
 		inst.stub(IEditorGroupsService, {
 			get groups() { return allGroups; },
-			get activeGroup() { return sessionGroup; },
+			get activeGroup() { return currentActiveGroup; },
 		} as unknown as IEditorGroupsService);
 		inst.stub(IEditorService, {
 			openEditor: async (ed: { options?: { pinned?: boolean } }, group?: unknown) => {
-				openedCalls.push({ group, pinned: ed.options?.pinned });
-				return undefined;
+				openedCalls.push({ ed, group, pinned: ed.options?.pinned });
+				if (ed instanceof RemoteAgentInput) {
+					store.add(ed);
+				}
+				return openEditorPaneId ? { getId: () => openEditorPaneId } : undefined;
 			},
 		} as unknown as IEditorService);
 
-		const openCmd = CommandsRegistry.getCommand('_aexus.openRemoteFileInHost')!;
-		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
-		assert.strictEqual(pinnedSession, true);
-		assert.deepStrictEqual(openedCalls[0], { group: sessionGroup, pinned: true });
+		inst.stub(ITextModelService, {
+			registerTextModelContentProvider: () => ({ dispose: () => { } }),
+		} as unknown as ITextModelService);
 
-		// A pageHidden code group from another Page must be ignored (never teleport across pages).
+		const openCmd = CommandsRegistry.getCommand('_aexus.openRemoteFileInHost')!;
+		const ok1 = await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.strictEqual(ok1, true);
+		assert.strictEqual(pinnedSession, true);
+		assert.deepStrictEqual({ group: openedCalls[0].group, pinned: openedCalls[0].pinned }, { group: sessionGroup, pinned: true });
+
+		// Return false when openEditor returns undefined or workbench.editors.errorEditor (never fabricate opened: true).
+		openEditorPaneId = undefined;
+		const failedOpen = await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.strictEqual(failedOpen, false);
+		openEditorPaneId = 'workbench.editors.errorEditor';
+		const errorPaneOpen = await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.strictEqual(errorPaneOpen, false, 'Error editor pane must return false');
+
+		// _aexus.openRemoteTab also propagates real boolean (false on error editor, true on valid pane).
+		const openTabCmd = CommandsRegistry.getCommand('_aexus.openRemoteTab')!;
+		const failedPromote = await inst.invokeFunction(accessor => openTabCmd.handler(accessor, req.with({ fragment: 'fork-err' }), URI.parse('aexus-claude:/fork-err'), 'Fork Err'));
+		assert.strictEqual(failedPromote, false);
+		openEditorPaneId = 'workbench.editors.files.textFileEditor';
+		const okPromote = await inst.invokeFunction(accessor => openTabCmd.handler(accessor, req.with({ fragment: 'fork-ok' }), URI.parse('aexus-claude:/fork-ok'), 'Fork Ok'));
+		assert.strictEqual(okPromote, true);
+
+		// Ignore pageHidden groups, locked groups, and auxiliary-window groups.
 		const hiddenOtherPageGroup = {
 			id: 99,
+			windowId: 1,
 			pageHidden: true,
+			isLocked: false,
 			activeEditor: undefined,
 			editors: [],
 		} as unknown as IEditorGroup;
-		allGroups = [sessionGroup, hiddenOtherPageGroup];
+		allGroups = [sessionGroup, hiddenOtherPageGroup, lockedCodeGroup, auxWindowCodeGroup];
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
-		assert.deepStrictEqual(openedCalls[1], { group: sessionGroup, pinned: true });
+		assert.strictEqual(openedCalls.at(-1)?.group, sessionGroup);
 
-		// When a visible non-session code group already exists on the page, reuse it.
-		allGroups = [sessionGroup, hiddenOtherPageGroup, codeGroup];
+		// When rawActiveGroup is pageHidden, fallback prefers same-window visible unlocked group over aux-window or locked groups.
+		currentActiveGroup = hiddenOtherPageGroup;
+		allGroups = [auxWindowCodeGroup, lockedCodeGroup, hiddenOtherPageGroup, codeGroup];
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
-		assert.deepStrictEqual(openedCalls[2], { group: codeGroup, pinned: true });
+		assert.strictEqual(openedCalls.at(-1)?.group, codeGroup, 'Hidden activeGroup fallback must prefer same-window visible unlocked group');
+		currentActiveGroup = sessionGroup;
+
+		// When an unlocked visible non-session code group already exists on the same window & page, reuse it.
+		allGroups = [sessionGroup, hiddenOtherPageGroup, lockedCodeGroup, auxWindowCodeGroup, codeGroup];
+		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
+		assert.strictEqual(openedCalls.at(-1)?.group, codeGroup);
+
+		// _aexus.openRemoteDiffInHost rejects incomplete single-sided diffs and hashes full content (>256 chars) without collision.
+		const diffCmd = CommandsRegistry.getCommand('_aexus.openRemoteDiffInHost')!;
+		const incompleteDiff = await inst.invokeFunction(accessor => diffCmd.handler(accessor, {
+			alias: 'bupt208',
+			originalContent: 'only one side',
+			label: 'Broken Diff',
+		}));
+		assert.strictEqual(incompleteDiff, false, 'Incomplete single-sided diff must return false');
+
+		const sharedPrefix = 'x'.repeat(300);
+		const diffOk1 = await inst.invokeFunction(accessor => diffCmd.handler(accessor, {
+			alias: 'bupt208',
+			originalContent: sharedPrefix + 'A1',
+			modifiedContent: sharedPrefix + 'B1',
+			label: 'SameName.ts',
+		}));
+		const diffOk2 = await inst.invokeFunction(accessor => diffCmd.handler(accessor, {
+			alias: 'bupt208',
+			originalContent: sharedPrefix + 'A2',
+			modifiedContent: sharedPrefix + 'B2',
+			label: 'SameName.ts',
+		}));
+		assert.strictEqual(diffOk1, true);
+		assert.strictEqual(diffOk2, true);
+		const diffCall1 = openedCalls.at(-2)?.ed as { original: { resource: URI }; modified: { resource: URI } };
+		const diffCall2 = openedCalls.at(-1)?.ed as { original: { resource: URI }; modified: { resource: URI } };
+		assert.notStrictEqual(diffCall1.original.resource.toString(), diffCall2.original.resource.toString(), 'Full-content hash must distinguish diffs with identical first 256 chars');
+		assert.notStrictEqual(diffCall1.modified.resource.toString(), diffCall2.modified.resource.toString());
 		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 });
