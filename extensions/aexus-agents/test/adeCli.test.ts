@@ -175,7 +175,7 @@ test('secretary preview matches the complete instructions before the user input'
 	const root = "/tmp/Window's path";
 	for (const template of [defaultSecretaryTemplate, '协调秘书\n{{CLI}}', '自定义职责', '{{CLI}} list']) {
 		const prefix = secretaryPrompt(root, '', template);
-		assert.match(prefix, /仅限本窗口的 Build.*Work（aexus-bot）.*禁止调用 agents CLI.*~\/\.aexus-bot\//);
+		assert.match(prefix, /仅限本窗口的 Build.*Work（Nexus）.*禁止调用 nexus 或 agents CLI.*~\/\.aexus-bot\//);
 		assert.equal(secretaryPrompt(root, message, template), prefix + message);
 		assert.ok(prefix.endsWith('\n用户请求：\n'));
 		assert.equal(visiblePrompt(prefix.replace(/--window \d+/, '--window 1') + message, template), message);

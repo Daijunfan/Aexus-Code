@@ -1,8 +1,6 @@
 """Install an already signed macOS bundle, waiting for an idle workbench."""
-from contextlib import closing
 import ctypes
 import fcntl
-from http.client import HTTPConnection, HTTPException
 import json
 import os
 import plistlib
@@ -50,19 +48,6 @@ DETACHED_NODE_HELPER_MARKERS = (
 )
 
 
-def work_runtime_pid():
-    home = Path(os.environ.get('AEXUS_BOT_HOME') or Path.home() / '.aexus-bot')
-    try:
-        runtime = json.loads((home / 'web-runtime.json').read_text())
-        pid = runtime.get('pid')
-        if type(pid) is int and pid > 1:
-            os.kill(pid, 0)
-            return str(pid)
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return None
-
-
 def codex_daemon_pid():
     state_dir = Path(os.environ.get('AEXUS_CODEX_DAEMON_STATE_DIR') or Path.home() / '.local/state/aexus-code/codex-daemon')
     try:
@@ -74,14 +59,6 @@ def codex_daemon_pid():
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
-
-
-def is_detached_session_leader(pid):
-    try:
-        pgid = subprocess.check_output(['/bin/ps', '-o', 'pgid=', '-p', str(pid)], text=True).strip()
-        return bool(pgid) and pgid == str(pid)
-    except (subprocess.SubprocessError, OSError, ValueError):
-        return False
 
 
 def parse_bundle_processes(ps_output, bundle_exec, run_dir, excluded_pids=None):
@@ -114,7 +91,7 @@ def parse_bundle_processes(ps_output, bundle_exec, run_dir, excluded_pids=None):
             cur = parents.get(cur)
         return False
 
-    # Exclude child/descendant ELECTRON_RUN_AS_NODE processes (e.g. embedded aexus-bot daemon,
+    # Exclude child/descendant ELECTRON_RUN_AS_NODE processes (e.g. legacy detached Work,
     # codex-proxy.cjs, engineProcess.js, or CLI helpers) so only root Electron main instances count.
     main = {pid for pid in bundle_pids if not has_bundle_ancestor(pid)}
     windows = {pid for pid, parent, _ in entries if parent in main
@@ -125,15 +102,10 @@ def parse_bundle_processes(ps_output, bundle_exec, run_dir, excluded_pids=None):
 def processes():
     # Only consider the installed bundle. Source and acceptance windows can coexist.
     rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,args='], text=True)
-    excluded = set()
-    work_pid = work_runtime_pid()
-    if work_pid:
-        excluded.add(work_pid)
     return parse_bundle_processes(
         rows,
         str(TARGET / 'Contents/MacOS/Aexus Code'),
         Path.home() / '.aexus-code/run',
-        excluded_pids=excluded,
     )
 
 
@@ -165,7 +137,7 @@ def snapshot(windows):
 def workspace_ext_host_commands(main_pids, window_pids):
     """Return command lines of descendant processes of main_pids, excluding the workspace-independent
     aexus-agents extension host subtrees (whose own active turns are reported via external=False),
-    detached persistent daemons (Antigravity Hub, Codex WS-over-Unix app-server, detached Work),
+    detached persistent daemons (Antigravity Hub, Codex WS-over-Unix app-server),
     and stateless codex-proxy.cjs bridges."""
     rows = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid=,pgid=,args='], text=True)
     return filter_workspace_ext_host_commands(rows, main_pids, window_pids, codex_pid=codex_daemon_pid())
@@ -213,24 +185,6 @@ def running_app_supports_detached_quit():
         return b'isPersistentAntigravityHubActive' in wb.read_bytes()
     except OSError:
         return False
-
-
-def running_app_supports_detached_work():
-    """Return True if the currently installed app spawns Work (aexus-bot) as a detached daemon."""
-    main_js = TARGET / 'Contents/Resources/app/out/main.js'
-    main_impl_js = TARGET / 'Contents/Resources/app/out/mainImpl.js'
-    wb_js = TARGET / 'Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js'
-    for candidate, marker in (
-        (main_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'),
-        (main_impl_js, b'AEXUS_DISABLE_PERSISTENT_WORK_DAEMON'),
-        (wb_js, b'persistentWorkDaemon'),
-    ):
-        try:
-            if marker in candidate.read_bytes():
-                return True
-        except OSError:
-            continue
-    return False
 
 
 OVERRIDABLE_BLOCKER_PREFIXES = (
@@ -363,56 +317,6 @@ def classify_active_sessions(active_sessions, host_commands, allow_detached_anti
     return sorted(blocking), interrupted, surviving
 
 
-def work_status():
-    # Work persists composer drafts itself. Only the daemon knows its live turns.
-    home = Path(os.environ.get('AEXUS_BOT_HOME') or Path.home() / '.aexus-bot')
-    try:
-        try:
-            runtime = json.loads((home / 'web-runtime.json').read_text())
-        except FileNotFoundError:
-            return [], 0
-        pid, port = runtime['pid'], runtime['port']
-        if type(pid) is not int or pid <= 0 or type(port) is not int or not 0 < port <= 65535:
-            raise ValueError('Invalid Work runtime')
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return [], 0  # Stale metadata after an unclean exit.
-
-        # Detached session-leader Work daemon survives app restart uninterrupted.
-        if running_app_supports_detached_work() and is_detached_session_leader(pid):
-            return [], 1
-
-        # Never send the token through a proxy, redirect or runtime-supplied URL.
-        token = (home / 'control.token').read_text().strip()
-        headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json',
-                   'Origin': f'http://127.0.0.1:{port}'}
-
-        def rpc(payload):
-            with closing(HTTPConnection('127.0.0.1', port, timeout=3)) as conn:
-                conn.request('POST', '/api/rpc', json.dumps(payload), headers)
-                response = conn.getresponse()
-                if response.status != 200:
-                    raise ValueError('Work RPC failed')
-                result = json.load(response)
-                if result['ok'] is not True or not isinstance(result['data'], list):
-                    raise ValueError('Invalid Work response')
-                return result['data']
-
-        sessions = rpc({'cmd': 'session.list', 'args': {'live': True}})
-        bots = rpc({'cmd': 'bot.list'})
-        if any(s['busy'] for s in sessions) or any(group['bot'].get('liveState', 'idle') != 'idle' for group in bots):
-            return ['work-view-active'], 0
-        return [], 0
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        return ['work-view-unavailable'], 0  # Retry before quitting a possibly busy daemon.
-
-
-def work_blockers():
-    reasons, _ = work_status()
-    return reasons
-
-
 def window_blockers(main_pids, windows):
     reasons = set()
     surviving_count = 0
@@ -451,9 +355,6 @@ def window_blockers(main_pids, windows):
             reasons.update(str(item) for item in blockers)
         else:
             reasons.add('unknown-blocker-state')
-    w_blockers, w_surviving = work_status()
-    reasons.update(w_blockers)
-    surviving_count += w_surviving
     return sorted(reasons), surviving_count, interrupted
 
 

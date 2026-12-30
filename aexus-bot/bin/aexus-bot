@@ -1,3 +1,0 @@
-#!/usr/bin/env node
-// Reuse the original parser, transport and authenticated Core.
-require('./agents')

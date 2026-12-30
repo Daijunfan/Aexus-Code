@@ -15,7 +15,7 @@ import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
-import { IAexusBotMainService, IAexusBotStatus } from '../../../../platform/aexusBot/common/aexusBot.js';
+import { IWorkMainService } from '../../../../platform/workView/common/workView.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewKeyDownEvent } from '../../../../platform/browserView/common/browserView.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
@@ -45,7 +45,7 @@ export class WorkViewHost extends Disposable {
 	private readonly coveredViews = this._register(new MutableDisposable());
 	private readonly downloadError = this._register(new MutableDisposable());
 	private readonly modelDisposables = this._register(new DisposableStore());
-	private readonly hibernateTimer = this._register(new RunOnceScheduler(() => { void this.hibernate(); }, WORK_IDLE_HIBERNATE_MS));
+	private readonly hibernateTimer = this._register(new RunOnceScheduler(() => this.hibernate(), WORK_IDLE_HIBERNATE_MS));
 	private model?: IBrowserViewModel;
 	private origin?: string;
 	private active = false;
@@ -54,7 +54,7 @@ export class WorkViewHost extends Disposable {
 	private generation = 0;
 
 	constructor(
-		private readonly bot: Pick<IAexusBotMainService, 'ensureStarted' | 'authenticateWorkView' | 'syncWorkView' | 'onDidChangeStatus' | 'onDidDownload' | 'onDidRequestTheme'> & { readonly hibernateIfIdle?: () => Promise<boolean> },
+		private readonly website: IWorkMainService,
 		@IInstantiationService instantiation: IInstantiationService,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
@@ -108,17 +108,12 @@ export class WorkViewHost extends Disposable {
 			}
 		}));
 		this._register(themes.onDidColorThemeChange(() => this.sync()));
-		this._register(bot.onDidRequestTheme(theme => {
+		this._register(website.onDidRequestTheme(theme => {
 			if (this.theme !== theme) {
 				void this.configuration.updateValue('workbench.colorTheme', theme === 'dark' ? AEXUS_DEFAULT_DARK_THEME : AEXUS_DEFAULT_LIGHT_THEME);
 			}
 		}));
-		this._register(bot.onDidChangeStatus(status => {
-			if (status.state === 'error' || status.state === 'lock-conflict' || status.state === 'stopped') {
-				this.showFailure(status);
-			}
-		}));
-		this._register(bot.onDidDownload(({ filename, state }) => {
+		this._register(website.onDidDownload(({ filename, state }) => {
 			// A notification toast pauses the embedded view, so keep successful downloads silent.
 			if (state === 'failed' && this.active && !this.closing) {
 				const notification = notifications.notify({ severity: Severity.Error, message: localize('workDownloadFailed', "Failed to download {0}", filename) });
@@ -153,7 +148,7 @@ export class WorkViewHost extends Disposable {
 		this.container.style.display = active ? '' : 'none';
 		if (active) {
 			this.hibernateTimer.cancel();
-			if (!this.model && !this.starting) {
+			if (!this.ready && !this.starting) {
 				void this.start();
 			}
 		} else {
@@ -169,7 +164,7 @@ export class WorkViewHost extends Disposable {
 		}
 	}
 
-	private async hibernate(): Promise<void> {
+	private hibernate(): void {
 		if (this.active || this.closing) {
 			return;
 		}
@@ -182,7 +177,6 @@ export class WorkViewHost extends Disposable {
 		this.model = undefined;
 		this.status.hidden = false;
 		this.retry.hidden = true;
-		await this.bot.hibernateIfIdle?.().catch(() => false);
 	}
 
 	private updateVisibility(): void {
@@ -213,7 +207,7 @@ export class WorkViewHost extends Disposable {
 
 	private sync(): void {
 		if (this.model && this.origin) {
-			void this.bot.syncWorkView(this.model.id, {
+			void this.website.syncWorkView(this.model.id, {
 				theme: this.theme,
 				visible: this.active && this.model.visible,
 				zoomFactor: getZoomFactor(mainWindow),
@@ -233,14 +227,10 @@ export class WorkViewHost extends Disposable {
 		const current = () => !this.closing && generation === this.generation;
 		this.retry.disabled = true;
 		this.retry.hidden = true;
-		this.message.textContent = localize('startingWork', "Starting Work…");
+		this.message.textContent = localize('startingWork', "Starting Nexus…");
 		try {
-			const status = await this.bot.ensureStarted();
+			await this.website.getWorkURL();
 			if (!current()) { return; }
-			if (status.state !== 'ready') {
-				this.showFailure(status);
-				return;
-			}
 			let model = this.model;
 			if (!model) {
 				model = await this.browser.createExternalBrowserView('about:blank', undefined, undefined, {
@@ -252,14 +242,9 @@ export class WorkViewHost extends Disposable {
 				}
 				this.attach(model);
 			}
-			const auth = await this.bot.authenticateWorkView(model.id);
+			const origin = await this.website.attachWorkView(model.id);
 			if (!current()) { return; }
-			const url = auth.url ?? status.url;
-			if (auth.state !== 'ready' || !url) {
-				this.showFailure(auth);
-				return;
-			}
-			this.origin = new URL(url).origin;
+			this.origin = origin;
 			this.layout();
 			await model.loadURL(`${this.origin}/?embed=1&theme=${this.theme}`);
 			if (!current()) { return; }
@@ -268,7 +253,7 @@ export class WorkViewHost extends Disposable {
 			this.updateVisibility();
 		} catch (error) {
 			if (current()) {
-				this.showFailure({ state: 'error', error: toErrorMessage(error) });
+				this.showFailure(toErrorMessage(error));
 			}
 		}
 	}
@@ -295,23 +280,21 @@ export class WorkViewHost extends Disposable {
 		this.modelDisposables.add(model.onDidNavigate(() => this.sync()));
 		this.modelDisposables.add(model.onDidChangeLoadingState(({ loading, error }) => {
 			if (error) {
-				this.showFailure({ state: 'error', error: error.errorDescription });
+				this.showFailure(error.errorDescription);
 			} else if (!loading) {
 				this.sync();
 			}
 		}));
 	}
 
-	private showFailure(status: IAexusBotStatus): void {
+	private showFailure(error: string): void {
 		if (this.closing) { return; }
-		// A daemon or navigation failure supersedes any outstanding startup result.
+		// A navigation failure supersedes any outstanding startup result.
 		this.generation++;
 		this.ready = false;
 		this.host.setVisible(false, true);
 		this.status.hidden = false;
-		this.message.textContent = status.state === 'lock-conflict'
-			? localize('workLockConflict', "Aexus Bot is already running. Close the standalone app, then retry.")
-			: status.error || localize('workUnavailable', "Work is unavailable.");
+		this.message.textContent = error || localize('workUnavailable', "Nexus is unavailable.");
 		this.retry.hidden = false;
 	}
 }

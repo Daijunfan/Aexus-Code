@@ -49,19 +49,6 @@ fi
 # Validate before preparing an update.
 verify_ide_bin_dir "$source_app/Contents/Resources/app/bin" "source pre-flight"
 
-bot_root="$source_app/Contents/Resources/app/resources/aexus-bot"
-for file in out/main/daemon.js out/renderer/index.html; do
-	if [ ! -s "$bot_root/$file" ]; then
-		echo "Error [source pre-flight]: missing Aexus Bot artifact '$bot_root/$file'." >&2
-		exit 1
-	fi
-done
-ELECTRON_RUN_AS_NODE=1 "$source_app/Contents/MacOS/Aexus Code" -e '
-	for (const name of ["node-pty", "@napi-rs/canvas"]) {
-		require(process.argv[1] + "/node_modules/" + name);
-	}
-' "$bot_root"
-
 keychain_helper="$HOME/.local/share/aexus-code/keychain-access"
 keychain_node="$HOME/.local/share/aexus-code/keychain-storage.node"
 if [ -x "$keychain_helper" ] && [ -f "$keychain_node" ]; then

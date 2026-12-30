@@ -71,10 +71,11 @@ export function createWorkspaceViewSwitch(parent: HTMLElement, service: IWorkVie
 	const tabs = append(parent, $('.aexus-view-mode-switch', { role: 'tablist', 'aria-label': localize('workspaceView', "Workspace View") }));
 	const buttons: HTMLButtonElement[] = [];
 	const views = ['build', 'work', 'explore'] as const;
+	const labels = { build: 'Code', work: 'Nexus', explore: 'Insight' };
 	for (const [index, view] of views.entries()) {
 		const button = append(tabs, $<HTMLButtonElement>('button.aexus-view-mode-btn', {
 			type: 'button', role: 'tab', 'data-view-mode': view,
-		}, view[0].toUpperCase() + view.slice(1)));
+		}, labels[view]));
 		buttons.push(button);
 		const update = () => {
 			const selected = service.activeView === view;

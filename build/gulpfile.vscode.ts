@@ -23,7 +23,6 @@ import * as i18n from './lib/i18n.ts';
 import { getProductionDependencies } from './lib/dependencies.ts';
 import { config } from './lib/electron.ts';
 import { createAsar } from './lib/asar.ts';
-import { stageAexusBot } from './lib/aexusBot.ts';
 import minimist from 'minimist';
 import { compileNonNativeExtensionsBuildTask,compileNativeExtensionsBuildTask,compileAllExtensionsBuildTask,compileExtensionMediaBuildTask,cleanExtensionsBuildTask } from './gulpfile.extensions.ts';
 import { checkApiProposalNamesTask,copyCodiconsTask } from './lib/compilation.ts';
@@ -276,9 +275,6 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 				'node_modules/zod/**'
 			], 'node_modules.asar'));
 
-		// Keep the server, workers and native modules outside both the ASAR and source map transforms.
-		const bot = gulp.src('.build/aexus-bot/**', { base: '.build/aexus-bot', dot: true, removeBOM: false })
-			.pipe(rename(file => { file.dirname = path.join('resources/aexus-bot', file.dirname!); }));
 		const mergeStreams = [
 			packageJsonStream,
 			productJsonStream,
@@ -286,8 +282,7 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 			api,
 			telemetry,
 			sources,
-			deps,
-			bot
+			deps
 		];
 		let all = es.merge(...mergeStreams);
 
@@ -593,7 +588,6 @@ BUILD_TARGETS.forEach(buildTarget => {
 		const destinationFolderName = `VSCode${dashed(platform)}${dashed(arch)}`;
 
 		const packageTasks: task.Task[] = [
-			task.define('stage-aexus-bot', async () => stageAexusBot()),
 			compileNativeExtensionsBuildTask,
 			util.rimraf(path.join(buildRoot, destinationFolderName)),
 			packageTask(platform, arch, sourceFolderName, destinationFolderName, opts),

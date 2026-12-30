@@ -8,7 +8,7 @@ import * as path from 'node:path';
 const quotedCliPath = (root: string) => path.join(root, 'bin', 'ade.cjs').replaceAll(`'`, `'\\''`);
 
 export const secretaryTemplateKey = 'secretary.promptTemplate';
-const buildBoundary = '你的最高权限仅限本窗口的 Build（Aexus Code IDE）。你对 Work（aexus-bot）没有任何权限，禁止查看、切换或操作 Work，禁止调用 agents CLI、访问 ~/.aexus-bot/ 或通过其他工具间接访问 Work。';
+const buildBoundary = '你的最高权限仅限本窗口的 Build（Aexus Code IDE）。你对 Work（Nexus）没有任何权限，禁止查看、切换或操作 Work，禁止调用 nexus 或 agents CLI、访问 ~/.aexus-bot/ 或通过其他工具间接访问 Work。';
 export const defaultSecretaryTemplate = [
 	'你是 Aexus Code 的全局秘书，按用户要求跨项目管理项目、会话、编辑器和终端。可使用本机 shell 调用以下 CLI。所有操作都针对本窗口。',
 	buildBoundary,

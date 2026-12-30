@@ -10,7 +10,7 @@ import { Disposable } from '../../../../base/common/lifecycle.js';
 import { ProxyChannel } from '../../../../base/parts/ipc/common/ipc.js';
 import { localize2 } from '../../../../nls.js';
 import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
-import { AEXUS_BOT_CHANNEL_NAME, IAexusBotMainService } from '../../../../platform/aexusBot/common/aexusBot.js';
+import { WORK_VIEW_CHANNEL_NAME, IWorkMainService } from '../../../../platform/workView/common/workView.js';
 import { IContextKey, IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { EXPLORE_CHANNEL_NAME, IExploreMainService } from '../../../../platform/explore/common/explore.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
@@ -69,12 +69,12 @@ export class WorkViewService extends Disposable implements IWorkViewService {
 		const work = view === 'work';
 		const explore = view === 'explore';
 		if (work && !this.host) {
-			const bot = ProxyChannel.toService<IAexusBotMainService>(this.mainProcessService.getChannel(AEXUS_BOT_CHANNEL_NAME));
+			const website = ProxyChannel.toService<IWorkMainService>(this.mainProcessService.getChannel(WORK_VIEW_CHANNEL_NAME));
 			// WorkViewHost normally focuses Build on every hide. Keep focus ownership here
 			// so switching directly to Explore never activates the covered editor.
 			const layout: IWorkbenchLayoutService = Object.create(this.layout, { focusPart: { value: () => { } } });
 			const scoped = this._register(this.instantiation.createChild(new ServiceCollection([IWorkbenchLayoutService, layout])));
-			this.host = this._register(scoped.createInstance(WorkViewHost, bot));
+			this.host = this._register(scoped.createInstance(WorkViewHost, website));
 		}
 		if (explore && !this.exploreHost) {
 			const exploreService = ProxyChannel.toService<IExploreMainService>(this.mainProcessService.getChannel(EXPLORE_CHANNEL_NAME));
@@ -113,11 +113,11 @@ class WorkViewContribution implements IWorkbenchContribution {
 registerWorkbenchContribution2('workbench.contrib.aexus.workView', WorkViewContribution, WorkbenchPhase.AfterRestored);
 
 for (const action of [
-	{ id: 'workbench.action.aexus.switchToBuild', title: localize2('switchToBuild', "Switch to Build"), view: 'build' },
-	{ id: 'workbench.action.aexus.switchToWork', title: localize2('switchToWork', "Switch to Work"), view: 'work' },
-	{ id: 'workbench.action.aexus.switchToExplore', title: localize2('switchToExplore', "Switch to Explore"), view: 'explore' },
-	{ id: 'workbench.action.aexus.toggleExplore', title: localize2('toggleExplore', "Toggle Explore"), view: undefined },
-	{ id: 'workbench.action.aexus.toggleBuildWork', title: localize2('toggleBuildWork', "Toggle Build / Work"), view: undefined },
+	{ id: 'workbench.action.aexus.switchToBuild', title: localize2('switchToBuild', "Switch to Code"), view: 'build' },
+	{ id: 'workbench.action.aexus.switchToWork', title: localize2('switchToWork', "Switch to Nexus"), view: 'work' },
+	{ id: 'workbench.action.aexus.switchToExplore', title: localize2('switchToExplore', "Switch to Insight"), view: 'explore' },
+	{ id: 'workbench.action.aexus.toggleExplore', title: localize2('toggleExplore', "Toggle Insight"), view: undefined },
+	{ id: 'workbench.action.aexus.toggleBuildWork', title: localize2('toggleBuildWork', "Toggle Code / Nexus"), view: undefined },
 ] as const) {
 	registerAction2(class extends Action2 {
 		constructor() {

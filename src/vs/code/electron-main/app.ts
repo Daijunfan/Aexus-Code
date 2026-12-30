@@ -28,8 +28,8 @@ import { Client as MessagePortClient } from '../../base/parts/ipc/electron-main/
 import { Server as NodeIPCServer } from '../../base/parts/ipc/node/ipc.net.js';
 import { IProxyAuthService, ProxyAuthService } from '../../platform/native/electron-main/auth.js';
 import { localize } from '../../nls.js';
-import { AEXUS_BOT_CHANNEL_NAME } from '../../platform/aexusBot/common/aexusBot.js';
-import { AexusBotMainService } from '../../platform/aexusBot/electron-main/aexusBotMainService.js';
+import { WORK_VIEW_CHANNEL_NAME } from '../../platform/workView/common/workView.js';
+import { WorkMainService } from '../../platform/workView/electron-main/workMainService.js';
 import { EXPLORE_CHANNEL_NAME } from '../../platform/explore/common/explore.js';
 import { ExploreMainService } from '../../platform/explore/electron-main/exploreMainService.js';
 import { SecretaryQuickWindowMainService } from '../../platform/ade/electron-main/secretaryQuickWindowMainService.js';
@@ -1602,9 +1602,8 @@ export class CodeApplication extends Disposable {
 		mainProcessElectronServer.registerChannel(ipcBrowserViewChannelName, browserViewChannel);
 		sharedProcessClient.then(client => client.registerChannel(ipcBrowserViewChannelName, browserViewChannel));
 
-		// Owned by the lifecycle shutdown joiner, which outlives channel disposal.
-		const aexusBot = accessor.get(IInstantiationService).createInstance(AexusBotMainService);
-		mainProcessElectronServer.registerChannel(AEXUS_BOT_CHANNEL_NAME, ProxyChannel.fromService(aexusBot, disposables));
+		const workMainService = disposables.add(new WorkMainService(accessor.get(IBrowserViewMainService), this.logService, app.getPath('downloads')));
+		mainProcessElectronServer.registerChannel(WORK_VIEW_CHANNEL_NAME, ProxyChannel.fromService(workMainService, disposables));
 
 		const exploreMainService = new ExploreMainService(accessor.get(IBrowserViewMainService), this.logService);
 		mainProcessElectronServer.registerChannel(EXPLORE_CHANNEL_NAME, ProxyChannel.fromService(exploreMainService, disposables));

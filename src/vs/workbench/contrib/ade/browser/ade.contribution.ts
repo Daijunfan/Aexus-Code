@@ -524,12 +524,6 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 			scope: ConfigurationScope.APPLICATION,
 			description: localize('adePersistentAntigravityHubDesc', "Run the local Antigravity hub as a detached background daemon so active Antigravity conversations, subagents, and timers survive Aexus Code hot updates and restarts without interruption."),
 		},
-		'aexus.ade.persistentWorkDaemon': {
-			type: 'boolean',
-			default: true,
-			scope: ConfigurationScope.APPLICATION,
-			description: localize('adePersistentWorkDaemonDesc', "Run the embedded Work (aexus-bot) daemon as a detached background process so active Work turns and schedules survive Aexus Code exits, upgrades, and restarts without interruption."),
-		},
 		'aexus.ade.persistentCodexDaemon': {
 			type: 'boolean',
 			default: true,

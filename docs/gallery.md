@@ -1,6 +1,6 @@
 # Aexus Code Visual Gallery
 
-Real 2× Retina (`2880×1800`) screenshots captured directly from the live **Aexus Code** desktop application across **`Build`** (Multi-Engine Coding Agent IDE) and **`Work`** (Decoupled Cloud Bots Workspace) in both Dark and Light themes.
+The screenshots below show the earlier **Build** and **Work** labels. The corresponding titlebar tabs are now **Code** and **Nexus**, alongside **Insight**.
 
 ## 1. `Build` Workspace — Multi-Engine IDE & Cross-Page Sessions (Dark)
 
@@ -18,12 +18,12 @@ Real 2× Retina (`2880×1800`) screenshots captured directly from the live **Aex
   <sub><strong>Agent-Driven Nested Topology:</strong> Arbitrary-depth team hierarchies (lead &rarr; coordinator &rarr; execution &amp; QA workers) managed cleanly by the <code>Build</code> Secretary CLI inside the left <code>Projects</code> sidebar without manual drag clutter.</sub>
 </p>
 
-## 3. `Work` Workspace — Decoupled Cloud Bots (`Dot` & `Grok Bot`)
+## 3. Nexus
 
 <p align="center">
-  <img src="screenshots/work-cloud-bots-dark.png" width="100%" alt="Aexus Code Work Mode — Decoupled Cloud Bots Workspace with Dot and Grok Bot" />
+  <img src="screenshots/work-nexus.png" width="100%" alt="Nexus conversations in Aexus Code" />
   <br/>
-  <sub><strong>Work Mode (Dark Modern):</strong> Isolated embedded Cloud Bots workspace with native <code>Dot</code> &amp; <code>Grok Bot</code> conversations, streaming replies, file/image uploads, and a <code>Work</code>-scoped Secretary completely separated from <code>Build</code> IDE internals.</sub>
+  <sub>Nexus displays the same agent conversations as the browser and the Nexus CLI.</sub>
 </p>
 
 ## 4. `Build` Workspace — Light Modern Theme

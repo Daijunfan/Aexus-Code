@@ -316,16 +316,9 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
         self.assertNotIn('--listen', cmds[0])
         self.assertNotIn('codex-proxy.cjs', cmds[0])
 
-    def test_work_status_treats_detached_session_leader_as_surviving(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            (home / 'web-runtime.json').write_text(json.dumps({'pid': os.getpid(), 'port': 41234}))
-            with mock.patch.dict(os.environ, {'AEXUS_BOT_HOME': str(home)}), \
-                 mock.patch.object(update, 'running_app_supports_detached_work', return_value=True), \
-                 mock.patch.object(update, 'is_detached_session_leader', return_value=True):
-                reasons, surviving = update.work_status()
-            self.assertEqual(reasons, [])
-            self.assertEqual(surviving, 1)
+    def test_standalone_work_does_not_participate_in_ide_update(self):
+        with mock.patch.object(update, 'running_app_supports_detached_quit', return_value=True):
+            self.assertEqual(update.window_blockers(set(), []), ([], 0, []))
 
     def test_recover_pages_from_snapshot_rebuilds_pages_and_order(self):
         calls = []
@@ -356,15 +349,6 @@ class UpdateInterruptedHandoffTests(unittest.TestCase):
             ('999', ('page', 'switch', 'Product-Private')),
             ('999', ('session', 'open', 'aexus-antigravity:/a1', 'main')),
         ])
-
-    def test_running_app_supports_detached_work_checks_main_impl_js(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app_dir = Path(tmp) / 'Aexus Code.app'
-            out_dir = app_dir / 'Contents/Resources/app/out'
-            out_dir.mkdir(parents=True)
-            (out_dir / 'mainImpl.js').write_bytes(b'const flag = "AEXUS_DISABLE_PERSISTENT_WORK_DAEMON";')
-            with mock.patch.object(update, 'TARGET', app_dir):
-                self.assertTrue(update.running_app_supports_detached_work())
 
     def test_classify_active_sessions_treats_detached_codex_as_surviving_but_keeps_host_bound_engines_blocked(self):
         active = [

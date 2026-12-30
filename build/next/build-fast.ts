@@ -8,7 +8,6 @@ import { createHash } from 'crypto';
 import * as esbuild from 'esbuild';
 import * as fs from 'fs';
 import * as path from 'path';
-import { stageAexusBot } from '../lib/aexusBot.ts';
 import { getGitCommitDate } from '../lib/date.ts';
 import { getPnpmCommand } from '../lib/pnpm.ts';
 import { applyIncrementalClientChanges,mapWithConcurrency,MAX_CONCURRENT_FILE_OPERATIONS } from './transpile.ts';
@@ -73,9 +72,6 @@ export async function runBuildFast(repoRoot: string, force: boolean, clientOnly 
 	const lock = await acquireLock(path.join(stateDir, 'lock'));
 
 	try {
-		if (!clientOnly) {
-			stageAexusBot(true);
-		}
 		const environment = readEnvironment();
 		const statePath = path.join(stateDir, 'state.json');
 		const saved = await readState(statePath);

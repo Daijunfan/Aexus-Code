@@ -17,7 +17,7 @@ import { isMacintosh, OperatingSystem } from '../../../../../base/common/platfor
 import { upcastPartial } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
 import { MenuItemAction, MenuRegistry, registerAction2 } from '../../../../../platform/actions/common/actions.js';
-import { IAexusBotDownloadEvent, IAexusBotStatus, IAexusBotWorkViewSync } from '../../../../../platform/aexusBot/common/aexusBot.js';
+import { IWorkDownloadEvent, IWorkViewSync } from '../../../../../platform/workView/common/workView.js';
 import { PermissionCategory } from '../../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewPermissionRequestEvent, IBrowserViewBounds, IBrowserViewKeyDownEvent, IBrowserViewLoadingEvent, IBrowserViewNavigationEvent } from '../../../../../platform/browserView/common/browserView.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
@@ -70,10 +70,9 @@ suite('Aexus Work view', () => {
 		});
 		const calls: string[] = [];
 		const channels: string[] = [];
-		const states: IAexusBotWorkViewSync[] = [];
+		const states: IWorkViewSync[] = [];
 		const bounds: IBrowserViewBounds[] = [];
-		const status = store.add(new Emitter<IAexusBotStatus>());
-		const downloads = store.add(new Emitter<IAexusBotDownloadEvent>());
+		const downloads = store.add(new Emitter<IWorkDownloadEvent>());
 		const themeRequests = store.add(new Emitter<'light' | 'dark'>());
 		const permissions = store.add(new Emitter<IBrowserViewPermissionRequestEvent>());
 		const external = store.add(new Emitter<string>());
@@ -110,19 +109,19 @@ suite('Aexus Work view', () => {
 			},
 		});
 		const ready = { state: 'ready', url: 'http://127.0.0.1:1234/' };
-		let locked = false;
+		let offline = false;
 		instantiation.stub(IMainProcessService, {
 			getChannel: channel => {
-				assert.ok(channel === 'aexusBot' || channel === EXPLORE_CHANNEL_NAME);
+				assert.ok(channel === 'aexusWork' || channel === EXPLORE_CHANNEL_NAME);
 				channels.push(channel);
 				return {
 					listen: <T>(event: string) => {
 						if (event === 'onDidRequestTheme') { return themeRequests.event as Event<T>; }
-						return (event === 'onDidDownload' ? downloads.event : status.event) as Event<T>;
+						return downloads.event as Event<T>;
 					},
 					call: async <T>(command: string, args: unknown[]) => {
 						if (command === 'syncWorkView' || command === 'syncExploreView') {
-							states.push(args[1] as IAexusBotWorkViewSync);
+							states.push(args[1] as IWorkViewSync);
 							return undefined as T;
 						}
 						calls.push([command, ...args].filter(Boolean).join(':'));
@@ -130,7 +129,8 @@ suite('Aexus Work view', () => {
 							assert.strictEqual(command, 'getURL');
 							return (ready.url + 'news') as T;
 						}
-						return (locked ? { state: 'lock-conflict' } : ready) as T;
+						if (offline) { throw new Error('Nexus is offline'); }
+						return (command === 'getWorkURL' || command === 'attachWorkView' ? new URL(ready.url).origin : undefined) as T;
 					},
 				};
 			},
@@ -138,7 +138,7 @@ suite('Aexus Work view', () => {
 		const service = store.add(instantiation.createInstance(WorkViewService));
 		instantiation.set(IWorkViewService, service);
 		const run = (command: string) => instantiation.invokeFunction(CommandsRegistry.getCommand('workbench.action.aexus.' + command)!.handler);
-		return { service, instantiation, second, focusPart, channels, calls, states, bounds, model, run, root, title, keys, navigation, loading, permissions, external, status, downloads, themeRequests, lock: (value: boolean) => locked = value };
+		return { service, instantiation, second, focusPart, channels, calls, states, bounds, model, run, root, title, keys, navigation, loading, permissions, external, downloads, themeRequests, setOffline: (value: boolean) => offline = value };
 	}
 
 	test('Build defers Work IPC until profile restore and reuses the authenticated view across switches', async () => {
@@ -151,7 +151,7 @@ suite('Aexus Work view', () => {
 		storage.store('aexus.workView.active', 'work', StorageScope.PROFILE, StorageTarget.USER);
 		service.restore();
 		await timeout(0);
-		assert.deepStrictEqual(calls, ['ensureStarted', 'about:blank', 'authenticateWorkView:work-1', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
+		assert.deepStrictEqual(calls, ['getWorkURL', 'about:blank', 'attachWorkView:work-1', 'http://127.0.0.1:1234/?embed=1&theme=dark']);
 		assert.strictEqual(AexusWorkViewContext.getValue(context), true);
 		assert.deepStrictEqual(bounds.at(-1), { windowId: mainWindow.vscodeWindowId, x: 0, y: 37, width: 540, height: 363, zoomFactor: getZoomFactor(mainWindow), cornerRadius: 0 });
 		assert.strictEqual(model.visible, true);
@@ -170,7 +170,7 @@ suite('Aexus Work view', () => {
 		run('switchToWork');
 		assert.deepStrictEqual(states.at(-1), { theme: 'light', visible: true, zoomFactor: getZoomFactor(mainWindow) });
 		service.dispose();
-		assert.deepStrictEqual(channels, ['aexusBot']);
+		assert.deepStrictEqual(channels, ['aexusWork']);
 		assert.deepStrictEqual(calls.slice(4), ['dispose']);
 	});
 
@@ -208,7 +208,7 @@ suite('Aexus Work view', () => {
 		run('switchToWork');
 		run('toggleBuildWork');
 		assert.deepStrictEqual(focusPart.args, [[Parts.EDITOR_PART, mainWindow], [Parts.EDITOR_PART, mainWindow]]);
-		assert.deepStrictEqual(channels, [EXPLORE_CHANNEL_NAME, 'aexusBot']);
+		assert.deepStrictEqual(channels, [EXPLORE_CHANNEL_NAME, 'aexusWork']);
 		assert.strictEqual(calls.filter(url => url.startsWith('http')).length, 2);
 	});
 
@@ -353,8 +353,8 @@ suite('Aexus Work view', () => {
 		assert.deepStrictEqual(update.secondCall.args, ['workbench.colorTheme', AEXUS_DEFAULT_DARK_THEME]);
 	});
 
-	test('narrow titlebar keeps all tabs and project navigation space, including on lock conflict and retry', async () => {
-		const { service, root, title, lock, model } = setup();
+	test('narrow titlebar keeps all tabs and project navigation space, including on connection failure and retry', async () => {
+		const { service, root, title, setOffline, model } = setup();
 		const bar = append(title, $('.titlebar-container.has-center'));
 		bar.style.cssText = 'width:320px; --editor-start:120px';
 		const navigation = append(append(bar, $('.titlebar-left')), $('.project-navigation-toolbar'));
@@ -363,17 +363,17 @@ suite('Aexus Work view', () => {
 		const [build, work, explore] = center.querySelectorAll<HTMLButtonElement>('[role=tab]');
 		assert.strictEqual(center.querySelector('[role=tablist]')?.getAttribute('aria-label'), 'Workspace View');
 		assert.strictEqual(build.getAttribute('aria-selected'), 'true');
-		assert.deepStrictEqual([build, work, explore].map(button => button.textContent), ['Build', 'Work', 'Explore']);
-		assert.ok(explore.offsetWidth >= 50 && explore.scrollWidth <= explore.clientWidth);
+		assert.deepStrictEqual([build, work, explore].map(button => button.textContent), ['Code', 'Nexus', 'Insight']);
+		assert.ok([build, work, explore].every(tab => tab.offsetWidth >= 50 && tab.scrollWidth <= tab.clientWidth));
 		const left = work.getBoundingClientRect().left;
-		lock(true);
+		setOffline(true);
 		work.click();
 		await timeout(0);
 		assert.strictEqual(work.getAttribute('aria-selected'), 'true');
 		assert.strictEqual(mainWindow.getComputedStyle(navigation).visibility, 'hidden');
 		assert.strictEqual(work.getBoundingClientRect().left, left);
-		assert.ok(root.querySelector('[role=status]')?.textContent?.includes('already running'));
-		lock(false);
+		assert.ok(root.querySelector('[role=status]')?.textContent?.includes('Nexus is offline'));
+		setOffline(false);
 		root.querySelector<HTMLButtonElement>('.aexus-work-status button')!.click();
 		await timeout(0);
 		assert.strictEqual(model.visible, true);
@@ -420,61 +420,61 @@ suite('Aexus Work view', () => {
 		}
 	});
 
-	test('coalesces rapid retries and ignores a late load after an unexpected stop', async () => {
+	test('coalesces rapid retries and ignores a late load after a navigation failure', async () => {
 		const creation = new DeferredPromise<void>();
 		const load = new DeferredPromise<void>();
-		const { service, calls, model, root, status, lock } = setup(creation.p);
+		const { service, calls, model, root, loading, setOffline } = setup(creation.p);
 		model.loadURL = async () => { calls.push('load'); await load.p; };
-		lock(true);
+		setOffline(true);
 		service.setActiveView('work');
 		await timeout(0);
 		const retry = root.querySelector<HTMLButtonElement>('.aexus-work-status button')!;
-		lock(false);
+		setOffline(false);
 		retry.click();
 		assert.ok(retry.disabled);
 		// Dispatch directly to exercise the host guard even when the button is disabled.
 		retry.dispatchEvent(new MouseEvent('click'));
 		await timeout(0);
-		assert.deepStrictEqual(calls, ['ensureStarted', 'ensureStarted', 'about:blank']);
+		assert.deepStrictEqual(calls, ['getWorkURL', 'getWorkURL', 'about:blank']);
 		await creation.complete();
 		await timeout(0);
-		status.fire({ state: 'stopped' });
+		loading.fire({ loading: false, error: { url: 'http://127.0.0.1:1234/', errorCode: -102, errorDescription: 'Nexus is unavailable.' } });
 		retry.dispatchEvent(new MouseEvent('click'));
 		await load.complete();
 		await timeout(0);
-		assert.deepStrictEqual(calls.slice(3), ['authenticateWorkView:work-1', 'load']);
+		assert.deepStrictEqual(calls.slice(3), ['attachWorkView:work-1', 'load']);
 		assert.strictEqual(model.visible, false);
-		assert.strictEqual(root.querySelector('[role=status]')?.textContent, 'Work is unavailable.');
+		assert.strictEqual(root.querySelector('[role=status]')?.textContent, 'Nexus is unavailable.');
 		assert.ok(!retry.disabled && !retry.hidden);
 		retry.click();
 		await timeout(0);
 		assert.strictEqual(model.visible, true);
-		assert.deepStrictEqual(calls.slice(5), ['ensureStarted', 'authenticateWorkView:work-1', 'load']);
+		assert.deepStrictEqual(calls.slice(5), ['getWorkURL', 'attachWorkView:work-1', 'load']);
 	});
 
-	test('disposes a late BrowserView when the daemon fails during creation', async () => {
+	test('disposes a late BrowserView when the host closes during creation', async () => {
 		const creation = new DeferredPromise<void>();
-		const { service, calls, status, root } = setup(creation.p);
+		const { service, calls, root } = setup(creation.p);
 		service.setActiveView('work');
 		await timeout(0);
-		status.fire({ state: 'error', error: 'Daemon exited' });
+		service.dispose();
 		await creation.complete();
 		await timeout(0);
-		assert.deepStrictEqual(calls, ['ensureStarted', 'about:blank', 'dispose']);
-		assert.strictEqual(root.querySelector('[role=status]')?.textContent, 'Daemon exited');
+		assert.deepStrictEqual(calls, ['getWorkURL', 'about:blank', 'dispose']);
+		assert.strictEqual(root.querySelector('.aexus-work-view'), null);
 	});
 
 	test('does not flash a failure on shutdown or after disposal', async () => {
-		const { service, instantiation, status, root } = setup();
+		const { service, instantiation, loading, root } = setup();
 		service.setActiveView('work');
 		await timeout(0);
 		const overlay = root.querySelector<HTMLElement>('.aexus-work-status')!;
 		assert.ok(overlay.hidden);
 		(instantiation.get(ILifecycleService) as TestLifecycleService).willShutdown = true;
-		status.fire({ state: 'stopped' });
+		loading.fire({ loading: false, error: { url: 'http://127.0.0.1:1234/', errorCode: -102, errorDescription: 'Nexus is unavailable.' } });
 		assert.ok(overlay.hidden);
 		service.dispose();
-		status.fire({ state: 'stopped' });
+		loading.fire({ loading: false, error: { url: 'http://127.0.0.1:1234/', errorCode: -102, errorDescription: 'Nexus is unavailable.' } });
 		assert.ok(overlay.hidden);
 	});
 
@@ -618,7 +618,7 @@ suite('Aexus Work view', () => {
 			activeContainer: root, mainContainer: root, activeContainerDimension: { width: 1440, height: 900 },
 		});
 		const picker = store.add(instantiation.get(IQuickInputService).createQuickPick());
-		picker.items = [{ label: 'Switch to Build' }];
+		picker.items = [{ label: 'Switch to Code' }];
 		for (const width of [1000, 500, 1000]) {
 			root.style.width = width + 'px';
 			picker.show();
@@ -651,12 +651,12 @@ suite('Aexus Work view', () => {
 		assert.deepStrictEqual(calls.slice(4), [origin + ':allow', origin + ':allow', origin + ':deny', 'https://example.org:deny', 'https://example.org/test']);
 	});
 
-	test('closing a window during startup never creates a view or stops the daemon', async () => {
+	test('closing a window during discovery never creates a view', async () => {
 		const { service, calls, root } = setup();
 		service.setActiveView('work');
 		service.dispose();
 		await timeout(0);
-		assert.deepStrictEqual(calls, ['ensureStarted']);
+		assert.deepStrictEqual(calls, ['getWorkURL']);
 		assert.strictEqual(root.querySelector('.aexus-work-view'), null);
 	});
 
