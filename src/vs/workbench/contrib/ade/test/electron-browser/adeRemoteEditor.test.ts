@@ -12,7 +12,7 @@ import { IBrowserViewTitleChangeEvent } from '../../../../../platform/browserVie
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
-import { IEditorService, SIDE_GROUP } from '../../../../services/editor/common/editorService.js';
+import { IEditorService } from '../../../../services/editor/common/editorService.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
@@ -362,7 +362,8 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		titleEmitter.fire({ title: 'Stale Browser Title — proj — Aexus Code' });
 		assert.strictEqual(input.getName(), 'My Custom Name');
 
-		// _aexus.openRemoteFileInHost pins active session editor and opens file in SIDE_GROUP (or existing non-session group).
+		// _aexus.openRemoteFileInHost pins active session editor and opens file as a full-width tab in activeGroup
+		// (or reuses an existing visible non-session split group on the current page).
 		const openedCalls: Array<{ group: unknown; pinned?: boolean }> = [];
 		let pinnedSession = false;
 		const sessionGroup = {
@@ -392,7 +393,7 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		const openCmd = CommandsRegistry.getCommand('_aexus.openRemoteFileInHost')!;
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
 		assert.strictEqual(pinnedSession, true);
-		assert.deepStrictEqual(openedCalls[0], { group: SIDE_GROUP, pinned: true });
+		assert.deepStrictEqual(openedCalls[0], { group: sessionGroup, pinned: true });
 
 		// A pageHidden code group from another Page must be ignored (never teleport across pages).
 		const hiddenOtherPageGroup = {
@@ -403,9 +404,9 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		} as unknown as IEditorGroup;
 		allGroups = [sessionGroup, hiddenOtherPageGroup];
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
-		assert.deepStrictEqual(openedCalls[1], { group: SIDE_GROUP, pinned: true });
+		assert.deepStrictEqual(openedCalls[1], { group: sessionGroup, pinned: true });
 
-		// When a visible non-session code group already exists on the page, reuse it instead of creating a third split.
+		// When a visible non-session code group already exists on the page, reuse it.
 		allGroups = [sessionGroup, hiddenOtherPageGroup, codeGroup];
 		await inst.invokeFunction(accessor => openCmd.handler(accessor, URI.parse('aexus-ssh://bupt208/home/djf/proj/README.md')));
 		assert.deepStrictEqual(openedCalls[2], { group: codeGroup, pinned: true });

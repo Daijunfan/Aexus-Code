@@ -31,7 +31,7 @@ import { ActiveEditorContext } from '../../../common/contextkeys.js';
 import { EditorExtensions, IEditorFactoryRegistry, IEditorOpenContext, IEditorSerializer } from '../../../common/editor.js';
 import { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
-import { IEditorService, SIDE_GROUP, SIDE_GROUP_TYPE } from '../../../services/editor/common/editorService.js';
+import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE } from '../browser/adeNativeSessionBinder.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
@@ -1268,7 +1268,7 @@ function isRemoteHostSessionEditor(editor: EditorInput | null | undefined): bool
 	return false;
 }
 
-function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI): IEditorGroup | SIDE_GROUP_TYPE | undefined {
+function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI): IEditorGroup | undefined {
 	const groups = accessor.get(IEditorGroupsService);
 	const rawActiveGroup = groups.activeGroup;
 	const activeGroup = isGroupOnCurrentPage(rawActiveGroup)
@@ -1280,9 +1280,9 @@ function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI):
 		try {
 			activeGroup.pinEditor(activeEditor!);
 		} catch { /* ignore */ }
-		// If another visible non-session editor group already exists on the current page, reuse it
-		// (preferring one that already has the clicked resource open); otherwise open beside the
-		// session (SIDE_GROUP) inside the active page so the clicked file never covers the conversation.
+		// If the user already has another visible non-session split group on the current page, reuse it
+		// (preferring one that already has the clicked resource open); otherwise open as a full-width
+		// new pinned tab right next to the pinned session tab in the same group (avoiding skinny splits).
 		const visibleCodeGroups = groups.groups.filter(g =>
 			g !== activeGroup
 			&& isGroupOnCurrentPage(g)
@@ -1292,7 +1292,7 @@ function resolveRemoteHostFileGroup(accessor: ServicesAccessor, resource?: URI):
 		const matchingCodeGroup = targetKey
 			? visibleCodeGroups.find(g => g.editors.some(e => e.resource?.toString() === targetKey))
 			: undefined;
-		return matchingCodeGroup ?? visibleCodeGroups[0] ?? SIDE_GROUP;
+		return matchingCodeGroup ?? visibleCodeGroups[0] ?? activeGroup;
 	}
 	return activeGroup && activeGroup !== rawActiveGroup ? activeGroup : undefined;
 }
