@@ -66,7 +66,7 @@ import { getProjectIcon, projectIconActions, projectIconKey, renderProjectIcon }
 import { agentEnginePick, agentPickerIcon } from '../../ade/browser/adeSessionPick.js';
 import { AdeExtensionWebviewEditorInput } from '../../ade/browser/adeSessionEditor.js';
 import { nativeSessionResource } from '../../ade/browser/adeNativeEditor.js';
-import { IAdeEngine, IAdeEngineProbeResult, IAdeSessionsService, isGenericSessionTitle, openAgentSessionInEditor, sessionDeletionTarget } from '../../ade/browser/adeSessionsService.js';
+import { IAdeEngine, IAdeEngineProbeResult, IAdeSessionsService, isGenericSessionTitle, openAgentSessionInEditor, sanitizeSessionTitle, sessionDeletionTarget } from '../../ade/browser/adeSessionsService.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService } from '../../chat/common/chatService/chatService.js';
 import { ExtensionState, IExtension, IExtensionsWorkbenchService } from '../../extensions/common/extensions.js';
@@ -109,7 +109,7 @@ export function parseCustomSessionTitles(
 		const entries = Object.entries(parsed as Record<string, unknown>).slice(-Math.max(1, maxEntries));
 		for (const [key, value] of entries) {
 			if (key && typeof value === 'string') {
-				const trimmed = value.trim();
+				const trimmed = sanitizeSessionTitle(value);
 				if (trimmed) {
 					result.set(key, trimmed);
 				}
@@ -128,7 +128,7 @@ export function serializeCustomSessionTitles(
 	const out: Record<string, string> = {};
 	const entries = Array.from(titles.entries()).slice(-Math.max(1, maxEntries));
 	for (const [key, value] of entries) {
-		const trimmed = value.trim();
+		const trimmed = sanitizeSessionTitle(value);
 		if (key && trimmed) {
 			out[key] = trimmed;
 		}
@@ -142,7 +142,7 @@ export function setCustomSessionTitle(
 	nextTitle: string,
 	maxEntries = MAX_CUSTOM_SESSION_TITLES,
 ): string | undefined {
-	const trimmed = nextTitle.trim();
+	const trimmed = sanitizeSessionTitle(nextTitle);
 	if (!sessionResourceKey || !trimmed) {
 		return undefined;
 	}
@@ -836,6 +836,7 @@ export class IdeSessionsViewPane extends ViewPane {
 	private lastRenderedFilterFolderKey: string | undefined;
 	private readonly prefetchedSessionAt = new Map<string, number>();
 	private readonly hoverPrefetchDelayer = this._register(new Delayer<void>(120));
+	private readonly swrCacheSaveScheduler = this._register(new RunOnceScheduler(() => this.saveProjectSwrCacheToStorage(), 250));
 	private activeProjectOverride: URI | undefined;
 	private lastScannedProjectKey: string | undefined;
 	private discoveredEngines: readonly IAdeEngine[] = [];
@@ -902,19 +903,10 @@ export class IdeSessionsViewPane extends ViewPane {
 		if (this.sessionsService?.onDidChangeSessions) {
 			this._register(Event.debounce(this.sessionsService.onDidChangeSessions, () => undefined, 50)(() => this.refreshSessionCatalog()));
 		}
-		if (this.sessionsService?.onDidChangeSessionTitle) {
-			this._register(this.sessionsService.onDidChangeSessionTitle(resource => {
-				const title = this.sessionsService?.getSessionTitle?.(resource);
-				if (title) {
-					this.acceptSessionTitle(resource, title);
-				} else {
-					if (this.customSessionTitles.delete(resource.toString())) {
-						this.saveCustomSessionTitlesToStorage();
-					}
-					this.lastRenderedListSignature = undefined;
-					this.renderSessionList(this.sessionList?.scrollTop);
-				}
-			}));
+		if (this.sessionsService?.onDidChangeSessionTitles) {
+			this._register(this.sessionsService.onDidChangeSessionTitles(resources => this.applySessionTitleBatch(resources)));
+		} else if (this.sessionsService?.onDidChangeSessionTitle) {
+			this._register(this.sessionsService.onDidChangeSessionTitle(resource => this.applySessionTitleBatch([resource])));
 		}
 		if (this.sessionsService?.onDidRenameSession) {
 			this._register(this.sessionsService.onDidRenameSession(({ resource, label }) => this.acceptSessionTitle(resource, label)));
@@ -933,7 +925,10 @@ export class IdeSessionsViewPane extends ViewPane {
 			}));
 		}
 		if (this.storageService) {
-			this._register(this.storageService.onWillSaveState(() => this.saveCurrentSessionCache()));
+			this._register(this.storageService.onWillSaveState(() => {
+				this.swrCacheSaveScheduler.cancel();
+				this.saveCurrentSessionCache();
+			}));
 		}
 
 		if (this.cloudHostService) {
@@ -1168,7 +1163,45 @@ export class IdeSessionsViewPane extends ViewPane {
 
 	private loadCustomSessionTitlesFromStorage(): void {
 		const raw = this.storageService?.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE);
-		this.customSessionTitles = parseCustomSessionTitles(raw, MAX_CUSTOM_SESSION_TITLES);
+		if (!raw) {
+			this.customSessionTitles = new Map();
+			return;
+		}
+		const result = new Map<string, string>();
+		let needsCompact = false;
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+				needsCompact = true;
+			} else {
+				const allEntries = Object.entries(parsed as Record<string, unknown>);
+				if (allEntries.length > MAX_CUSTOM_SESSION_TITLES) {
+					needsCompact = true;
+				}
+				const entries = allEntries.slice(-MAX_CUSTOM_SESSION_TITLES);
+				for (const [key, value] of entries) {
+					if (key && typeof value === 'string') {
+						const sanitized = sanitizeSessionTitle(value);
+						if (sanitized) {
+							if (sanitized !== value) {
+								needsCompact = true;
+							}
+							result.set(key, sanitized);
+						} else {
+							needsCompact = true;
+						}
+					} else {
+						needsCompact = true;
+					}
+				}
+			}
+		} catch {
+			needsCompact = true;
+		}
+		this.customSessionTitles = result;
+		if (needsCompact) {
+			this.saveCustomSessionTitlesToStorage();
+		}
 	}
 
 	private saveCustomSessionTitlesToStorage(): void {
@@ -1215,6 +1248,109 @@ export class IdeSessionsViewPane extends ViewPane {
 		}
 	}
 
+	private applySessionTitleBatch(resources: readonly URI[]): void {
+		if (!resources.length) {
+			return;
+		}
+		const updates = new Map<string, { readonly title: string | undefined; readonly isCustom: boolean }>();
+		for (const resource of resources) {
+			const key = resource.toString();
+			const rawTitle = this.sessionsService?.getSessionTitle?.(resource);
+			const title = rawTitle ? sanitizeSessionTitle(rawTitle) : undefined;
+			const isCustom = Boolean(title && this.sessionsService?.isCustomSessionTitle?.(resource) === true);
+			updates.set(key, { title, isCustom });
+		}
+		if (updates.size === 0) {
+			return;
+		}
+
+		let customTitlesMutated = false;
+		for (const [key, update] of updates.entries()) {
+			if (update.title && update.isCustom) {
+				if (this.customSessionTitles.get(key) !== update.title) {
+					if (setCustomSessionTitle(this.customSessionTitles, key, update.title, MAX_CUSTOM_SESSION_TITLES)) {
+						customTitlesMutated = true;
+					}
+				}
+			} else if (!update.title) {
+				if (this.customSessionTitles.delete(key)) {
+					customTitlesMutated = true;
+				}
+			}
+		}
+
+		const applyBatchToList = (list: readonly IIdeNativeSessionItem[]): { readonly next: IIdeNativeSessionItem[]; readonly changed: boolean } => {
+			let changed = false;
+			const next = list.map(item => {
+				const key = item.resource.toString();
+				const update = updates.get(key);
+				if (!update?.title) {
+					return item;
+				}
+				if (update.isCustom) {
+					if (item.label !== update.title || !item.customLabel) {
+						changed = true;
+						return { ...item, label: update.title, customLabel: true };
+					}
+					return item;
+				}
+				if (item.label !== update.title) {
+					changed = true;
+					return { ...item, label: update.title };
+				}
+				return item;
+			});
+			return { next, changed };
+		};
+
+		let sessionsMutated = false;
+		let cacheMutated = false;
+
+		if (this.allSessions.length > 0) {
+			const updatedAll = applyBatchToList(this.allSessions);
+			if (updatedAll.changed) {
+				this.allSessions = updatedAll.next;
+				sessionsMutated = true;
+				cacheMutated = true;
+			}
+		}
+		for (const [projectKey, list] of this.addedSessionsByProject.entries()) {
+			const updatedAdded = applyBatchToList(list);
+			if (updatedAdded.changed) {
+				this.addedSessionsByProject.set(projectKey, updatedAdded.next);
+				cacheMutated = true;
+			}
+		}
+		for (const [projectKey, cached] of this.projectSwrCache.entries()) {
+			const updatedCached = applyBatchToList(cached.sessions);
+			if (updatedCached.changed) {
+				this.projectSwrCache.set(projectKey, { ...cached, sessions: updatedCached.next });
+				cacheMutated = true;
+			}
+		}
+		for (const editor of this.editorService.editors) {
+			if (editor instanceof ChatEditorInput && editor.sessionResource) {
+				const update = updates.get(editor.sessionResource.toString());
+				if (update?.title) {
+					editor.setTitleOverride(update.title);
+				}
+			}
+		}
+
+		if (customTitlesMutated) {
+			this.saveCustomSessionTitlesToStorage();
+		}
+		if (cacheMutated) {
+			this.swrCacheSaveScheduler.schedule();
+		}
+		if (sessionsMutated || customTitlesMutated) {
+			this.lastRenderedListSignature = undefined;
+			if (this.listHostEl) {
+				this.renderSessionList(this.sessionList?.scrollTop);
+			}
+		}
+	}
+
 	private acceptSessionTitle(resource: URI, trimmed: string): void {
 		const sessionKey = resource.toString();
 		const saved = setCustomSessionTitle(this.customSessionTitles, sessionKey, trimmed, MAX_CUSTOM_SESSION_TITLES);
@@ -1249,15 +1385,21 @@ export class IdeSessionsViewPane extends ViewPane {
 		if (!raw) {
 			return;
 		}
+		let needsCompact = false;
 		try {
 			const parsed = JSON.parse(raw);
 			if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
 				return;
 			}
-			const entries = Object.entries(parsed as Record<string, IPersistedIdeProjectSwrEntry>).slice(-MAX_SWR_CACHED_PROJECTS);
+			const allEntries = Object.entries(parsed as Record<string, IPersistedIdeProjectSwrEntry>);
+			if (allEntries.length > MAX_SWR_CACHED_PROJECTS) {
+				needsCompact = true;
+			}
+			const entries = allEntries.slice(-MAX_SWR_CACHED_PROJECTS);
 			this.projectSwrCache.clear();
 			for (const [rawKey, entry] of entries) {
 				if (!rawKey || !entry || typeof entry !== 'object') {
+					needsCompact = true;
 					continue;
 				}
 				const normalizedKey = (() => {
@@ -1279,20 +1421,29 @@ export class IdeSessionsViewPane extends ViewPane {
 							...(e.remoteOs ? { remoteOs: e.remoteOs } : {}),
 						}))
 					: [];
+				if (Array.isArray(entry.sessions) && entry.sessions.length > MAX_SWR_CACHED_SESSIONS_PER_PROJECT) {
+					needsCompact = true;
+				}
 				const sessions: IIdeNativeSessionItem[] = Array.isArray(entry.sessions)
 					? entry.sessions
 						.slice(0, MAX_SWR_CACHED_SESSIONS_PER_PROJECT)
 						.filter((s): s is IPersistedIdeSessionEntry => Boolean(s && typeof s.resource === 'string' && typeof s.engineId === 'string'))
-						.map(s => ({
-							engineId: s.engineId,
-							engineName: s.engineName || s.engineId,
-							resource: URI.parse(s.resource),
-							projectUri: URI.parse(s.projectUri || normalizedKey),
-							label: s.label || s.engineId,
-							customLabel: s.customLabel,
-							updated: typeof s.updated === 'number' ? s.updated : 0,
-							...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
-						}))
+						.map(s => {
+							const sanitized = sanitizeSessionTitle(s.label);
+							if (s.label && sanitized !== s.label) {
+								needsCompact = true;
+							}
+							return {
+								engineId: s.engineId,
+								engineName: s.engineName || s.engineId,
+								resource: URI.parse(s.resource),
+								projectUri: URI.parse(s.projectUri || normalizedKey),
+								label: sanitized || s.engineId,
+								customLabel: s.customLabel,
+								updated: typeof s.updated === 'number' ? s.updated : 0,
+								...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),
+							};
+						})
 					: [];
 				const updatedAt = typeof entry.updatedAt === 'number' ? entry.updatedAt : 0;
 				this.projectSwrCache.set(normalizedKey, { engines, sessions, updatedAt });
@@ -1309,6 +1460,9 @@ export class IdeSessionsViewPane extends ViewPane {
 			}
 		} catch {
 			// Ignore malformed SWR cache data
+		}
+		if (needsCompact) {
+			this.saveProjectSwrCacheToStorage();
 		}
 	}
 
@@ -1348,7 +1502,7 @@ export class IdeSessionsViewPane extends ViewPane {
 					engineName: s.engineName,
 					resource: s.resource.toString(),
 					projectUri: s.projectUri.toString(),
-					label: s.label,
+					label: sanitizeSessionTitle(s.label) || s.engineId,
 					customLabel: s.customLabel,
 					updated: s.updated,
 					...(s.remoteHost ? { remoteHost: s.remoteHost } : {}),

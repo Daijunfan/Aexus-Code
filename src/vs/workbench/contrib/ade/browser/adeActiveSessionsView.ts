@@ -71,7 +71,7 @@ import {
 import { AdeProjectContextUsageTracker, onDidUpdateAdeSessionUsage } from './adeContextUsageTracker.js';
 import { agentEnginePick, agentPickerIcon, formatCompactRelativeTime } from './adeSessionPick.js';
 import { nativeSessionResource } from './adeNativeEditor.js';
-import { IAdeEngine, IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor, sessionDeletionTarget } from './adeSessionsService.js';
+import { IAdeEngine, IAdeEngineSession, IAdeSessionsService, openAgentSessionInEditor, sanitizeSessionTitle, sessionDeletionTarget } from './adeSessionsService.js';
 
 const LOCAL_HOST_ID = 'local';
 const STORAGE_KEY_MONITORED_HOSTS = 'aexus.ade.activeSessions.monitoredHosts.v2';
@@ -89,6 +89,7 @@ const LIVE_POLL_IDLE_MS = 10_000;
 const LOCAL_SCAN_MIN_INTERVAL_MS = 20_000;
 const REMOTE_SCAN_MIN_INTERVAL_MS = 60_000;
 const MAX_CACHED_SESSIONS = 240;
+const MAX_CUSTOM_TITLES = 500;
 const MAX_SESSIONS_PER_ENGINE = 60;
 const SESSION_ROW_HEIGHT = 46;
 const DEFAULT_MONITORED_HOSTS_CONFIG_KEY = 'aexus.ade.defaultMonitoredHosts';
@@ -561,6 +562,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private pinnedKeys = new Set<string>();
 	private customTitles = new Map<string, string>();
+	private readonly customTitlesSaveScheduler = this._register(new RunOnceScheduler(() => this.persistCustomTitles(), 250));
 	private activeFilter: SessionFilter = 'all';
 	private manualOrder: string[] = [];
 	private visibleKeys: string[] = [];
@@ -643,6 +645,14 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			}));
 		}
 		this.loadPersistedState();
+		if (this.storageService) {
+			this._register(this.storageService.onWillSaveState(() => {
+				if (this.customTitlesSaveScheduler.isScheduled()) {
+					this.customTitlesSaveScheduler.cancel();
+					this.persistCustomTitles();
+				}
+			}));
+		}
 
 		this.rebuildScheduler = this._register(new RunOnceScheduler(() => {
 			this.rebuildAndRender(true);
@@ -681,25 +691,40 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (this.adeSessions.onDidDeleteSession) {
 				this._register(this.adeSessions.onDidDeleteSession(resource => this.forgetSession(resource)));
 			}
-			if (this.adeSessions.onDidChangeSessionTitle) {
-				this._register(this.adeSessions.onDidChangeSessionTitle(resource => {
+			const handleTitleBatch = (resources: readonly URI[]) => {
+				if (!resources.length) {
+					return;
+				}
+				let customMutated = false;
+				for (const resource of resources) {
 					const key = resource.toString();
-					const updated = this.adeSessions?.getSessionTitle?.(resource);
-					if (updated) {
-						if (this.customTitles.get(key) !== updated) {
-							this.customTitles.set(key, updated);
-							this.persistCustomTitles();
+					const updatedRaw = this.adeSessions?.getSessionTitle?.(resource);
+					const updated = updatedRaw ? sanitizeSessionTitle(updatedRaw) : undefined;
+					const isCustom = Boolean(updated && this.adeSessions?.isCustomSessionTitle?.(resource) === true);
+					if (isCustom && updated) {
+						if (this.setBoundedCustomTitle(key, updated)) {
+							customMutated = true;
 						}
-					} else if (this.customTitles.delete(key)) {
-						this.persistCustomTitles();
+					} else if (!updated && this.customTitles.delete(key)) {
+						customMutated = true;
 					}
-					this.scheduleRebuild();
-				}));
+				}
+				if (customMutated) {
+					this.customTitlesSaveScheduler.schedule();
+				}
+				this.scheduleRebuild();
+			};
+			if (this.adeSessions.onDidChangeSessionTitles) {
+				this._register(this.adeSessions.onDidChangeSessionTitles(handleTitleBatch));
+			} else if (this.adeSessions.onDidChangeSessionTitle) {
+				this._register(this.adeSessions.onDidChangeSessionTitle(resource => handleTitleBatch([resource])));
 			}
 			if (this.adeSessions.onDidRenameSession) {
 				this._register(this.adeSessions.onDidRenameSession(({ resource, label }) => {
-					this.customTitles.set(resource.toString(), label);
-					this.persistCustomTitles();
+					if (this.setBoundedCustomTitle(resource.toString(), label)) {
+						this.customTitlesSaveScheduler.cancel();
+						this.persistCustomTitles();
+					}
 					this.scheduleRebuild();
 				}));
 			}
@@ -781,34 +806,64 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				}
 			}
 		} catch { /* ignore */ }
+		let compactCustomTitles = false;
 		try {
 			const rawTitles = this.storageService.get(STORAGE_KEY_CUSTOM_TITLES, StorageScope.PROFILE);
 			if (rawTitles) {
 				const parsed = JSON.parse(rawTitles);
 				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-					for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-						if (k && typeof v === 'string' && v.trim()) {
-							this.customTitles.set(k, v.trim());
+					const allEntries = Object.entries(parsed as Record<string, unknown>);
+					if (allEntries.length > MAX_CUSTOM_TITLES) {
+						compactCustomTitles = true;
+					}
+					const kept = allEntries.slice(-MAX_CUSTOM_TITLES);
+					for (const [k, v] of kept) {
+						if (k && typeof v === 'string') {
+							const sanitized = sanitizeSessionTitle(v);
+							if (sanitized) {
+								if (sanitized !== v) {
+									compactCustomTitles = true;
+								}
+								this.customTitles.set(k, sanitized);
+							} else {
+								compactCustomTitles = true;
+							}
+						} else {
+							compactCustomTitles = true;
 						}
 					}
+				} else {
+					compactCustomTitles = true;
 				}
 			}
 		} catch { /* ignore */ }
+		if (compactCustomTitles) {
+			this.persistCustomTitles();
+		}
+		let compactSwrCache = false;
 		try {
 			const rawCache = this.storageService.get(STORAGE_KEY_SWR_CACHE, StorageScope.PROFILE);
 			if (rawCache) {
 				const parsed = JSON.parse(rawCache);
 				if (Array.isArray(parsed)) {
-					for (const item of parsed as IPersistedSessionSnapshot[]) {
+					if (parsed.length > MAX_CACHED_SESSIONS) {
+						compactSwrCache = true;
+					}
+					for (const item of (parsed as IPersistedSessionSnapshot[]).slice(0, MAX_CACHED_SESSIONS)) {
 						if (!item || typeof item.resource !== 'string' || typeof item.engineId !== 'string') {
+							compactSwrCache = true;
 							continue;
 						}
 						try {
+							const sanitizedLabel = sanitizeSessionTitle(item.label);
+							if (item.label && sanitizedLabel !== item.label) {
+								compactSwrCache = true;
+							}
 							const session: IAdeEngineSession = {
 								engineId: item.engineId,
 								resource: URI.parse(item.resource),
 								projectUri: URI.parse(item.projectUri),
-								label: item.label || item.engineId,
+								label: sanitizedLabel || item.engineId,
 								updated: typeof item.updated === 'number' ? item.updated : 0,
 							};
 							if (item.hostId === LOCAL_HOST_ID) {
@@ -823,6 +878,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				}
 			}
 		} catch { /* ignore */ }
+		if (compactSwrCache) {
+			this.persistSwrCache();
+		}
 	}
 
 	private persistMonitoredHosts(): void {
@@ -840,10 +898,31 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.storageService?.store(STORAGE_KEY_PINNED, JSON.stringify([...this.pinnedKeys]), StorageScope.PROFILE, StorageTarget.USER);
 	}
 
+	private setBoundedCustomTitle(key: string, rawTitle: string): boolean {
+		const sanitized = sanitizeSessionTitle(rawTitle);
+		if (!key || !sanitized || this.customTitles.get(key) === sanitized) {
+			return false;
+		}
+		this.customTitles.delete(key);
+		this.customTitles.set(key, sanitized);
+		while (this.customTitles.size > MAX_CUSTOM_TITLES) {
+			const oldest = this.customTitles.keys().next().value;
+			if (oldest === undefined) {
+				break;
+			}
+			this.customTitles.delete(oldest);
+		}
+		return true;
+	}
+
 	private persistCustomTitles(): void {
 		const out: Record<string, string> = {};
-		for (const [k, v] of this.customTitles.entries()) {
-			out[k] = v;
+		const entries = Array.from(this.customTitles.entries()).slice(-MAX_CUSTOM_TITLES);
+		for (const [k, v] of entries) {
+			const sanitized = sanitizeSessionTitle(v);
+			if (k && sanitized) {
+				out[k] = sanitized;
+			}
 		}
 		this.storageService?.store(STORAGE_KEY_CUSTOM_TITLES, JSON.stringify(out), StorageScope.PROFILE, StorageTarget.USER);
 	}
@@ -860,7 +939,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 					resource: s.resource.toString(),
 					projectUri: s.projectUri.toString(),
 					hostId,
-					label: s.label,
+					label: sanitizeSessionTitle(s.label) || s.engineId,
 					updated: s.updated ?? 0,
 				});
 			}

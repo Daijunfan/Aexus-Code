@@ -31,7 +31,7 @@ import {
 	isNativeWebviewStreaming,
 } from '../../browser/adeNativeSessionBinder.js';
 import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
-import { AdeSessionsService, IAdeSessionsService, isGenericSessionTitle } from '../../browser/adeSessionsService.js';
+import { AdeSessionsService, IAdeSessionsService, isGenericSessionTitle, MAX_SESSION_TITLE_LENGTH } from '../../browser/adeSessionsService.js';
 
 function createMockOverlayWebview(store: ReturnType<typeof ensureNoDisposablesAreLeakedInTestSuite>, initialState?: string) {
 	const onMessage = store.add(new Emitter<WebviewMessageReceivedEvent>());
@@ -812,5 +812,71 @@ suite('AdeNativeSessionBinder & Webview titleOverride', () => {
 		mockWv2.webview.setHtml(poisonedHtml);
 		await new Promise(resolve => setTimeout(resolve, 10));
 		assert.strictEqual(reopenedCalls.length, 1, '15s cooldown must prevent rapid retry loops');
+	});
+
+	test('AdeSessionsService batches 1000-session title ingestion into one onDidChangeSessionTitles event, truncates 35KB titles, and tracks isCustomSessionTitle', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const projectUri = URI.file('/workspace/perf-test');
+		const hugePrompt = 'Prompt line 1\n\n' + 'x'.repeat(35_080);
+		const sessions = Array.from({ length: 1000 }, (_, i) => ({
+			engineId: 'aexus-codex',
+			resource: URI.parse(`aexus-codex:/sess-${i}`),
+			projectUri,
+			label: i === 0 ? hugePrompt : (i === 1 ? 'My Explicit Custom Title' : `Catalog Session ${i}`),
+			customLabel: i === 1 ? true : undefined,
+			updated: 1000 + i,
+		}));
+
+		let renameShouldSucceed = true;
+		inst.stub(ICommandService, {
+			executeCommand: async <T>(cmd: string): Promise<T | undefined> => {
+				if (cmd === 'aexus.agentEngines.catalog') {
+					return sessions as unknown as T;
+				}
+				if (cmd === 'aexus.agentEngines.rename') {
+					return renameShouldSucceed as unknown as T;
+				}
+				return undefined;
+			},
+		} as unknown as ICommandService);
+		inst.stub(IChatSessionsService, {
+			onDidChangeSessionItems: Event.None,
+			onDidChangeItemsProviders: Event.None,
+		} as unknown as IChatSessionsService);
+
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		const batchEvents: Array<readonly URI[]> = [];
+		store.add(service.onDidChangeSessionTitles(batch => batchEvents.push(batch)));
+
+		const rows = await service.catalog();
+		assert.strictEqual(rows.length, 1000);
+		assert.strictEqual(batchEvents.length, 1, '1,000 ingested sessions must fire onDidChangeSessionTitles exactly ONCE');
+		assert.strictEqual(batchEvents[0].length, 1000);
+
+		const truncatedTitle = service.getSessionTitle(sessions[0].resource);
+		assert.ok(truncatedTitle, 'Truncated title must be stored');
+		assert.ok(truncatedTitle.length <= MAX_SESSION_TITLE_LENGTH, `Expected <= ${MAX_SESSION_TITLE_LENGTH} chars, got ${truncatedTitle.length}`);
+		assert.strictEqual(truncatedTitle.includes('\n'), false, 'Sanitized title must be single-line');
+		assert.strictEqual(truncatedTitle.endsWith('…'), true);
+		assert.strictEqual(rows[999].label.length <= MAX_SESSION_TITLE_LENGTH, true);
+
+		assert.strictEqual(service.isCustomSessionTitle(sessions[0].resource), false, 'Non-custom catalog session must NOT be marked custom');
+		assert.strictEqual(service.isCustomSessionTitle(sessions[1].resource), true, 'Explicit customLabel catalog session must be marked custom');
+		assert.strictEqual(service.isCustomSessionTitle(sessions[2].resource), false);
+
+		// Failed optimistic rename: isCustomSessionTitle stays false while pending and after rollback.
+		renameShouldSucceed = false;
+		const failedRename = service.rename({ engineId: 'aexus-codex', resource: sessions[2].resource }, 'Will Fail Rename');
+		assert.strictEqual(service.getSessionTitle(sessions[2].resource), 'Will Fail Rename', 'Optimistic rename is shown while pending');
+		assert.strictEqual(service.isCustomSessionTitle(sessions[2].resource), false, 'Unconfirmed pending rename must NOT be marked custom');
+		await assert.rejects(failedRename);
+		assert.strictEqual(service.getSessionTitle(sessions[2].resource), 'Catalog Session 2', 'Failed rename rolls back cleanly');
+		assert.strictEqual(service.isCustomSessionTitle(sessions[2].resource), false);
+
+		// Confirmed rename marks isCustomSessionTitle === true.
+		renameShouldSucceed = true;
+		await service.rename({ engineId: 'aexus-codex', resource: sessions[2].resource }, 'User Renamed\n  Title');
+		assert.strictEqual(service.getSessionTitle(sessions[2].resource), 'User Renamed Title');
+		assert.strictEqual(service.isCustomSessionTitle(sessions[2].resource), true);
 	});
 });

@@ -6,7 +6,7 @@
 import assert from 'assert';
 import sinon from 'sinon';
 import { $, append } from '../../../../../base/browser/dom.js';
-import { Event } from '../../../../../base/common/event.js';
+import { Emitter, Event } from '../../../../../base/common/event.js';
 import { URI } from '../../../../../base/common/uri.js';
 import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
@@ -27,7 +27,7 @@ import { IProjectNavigationService, ProjectNavigationService } from '../../../fi
 import { IdeSessionsViewPane } from '../../../workbenchMode/browser/ideSessionsView.js';
 import { AdeActiveSessionsViewPane } from '../../browser/adeActiveSessionsView.js';
 import '../../browser/adeControl.js';
-import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
+import { IAdeSessionsService, MAX_SESSION_TITLE_LENGTH } from '../../browser/adeSessionsService.js';
 import { ADE_ACTIVE_SESSIONS_VIEW_ID, IAdeProjectsService } from '../../common/ade.js';
 
 suite('ADE global sessions', () => {
@@ -347,5 +347,72 @@ suite('ADE global sessions', () => {
 		assert.strictEqual(chatEntry.projectUri.scheme, 'aexus-ssh');
 		assert.strictEqual(chatEntry.hostId, 'bupt208');
 		assert.strictEqual(chatEntry.projectName, 'Demons');
+	});
+
+	test('auto-compacts bloated customTitles on load and never persists non-custom catalog title batches', () => {
+		const inst = workbenchInstantiationService({ contextService: () => new TestContextService(testWorkspace(URI.file('/qa/Perf'))) }, store);
+		const storage = inst.get(IStorageService);
+		const STORAGE_KEY = 'aexus.ade.activeSessions.customTitles.v1';
+
+		const bloated: Record<string, string> = {};
+		for (let i = 0; i < 1200; i++) {
+			bloated[`aexus-codex:/old-${i}`] = i === 1199 ? 'Oversized\n' + 'z'.repeat(35_000) : `Old Title ${i}`;
+		}
+		storage.store(STORAGE_KEY, JSON.stringify(bloated), StorageScope.PROFILE, StorageTarget.USER);
+
+		const batchEmitter = store.add(new Emitter<readonly URI[]>());
+		const titles = new Map<string, string>();
+		const customKeys = new Set<string>();
+		inst.stub(IAdeSessionsService, {
+			getEngines: async () => [],
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			onDidChangeSessionTitles: batchEmitter.event,
+			getSessionTitle: (res: URI) => titles.get(res.toString()),
+			isCustomSessionTitle: (res: URI) => customKeys.has(res.toString()),
+			getIcon: () => undefined,
+			getEngineName: () => 'Codex',
+			catalog: async () => [],
+			fastLocalScan: async () => [],
+			getLiveStatus: async () => undefined,
+		});
+		inst.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None, listHosts: async () => [] });
+		inst.stub(IChatService, { getSession: () => undefined, getSessionTitle: () => undefined, onDidSubmitRequest: Event.None });
+		const container = new class extends mock<ViewContainer>() { override readonly id = 'ade-test-compact'; }();
+		inst.stub(IViewDescriptorService, {
+			getViewLocationById: () => ViewContainerLocation.AuxiliaryBar, onDidChangeLocation: Event.None,
+			getViewDescriptorById: () => null, getViewContainerByViewId: () => container, getDefaultContainerById: () => container,
+			getViewContainerModel: () => new class extends mock<IViewContainerModel>() {
+				override readonly title = 'ADE';
+				override readonly onDidChangeContainerInfo = Event.None;
+			}(),
+		});
+
+		store.add(inst.createInstance(AdeActiveSessionsViewPane, { id: ADE_ACTIVE_SESSIONS_VIEW_ID, title: 'Sessions' }));
+
+		const compactedRaw = storage.get(STORAGE_KEY, StorageScope.PROFILE);
+		assert.ok(compactedRaw, 'Compacted customTitles should be persisted on load');
+		const compacted = JSON.parse(compactedRaw) as Record<string, string>;
+		const keys = Object.keys(compacted);
+		assert.strictEqual(keys.length, 500, 'Loaded customTitles must be capped at 500 entries');
+		assert.ok(compacted['aexus-codex:/old-1199'].length <= MAX_SESSION_TITLE_LENGTH, 'Oversized stored title must be truncated to <= 240 chars');
+		assert.strictEqual(compacted['aexus-codex:/old-1199'].includes('\n'), false);
+
+		const storeSpy = sinon.spy(storage, 'store');
+		store.add({ dispose: () => storeSpy.restore() });
+
+		const catalogBatch: URI[] = [];
+		for (let i = 0; i < 1000; i++) {
+			const res = URI.parse(`aexus-codex:/catalog-${i}`);
+			titles.set(res.toString(), `Catalog Session ${i}`);
+			catalogBatch.push(res);
+		}
+		batchEmitter.fire(catalogBatch);
+
+		assert.strictEqual(storeSpy.callCount, 0, '1,000 non-custom catalog titles must trigger 0 storage.store calls');
+		const afterRaw = storage.get(STORAGE_KEY, StorageScope.PROFILE)!;
+		const after = JSON.parse(afterRaw) as Record<string, string>;
+		assert.strictEqual(after['aexus-codex:/catalog-0'], undefined, 'Non-custom catalog titles must never be persisted to customTitles');
+		assert.strictEqual(Object.keys(after).length, 500);
 	});
 });

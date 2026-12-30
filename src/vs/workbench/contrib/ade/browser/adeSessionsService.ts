@@ -67,6 +67,22 @@ const GENERIC_SESSION_TITLES = new Set([
 
 const FALLBACK_SESSION_TITLE_RE = /^[a-z0-9_-]+\s+session\s+[0-9a-f]{6,}$/i;
 
+export const MAX_SESSION_TITLE_LENGTH = 240;
+
+export function sanitizeSessionTitle(raw: string | undefined, maxLength = MAX_SESSION_TITLE_LENGTH): string {
+	if (!raw) {
+		return '';
+	}
+	const collapsed = raw.replace(/\s+/g, ' ').trim();
+	if (!collapsed) {
+		return '';
+	}
+	if (collapsed.length <= maxLength) {
+		return collapsed;
+	}
+	return `${collapsed.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
 export function isGenericSessionTitle(title: string | undefined): boolean {
 	const trimmed = title?.trim();
 	if (!trimmed) {
@@ -408,6 +424,7 @@ export interface IAdeSessionsService {
 	readonly onDidUpdateActivity?: Event<readonly IAdeEngineSession[]>;
 	readonly onDidDeleteSession?: Event<URI>;
 	getSessionTitle?(resource: URI): string | undefined;
+	isCustomSessionTitle?(resource: URI): boolean;
 	applyExternalTitleUpdate?(resource: URI, label: string, custom?: boolean): void;
 	notifySessionBound?(resource: URI): void;
 	refreshSessionTitle?(resource: URI): Promise<string | undefined>;
@@ -417,6 +434,7 @@ export interface IAdeSessionsService {
 	getCachedSessions?(): readonly IAdeEngineSession[];
 	setPassiveStreaming?(resource: URI, streaming: boolean): void;
 	readonly onDidChangeSessionTitle?: Event<URI>;
+	readonly onDidChangeSessionTitles?: Event<readonly URI[]>;
 	readonly onDidRenameSession?: Event<{ resource: URI; label: string }>;
 	catalog(): Promise<IAdeEngineSession[]>;
 	secretary(engineId: string, fresh?: boolean, resume?: string): Promise<IAdeEngineSession>;
@@ -472,6 +490,8 @@ export class AdeSessionsService implements IAdeSessionsService {
 	readonly onDidRenameSession = this.renamed.event;
 	private readonly titleChanged = new Emitter<URI>();
 	readonly onDidChangeSessionTitle = this.titleChanged.event;
+	private readonly titlesChanged = new Emitter<readonly URI[]>();
+	readonly onDidChangeSessionTitles = this.titlesChanged.event;
 	private readonly pendingTitles = new Map<string, { label: string }>();
 	private titleRevision = 0;
 	private readonly titles = new Map<string, string>();
@@ -511,6 +531,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		this.deleted.dispose();
 		this.renamed.dispose();
 		this.titleChanged.dispose();
+		this.titlesChanged.dispose();
 	}
 
 	constructor(
@@ -573,6 +594,11 @@ export class AdeSessionsService implements IAdeSessionsService {
 		return this.pendingTitles.get(key)?.label ?? this.titles.get(key);
 	}
 
+	isCustomSessionTitle(resource: URI): boolean {
+		const key = resource.toString();
+		return this.titleIsCustom.has(key) && !this.pendingTitles.has(key);
+	}
+
 	getSessionMeta(resource: URI): IAdeEngineSession | undefined {
 		return this.sessionMetaCache.get(resource.toString());
 	}
@@ -612,7 +638,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			engineId: session.engineId,
 			resource,
 			projectUri: URI.revive(session.projectUri),
-			label: session.label,
+			label: sanitizeSessionTitle(session.label),
 			...(session.nativeId ? { nativeId: session.nativeId } : {}),
 			...(session.provisional ? { provisional: true } : {}),
 			...(session.customLabel ? { customLabel: true } : {}),
@@ -628,7 +654,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	applyExternalTitleUpdate(resource: URI, label: string, custom = false): void {
-		const trimmed = label.trim();
+		const trimmed = sanitizeSessionTitle(label);
 		if (!trimmed) { return; }
 		const key = resource.toString();
 		if (this.pendingTitles.has(key)) { return; }
@@ -645,11 +671,13 @@ export class AdeSessionsService implements IAdeSessionsService {
 			this.titleIsCustom.add(key);
 		}
 		this.syncTitles();
+		this.titlesChanged.fire([resource]);
 		this.titleChanged.fire(resource);
 	}
 
 	notifySessionBound(resource: URI): void {
 		if (!this.disposed) {
+			this.titlesChanged.fire([resource]);
 			this.titleChanged.fire(resource);
 		}
 	}
@@ -669,7 +697,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 					return this.getSessionTitle(resource);
 				}
 				this.cacheSessionMeta(info);
-				const trimmed = info.label?.trim();
+				const trimmed = sanitizeSessionTitle(info.label);
 				if (trimmed) {
 					const prev = this.titles.get(key);
 					if (info.customLabel || !isGenericSessionTitle(trimmed) || !prev) {
@@ -693,7 +721,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const changed: URI[] = [];
 		for (const session of sessions) {
 			this.cacheSessionMeta(session);
-			const trimmed = session.label?.trim();
+			const trimmed = sanitizeSessionTitle(session.label);
 			if (!trimmed) { continue; }
 			const resource = URI.revive(session.resource);
 			const key = resource.toString();
@@ -721,6 +749,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		}
 		if (changed.length > 0) {
 			this.syncTitles();
+			this.titlesChanged.fire(changed);
 			for (const resource of changed) {
 				this.titleChanged.fire(resource);
 			}
@@ -864,7 +893,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		this.syncTitles();
 		return (rows ?? [])
 			.filter(s => this.isEngineEnabled(s.engineId))
-			.map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
+			.map(s => ({ ...s, label: sanitizeSessionTitle(s.label), resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }))
 			.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
 	}
 
@@ -1103,7 +1132,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const revision = this.titleRevision;
 		if (resolvedEngine.startsWith('aexus-')) {
 			const result = await this.commands.executeCommand<IAdeEngineSession[]>('aexus.agentEngines.sessions', resolvedEngine, projectUri);
-			const revived = (result ?? []).map(session => ({ ...session, resource: URI.revive(session.resource), parentResource: URI.revive(session.parentResource), projectUri: URI.revive(session.projectUri) }));
+			const revived = (result ?? []).map(session => ({ ...session, label: sanitizeSessionTitle(session.label), resource: URI.revive(session.resource), parentResource: URI.revive(session.parentResource), projectUri: URI.revive(session.projectUri) }));
 			this.ingestSessionTitles(revived, revision);
 			return revived;
 		}
@@ -1125,7 +1154,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const revision = this.titleRevision;
 		const live = await this.commands.executeCommand<IAdeLiveStatusResponse>('aexus.agentEngines.liveStatus').catch(() => undefined);
 		if (!live) { return undefined; }
-		const revive = (s: IAdeEngineSession) => ({ ...s, resource: URI.revive(s.resource), parentResource: URI.revive(s.parentResource), projectUri: URI.revive(s.projectUri) });
+		const revive = (s: IAdeEngineSession) => ({ ...s, label: sanitizeSessionTitle(s.label), resource: URI.revive(s.resource), parentResource: URI.revive(s.parentResource), projectUri: URI.revive(s.projectUri) });
 		const runningSessions = live.runningSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
 		const waitingSessions = live.waitingSessions?.filter(s => this.isEngineEnabled(s.engineId)).map(revive);
 		const allLive = [...(runningSessions ?? []), ...(waitingSessions ?? [])];
@@ -1148,6 +1177,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			.filter(session => this.isEngineEnabled(session.engineId))
 			.map(session => ({
 				...session,
+				label: sanitizeSessionTitle(session.label),
 				resource: URI.revive(session.resource),
 				projectUri: URI.revive(session.projectUri),
 				parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
@@ -1170,6 +1200,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			.filter(session => this.isEngineEnabled(session.engineId))
 			.map(session => ({
 				...session,
+				label: sanitizeSessionTitle(session.label),
 				resource: URI.revive(session.resource),
 				projectUri: URI.revive(session.projectUri),
 				parentResource: session.parentResource ? URI.revive(session.parentResource) : undefined,
@@ -1221,13 +1252,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	async rename(session: IAdeSession, label: string): Promise<void | 'pending'> {
-		label = label.trim();
+		label = sanitizeSessionTitle(label);
 		if (!label) { return; }
 		// Show the latest submission immediately on sidebar + all open tabs while the engine saves.
 		const key = session.resource.toString();
 		const pending = { label };
 		this.pendingTitles.set(key, pending);
 		this.syncTitles();
+		this.titlesChanged.fire([session.resource]);
 		this.titleChanged.fire(session.resource);
 		try {
 			const result = isStandaloneAgentSessionResource(session.resource) && await this.commands.executeCommand<boolean | 'pending'>('aexus.agentEngines.rename', session.resource, label);
@@ -1242,12 +1274,14 @@ export class AdeSessionsService implements IAdeSessionsService {
 			}
 			this.syncTitles();
 			this.renamed.fire({ resource: session.resource, label });
+			this.titlesChanged.fire([session.resource]);
 			this.titleChanged.fire(session.resource);
 			if (result === 'pending') { return result; }
 		} catch (error) {
 			if (this.pendingTitles.get(key) === pending) {
 				this.pendingTitles.delete(key);
 				this.applyTitleOverrideForKey(key, this.titles.get(key));
+				this.titlesChanged.fire([session.resource]);
 				this.titleChanged.fire(session.resource);
 			}
 			throw error;

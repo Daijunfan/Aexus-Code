@@ -45,7 +45,7 @@ import { workbenchInstantiationService } from '../../../../test/browser/workbenc
 import { AdeProjectsService } from '../../../ade/browser/adeProjectsService.js';
 import { projectIconKey } from '../../../ade/browser/adeProjectIcon.js';
 import { ADE_INSPECTOR_CONTAINER_ID, buildAdeEmployeeSessionUri, IAdeProjectsService } from '../../../ade/common/ade.js';
-import { IAdeEngine, IAdeEngineSession, IAdeSessionsService } from '../../../ade/browser/adeSessionsService.js';
+import { IAdeEngine, IAdeEngineSession, IAdeSessionsService, MAX_SESSION_TITLE_LENGTH } from '../../../ade/browser/adeSessionsService.js';
 import { IAdeCloudHostBackendService } from '../../../../../platform/ade/common/adeCloudHosts.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
@@ -60,6 +60,7 @@ import {
 	cloudDraftItem,
 	filterPureNativeIdeSessions,
 	IDE_AGENT_ENGINE_ICON,
+	IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY,
 	IDE_OPEN_SESSIONS_COMMAND_ID,
 	IDE_SESSIONS_CONTAINER_ID,
 	IDE_SESSIONS_SWR_CACHE_STORAGE_KEY,
@@ -1794,5 +1795,151 @@ suite('IDE Pure-Native Cloud Sessions panel', () => {
 		assert.strictEqual(idsB.length, 3, 'instance B defines 1 gradient + 2 clipPaths');
 		const combined = new Set([...idsA, ...idsB]);
 		assert.strictEqual(combined.size, 6, 'all defs IDs across instances are strictly unique');
+	});
+
+	test('IdeSessionsViewPane auto-compacts oversized customTitles on load, does not pollute customTitles on 1000-session batch, and renders at most once', async () => {
+		const instantiation = workbenchInstantiationService(undefined, store);
+		instantiation.stub(IWorkspaceContextService, {
+			getWorkspace: () => new Workspace('ide', [toWorkspaceFolder(cloudFolder)]),
+			onDidChangeWorkspaceFolders: Event.None,
+		});
+		const projects = store.add(instantiation.createInstance(ProjectNavigationService));
+		projects.selectProject(cloudFolder);
+		instantiation.stub(IProjectNavigationService, projects);
+		const ade = store.add(instantiation.createInstance(AdeProjectsService));
+		instantiation.stub(IAdeProjectsService, ade);
+
+		const storage = instantiation.get(IStorageService);
+		const bloatedCustom: Record<string, string> = {};
+		for (let i = 0; i < 600; i++) {
+			bloatedCustom[`aexus-codex:/saved-${i}`] = i === 599 ? 'Huge\n' + 'a'.repeat(35_000) : `Saved ${i}`;
+		}
+		storage.store(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, JSON.stringify(bloatedCustom), StorageScope.PROFILE, StorageTarget.USER);
+		storage.store(IDE_SESSIONS_SWR_CACHE_STORAGE_KEY, JSON.stringify({
+			[cloudFolder.toString()]: {
+				engines: [{ id: 'aexus-codex', name: 'Codex', description: '' }],
+				sessions: [{
+					engineId: 'aexus-codex',
+					engineName: 'Codex',
+					resource: 'aexus-codex:/cached-oversized',
+					projectUri: cloudFolder.toString(),
+					label: 'SWR\n' + 'b'.repeat(35_000),
+					updated: 1000,
+				}],
+				updatedAt: Date.now(),
+			},
+		}), StorageScope.WORKSPACE, StorageTarget.MACHINE);
+
+		const titleBatchEmitter = store.add(new Emitter<readonly URI[]>());
+		const titles = new Map<string, string>();
+		const customKeys = new Set<string>();
+		const visibleRes = URI.parse('aexus-codex:/visible-1');
+		instantiation.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			onDidChangeSessionTitles: titleBatchEmitter.event,
+			getSessionTitle: (res: URI) => titles.get(res.toString()),
+			isCustomSessionTitle: (res: URI) => customKeys.has(res.toString()),
+			getIcon: () => undefined,
+			getEngineName: () => 'Codex',
+			getEngines: async () => [{ id: 'aexus-codex', name: 'Codex', description: '' }],
+			probeEnginesForProject: async () => ({ engines: [{ id: 'aexus-codex', name: 'Codex', description: '' }] }),
+			list: async () => [{ engineId: 'aexus-codex', resource: visibleRes, projectUri: cloudFolder, label: 'Initial Label', updated: 2000 }],
+			create: async () => { throw new Error('unused'); },
+			rename: async () => undefined,
+			delete: async () => undefined,
+		});
+		instantiation.stub(IAdeCloudHostBackendService, { onDidChangeHosts: Event.None, listHosts: async () => [] });
+		const dummyContainer = new class extends mock<ViewContainer>() { override readonly id = IDE_SESSIONS_CONTAINER_ID; }();
+		instantiation.stub(IViewDescriptorService, {
+			getViewLocationById: () => ViewContainerLocation.AuxiliaryBar,
+			onDidChangeLocation: Event.None,
+			getViewDescriptorById: () => null,
+			getViewContainerByViewId: () => dummyContainer,
+			getDefaultContainerById: () => dummyContainer,
+			getViewContainerModel: () => new class extends mock<IViewContainerModel>() {
+				override readonly title = 'Sessions';
+				override readonly onDidChangeContainerInfo = Event.None;
+			}(),
+		});
+		trackSessionEditors(instantiation);
+		instantiation.stub(IListService, store.add(new ListService()));
+
+		class TestBatchPane extends IdeSessionsViewPane {
+			renderInto(parent: HTMLElement): void {
+				parent.style.width = '340px';
+				parent.style.height = '480px';
+				this.mountProject(parent, append(parent, $('button.ade-project-tab')));
+				this.layoutProject(480, 340);
+			}
+		}
+
+		const pane = store.add(instantiation.createInstance(TestBatchPane, { id: IDE_SESSIONS_VIEW_ID, title: 'Sessions' }));
+
+		// Verify auto-compaction on load for both customTitles and SWR cache.
+		const compactedTitles = JSON.parse(storage.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE)!) as Record<string, string>;
+		assert.strictEqual(Object.keys(compactedTitles).length, 500, 'Bloated customTitles must compact to <= 500 entries on load');
+		assert.ok(compactedTitles['aexus-codex:/saved-599'].length <= MAX_SESSION_TITLE_LENGTH, 'Oversized custom title must compact to <= 240 chars');
+		assert.strictEqual(compactedTitles['aexus-codex:/saved-599'].includes('\n'), false);
+
+		const compactedSwr = JSON.parse(storage.get(IDE_SESSIONS_SWR_CACHE_STORAGE_KEY, StorageScope.WORKSPACE)!) as Record<string, { sessions: Array<{ label: string }> }>;
+		assert.ok(compactedSwr[cloudFolder.toString()].sessions[0].label.length <= MAX_SESSION_TITLE_LENGTH, 'Oversized SWR cache label must compact on load');
+
+		const host = append(document.body, $('.ide-sessions-batch-host.monaco-workbench'));
+		store.add({ dispose: () => host.remove() });
+		pane.renderInto(host);
+		await pane.refreshSessions(true);
+
+		let storeCalls = 0;
+		const origStore = storage.store.bind(storage);
+		const patchedStore: typeof storage.store = (...args) => {
+			storeCalls++;
+			return origStore(...args);
+		};
+		storage.store = patchedStore;
+		store.add({ dispose: () => { storage.store = origStore; } });
+
+		// Fire a 1,000-session non-custom catalog batch (none matching active project).
+		const batch: URI[] = [];
+		for (let i = 0; i < 1000; i++) {
+			const res = URI.parse(`aexus-codex:/foreign-${i}`);
+			titles.set(res.toString(), `Foreign Catalog Title ${i}`);
+			batch.push(res);
+		}
+		titleBatchEmitter.fire(batch);
+
+		assert.strictEqual(storeCalls, 0, '1,000 non-custom catalog titles must cause 0 storage.store calls');
+		const afterCustom = JSON.parse(storage.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE)!) as Record<string, string>;
+		assert.strictEqual(afterCustom['aexus-codex:/foreign-0'], undefined, 'Non-custom catalog titles must not pollute customSessionTitles');
+
+		// Fire another batch that updates the visible session (non-custom) -> updates DOM label once without polluting customSessionTitles.
+		titles.set(visibleRes.toString(), 'Updated Visible Catalog Title');
+		titleBatchEmitter.fire([visibleRes, ...batch.slice(0, 50)]);
+		assert.strictEqual(
+			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
+			'Updated Visible Catalog Title',
+		);
+		const afterVisibleCustom = JSON.parse(storage.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE)!) as Record<string, string>;
+		assert.strictEqual(afterVisibleCustom[visibleRes.toString()], undefined);
+
+		// Optimistic pending rename followed by failure rollback updates DOM both ways with 0 customTitles storage pollution.
+		assert.strictEqual(storeCalls, 0);
+		titles.set(visibleRes.toString(), 'Optimistic Failed Rename');
+		titleBatchEmitter.fire([visibleRes]);
+		assert.strictEqual(
+			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
+			'Optimistic Failed Rename',
+		);
+		assert.strictEqual(storeCalls, 0, 'Optimistic pending rename must not persist to customTitles');
+		titles.set(visibleRes.toString(), 'Updated Visible Catalog Title');
+		titleBatchEmitter.fire([visibleRes]);
+		assert.strictEqual(
+			host.querySelector<HTMLElement>('.aexus-ide-session-row .aexus-ide-session-title')?.textContent,
+			'Updated Visible Catalog Title',
+			'Failed rename rollback must revert sidebar label cleanly',
+		);
+		assert.strictEqual(storeCalls, 0, 'Failed rename rollback must trigger 0 customTitles writes');
+		const afterRollbackCustom = JSON.parse(storage.get(IDE_CUSTOM_SESSION_TITLES_STORAGE_KEY, StorageScope.PROFILE)!) as Record<string, string>;
+		assert.strictEqual(afterRollbackCustom[visibleRes.toString()], undefined);
 	});
 });

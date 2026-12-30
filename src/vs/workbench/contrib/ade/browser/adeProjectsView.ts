@@ -430,20 +430,31 @@ export class AdeProjectsView extends ViewPane {
 			}));
 		}
 		this._register(this.sessionService.onDidChangeSessions(() => this.scheduleSessions.schedule()));
-		if (this.sessionService.onDidChangeSessionTitle) {
-			this._register(this.sessionService.onDidChangeSessionTitle(resource => {
-				const key = resource.toString();
+		const handleTitleBatch = (resources: readonly URI[]) => {
+			if (!resources.length || !this.sessions.length) { return; }
+			const updates = new Map<string, string>();
+			for (const resource of resources) {
 				const updated = this.sessionService.getSessionTitle?.(resource);
-				if (!updated) { return; }
-				let changed = false;
-				for (let i = 0; i < this.sessions.length; i++) {
-					if (this.sessions[i].resource.toString() === key && this.sessions[i].label !== updated) {
-						this.sessions[i] = { ...this.sessions[i], label: updated };
-						changed = true;
-					}
+				if (updated) {
+					updates.set(resource.toString(), updated);
 				}
-				if (changed) { this.updateOutline(); }
-			}));
+			}
+			if (!updates.size) { return; }
+			let changed = false;
+			for (let i = 0; i < this.sessions.length; i++) {
+				const session = this.sessions[i];
+				const updated = updates.get(session.resource.toString());
+				if (updated && session.label !== updated) {
+					this.sessions[i] = { ...session, label: updated };
+					changed = true;
+				}
+			}
+			if (changed) { this.updateOutline(); }
+		};
+		if (this.sessionService.onDidChangeSessionTitles) {
+			this._register(this.sessionService.onDidChangeSessionTitles(handleTitleBatch));
+		} else if (this.sessionService.onDidChangeSessionTitle) {
+			this._register(this.sessionService.onDidChangeSessionTitle(resource => handleTitleBatch([resource])));
 		}
 		if (this.sessionService.onDidUpdateActivity) {
 			this._register(this.sessionService.onDidUpdateActivity(active => {
