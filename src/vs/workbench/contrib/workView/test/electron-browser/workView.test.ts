@@ -239,6 +239,65 @@ suite('Aexus Work view', () => {
 		assert.strictEqual(loads().length, 2);
 	});
 
+	test('Explore recovers after a long outage without counting duplicate failures or reloading after success', async () => {
+		const { service, model, loading, root } = setup();
+		const load = sinon.stub().rejects(new Error('ERR_CONNECTION_REFUSED (-102)'));
+		load.onCall(7).resolves();
+		model.loadURL = load;
+		const clock = sinon.useFakeTimers();
+		try {
+			service.setActiveView('explore');
+			await clock.tickAsync(500);
+			loading.fire({ loading: false, error: { url: model.url, errorCode: -102, errorDescription: 'ERR_CONNECTION_REFUSED' } });
+			await clock.tickAsync(500);
+			assert.strictEqual(load.callCount, 2);
+			await clock.tickAsync(14_000);
+			assert.strictEqual(load.callCount, 6);
+			const status = root.querySelector<HTMLElement>('.aexus-explore-status')!;
+			assert.ok(status.textContent?.includes('reconnect automatically'));
+			assert.ok(status.querySelector('span')!.title.includes('ERR_CONNECTION_REFUSED'));
+			await clock.tickAsync(29_999);
+			assert.strictEqual(load.callCount, 6);
+			await clock.tickAsync(1);
+			assert.strictEqual(load.callCount, 7);
+			assert.ok(!model.visible);
+			await clock.tickAsync(30_000);
+			assert.ok(model.visible);
+			assert.ok(status.hidden);
+			await clock.tickAsync(60_000);
+			assert.strictEqual(load.callCount, 8);
+		} finally {
+			clock.restore();
+		}
+	});
+
+	test('Explore stops retrying certificate failures and cancels pending retries on hide and disposal', async () => {
+		const { service, model, root } = setup();
+		const load = sinon.stub().rejects(new Error('ERR_CERT_AUTHORITY_INVALID'));
+		model.loadURL = load;
+		const clock = sinon.useFakeTimers();
+		try {
+			service.setActiveView('explore');
+			await clock.tickAsync(75_000);
+			assert.strictEqual(load.callCount, 6);
+			load.rejects(new Error('ERR_CONNECTION_REFUSED'));
+			root.querySelector<HTMLButtonElement>('.aexus-explore-status button')!.click();
+			await clock.tickAsync(15_000);
+			assert.strictEqual(load.callCount, 12);
+			service.setActiveView('build');
+			await clock.tickAsync(60_000);
+			assert.strictEqual(load.callCount, 12);
+			service.setActiveView('explore');
+			await clock.tickAsync(0);
+			assert.strictEqual(load.callCount, 13);
+			service.dispose();
+			await clock.tickAsync(60_000);
+			assert.strictEqual(load.callCount, 13);
+		} finally {
+			clock.restore();
+		}
+	});
+
 	test('Explore covers native Build surfaces even during a website outage and restores them on exit', async () => {
 		const { root, service, model, loading } = setup();
 		const anchor = append(root, $('div'));

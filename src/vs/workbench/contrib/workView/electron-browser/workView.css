@@ -38,3 +38,23 @@
 :is(.aexus-work-status, .aexus-explore-status) button:hover {
 	background: var(--vscode-button-hoverBackground);
 }
+
+.aexus-explore-status [role="status"] {
+	max-width: 36em;
+	overflow-wrap: anywhere;
+	line-height: 1.5;
+	color: var(--vscode-descriptionForeground);
+}
+
+.aexus-explore-status strong {
+	display: block;
+	color: var(--vscode-foreground);
+	font-size: 1.2em;
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.aexus-explore-status button:disabled {
+	opacity: .6;
+	cursor: progress;
+}

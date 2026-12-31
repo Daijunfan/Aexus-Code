@@ -32,12 +32,15 @@ import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserVi
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
 const EXPLORE_IDLE_HIBERNATE_MS = 5 * 60 * 1000;
+// Electron reports these in both loadURL rejections and navigation errors.
+const EXPLORE_CONNECTION_ERROR = /\bERR_(?:CONNECTION_[A-Z_]+|TIMED_OUT|NETWORK_CHANGED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|NAME_NOT_RESOLVED|EMPTY_RESPONSE)\b/;
 
 export class ExploreViewHost extends Disposable {
 	private readonly container = $('.aexus-explore-view.browser-root', { tabindex: -1 });
-	private readonly message = $('span', { role: 'status' });
-	private readonly retry = $<HTMLButtonElement>('button', { type: 'button' }, localize('retryExplore', "Retry"));
-	private readonly status = $('.aexus-explore-status', {}, this.message, this.retry);
+	private readonly message = $('strong');
+	private readonly detail = $('span');
+	private readonly retry = $<HTMLButtonElement>('button', { type: 'button' }, localize('retryInsight', "Retry now"));
+	private readonly status = $('.aexus-explore-status', {}, $('div', { role: 'status' }, this.message, this.detail), this.retry);
 	private readonly host: WebContentsViewHost;
 	private readonly coveredViews = this._register(new MutableDisposable());
 	private readonly modelDisposables = this._register(new DisposableStore());
@@ -46,7 +49,7 @@ export class ExploreViewHost extends Disposable {
 	private origin?: string;
 	private active = false;
 	private ready = false;
-	private readonly retryTimer = this._register(new RunOnceScheduler(() => this.connect(), 3000));
+	private readonly retryTimer = this._register(new RunOnceScheduler(() => this.connect(), 30_000));
 	private loading = false;
 	private attempts = 0;
 
@@ -198,13 +201,22 @@ export class ExploreViewHost extends Disposable {
 	}
 
 	private failed(error: string): void {
+		const reconnect = EXPLORE_CONNECTION_ERROR.test(error);
 		this.ready = false;
 		this.status.hidden = false;
 		this.retry.disabled = false;
-		this.message.textContent = localize('exploreUnavailable', "Could not open Explore. Check the website connection. {0}", error);
+		this.message.textContent = localize('insightUnavailable', "Can’t reach Insight");
+		this.detail.textContent = reconnect ? localize('insightReconnect', "This view will reconnect automatically.") : error;
+		this.detail.title = reconnect ? error : '';
 		this.updateVisibility();
-		if (this.active && this.attempts < 5) {
+		// A single failed navigation can report both did-fail-load and did-stop-loading.
+		if (!this.active || this.retryTimer.isScheduled()) {
+			return;
+		}
+		if (this.attempts < 5) {
 			this.retryTimer.schedule(1000 * ++this.attempts);
+		} else if (reconnect) {
+			this.retryTimer.schedule();
 		}
 	}
 
@@ -215,7 +227,10 @@ export class ExploreViewHost extends Disposable {
 		this.retryTimer.cancel();
 		this.loading = true;
 		this.retry.disabled = true;
-		this.message.textContent = localize('connectingExplore', "Connecting to Explore…");
+		if (!this.attempts) {
+			this.message.textContent = localize('connectingInsight', "Connecting to Insight…");
+			this.detail.textContent = this.detail.title = '';
+		}
 		try {
 			const page = new URL(await this.website.getURL());
 			if (this.closing || !this.active) {
