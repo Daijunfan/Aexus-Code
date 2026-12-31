@@ -4,9 +4,8 @@
  *--------------------------------------------------------------------------------------------*/
 
 import { existsSync, promises as fs, watch, FSWatcher } from 'fs';
-import { request, type IncomingMessage } from 'http';
+import type { IncomingMessage } from 'http';
 import { homedir } from 'os';
-import { json } from 'stream/consumers';
 import { Emitter } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
 import { basename, join, parse, resolve } from '../../../base/common/path.js';
@@ -19,6 +18,32 @@ import type { IWorkDownloadEvent, IWorkMainService, IWorkViewSync } from '../com
 const COOKIE = 'aexus_bot_session';
 const REFRESH_MS = 4 * 60 * 60 * 1000;
 const PREFS_WATCH_DEBOUNCE_MS = 100;
+const MAX_JSON_RESPONSE_BYTES = 64 * 1024;
+
+/** Reads a small JSON response body, rejecting anything larger than {@link MAX_JSON_RESPONSE_BYTES}. */
+function readJsonResponse(response: IncomingMessage): Promise<unknown> {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = [];
+		let size = 0;
+		response.on('data', (chunk: Buffer) => {
+			size += chunk.length;
+			if (size > MAX_JSON_RESPONSE_BYTES) {
+				response.destroy();
+				reject(new Error('Nexus response is too large.'));
+				return;
+			}
+			chunks.push(chunk);
+		});
+		response.on('end', () => {
+			try {
+				resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+			} catch (error) {
+				reject(error);
+			}
+		});
+		response.on('error', reject);
+	});
+}
 
 /** Work is a client of the independent Nexus website. Only the local runtime can use automatic sign-in. */
 export class WorkMainService extends Disposable implements IWorkMainService {
@@ -146,7 +171,8 @@ export class WorkMainService extends Disposable implements IWorkMainService {
 	}
 
 	// Only called for the discovered loopback service. Node HTTP never follows redirects.
-	private localRequest(url: string, headers: Record<string, string> = {}, body?: string): Promise<IncomingMessage> {
+	private async localRequest(url: string, headers: Record<string, string> = {}, body?: string): Promise<IncomingMessage> {
+		const { request } = await import('http');
 		return new Promise((resolve, reject) => {
 			const req = request(url, { method: body ? 'POST' : 'GET', headers, signal: AbortSignal.timeout(5000) }, resolve);
 			req.on('error', reject);
@@ -171,8 +197,8 @@ export class WorkMainService extends Disposable implements IWorkMainService {
 			}
 		}
 		const health = await this.localRequest(origin + '/api/health');
-		const info = await json(health) as { data?: { service?: string } };
-		if (health.statusCode !== 200 || info.data?.service !== 'nexus') {
+		const info = await readJsonResponse(health).catch(() => undefined) as { data?: { service?: string } } | undefined;
+		if (health.statusCode !== 200 || info?.data?.service !== 'nexus') {
 			throw new Error('Nexus is unavailable.');
 		}
 		const token = (await fs.readFile(join(this.home, 'control.token'), 'utf8')).trim();
