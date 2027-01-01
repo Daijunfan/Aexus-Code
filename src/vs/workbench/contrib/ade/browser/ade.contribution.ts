@@ -55,6 +55,7 @@ import { SyncDescriptor } from '../../../../platform/instantiation/common/descri
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -793,6 +794,9 @@ registerAction2Safe(class ToggleAdeSecretaryAction extends Action2 {
 		if (tryGetOptionalService<IWorkViewService>(accessor, IWorkViewService)?.handleEmbeddedSecretary('toggle')) {
 			return;
 		}
+		// The two native web views filter repeats before forwarding commands.
+		// Only Code receives the matching key-up in the workbench.
+		accessor.get(IKeybindingService).enableKeybindingHoldMode(this.desc.id);
 		const layout = accessor.get(IWorkbenchLayoutService);
 		const views = accessor.get(IViewsService);
 		const activePane = views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);

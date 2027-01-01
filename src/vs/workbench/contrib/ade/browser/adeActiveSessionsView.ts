@@ -523,6 +523,11 @@ class SessionRowRenderer implements IListRenderer<IAdeGlobalSessionEntry, ISessi
  * Global view of ALL running and historical coding agent sessions across ALL projects,
  * ALL monitored hosts (local + remote SSH cloud hosts), and ALL registered engines.
  */
+interface SecretarySidebar {
+	readonly view: 'nexus';
+	readonly close: () => void;
+}
+
 export class AdeActiveSessionsViewPane extends ViewPane {
 	static readonly ID = ADE_ACTIVE_SESSIONS_VIEW_ID;
 
@@ -583,7 +588,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private secretaryLoad = 0;
 	private readonly openingSecretary = new Sequencer();
 	private readonly secretaryDrafts = new Map<string, string>();
-	private readonly onCloseSecretary?: () => void;
+	private readonly sidebar?: SecretarySidebar;
+
+	private get secretaryEngineKey(): string {
+		return this.sidebar ? `aexus.ade.secretary.${this.sidebar.view}.engine` : 'aexus.ade.secretary.engine';
+	}
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
 	private searchInputEl: HTMLInputElement | undefined;
@@ -605,7 +614,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private forcedScanInFlight = false;
 
 	constructor(
-		options: IViewPaneOptions & { readonly onCloseSecretary?: () => void },
+		options: IViewPaneOptions & { readonly sidebar?: SecretarySidebar },
 		@IKeybindingService keybindingService: IKeybindingService,
 		@IContextMenuService contextMenuService: IContextMenuService,
 		@IConfigurationService configurationService: IConfigurationService,
@@ -623,7 +632,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
-		this.onCloseSecretary = options.onCloseSecretary;
+		this.sidebar = options.sidebar;
 		this.adeSessions = tryGetService(instantiationService, IAdeSessionsService);
 		this.chatService = tryGetService(instantiationService, IChatService);
 		this.storageService = tryGetService(instantiationService, IStorageService);
@@ -642,7 +651,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}, LIVE_POLL_ACTIVE_MS));
 		// An embedded Secretary has no project list and must not start a second
 		// round of local/remote session discovery or subscribe to editor events.
-		if (this.onCloseSecretary) {
+		if (this.sidebar) {
 			this.categories = new AdeSessionCategories(undefined);
 			this._register(this.onDidChangeBodyVisibility(visible => this.chat?.setVisible(visible && !!this.activeResource)));
 			return;
@@ -981,7 +990,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	protected override renderBody(container: HTMLElement): void {
 		super.renderBody(container);
 		const shell = append(container, $('.ade-session-shell'));
-		if (this.onCloseSecretary) {
+		if (this.sidebar) {
 			this.renderSecretaryArea(shell);
 			return;
 		}
@@ -1003,7 +1012,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.sessionsButton.setAttribute('aria-pressed', String(!this.projectPane));
 		this.secretaryButton = tab(adeBi('Secretary', '秘书'), 'span.ade-secretary-mark');
 		const syncBadge = () => {
-			const engine = this.storageService?.get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+			const engine = this.storageService?.get(this.secretaryEngineKey, StorageScope.PROFILE);
 			const icon = this.adeSessions?.getIcon(engine ?? 'aexus-codex');
 			shell.classList.toggle('has-engine-badge', URI.isUri(icon));
 			if (URI.isUri(icon)) { shell.style.setProperty('--ade-secretary-engine', asCSSUrl(icon)); }
@@ -1016,7 +1025,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				void this.refreshAll(false);
 			}));
 		}
-		if (this.storageService) { this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, 'aexus.ade.secretary.engine', this._store)(syncBadge)); }
+		if (this.storageService) { this._register(this.storageService.onDidChangeValue(StorageScope.PROFILE, this.secretaryEngineKey, this._store)(syncBadge)); }
 		this._register(addDisposableListener(this.sessionsButton, EventType.CLICK, () => this.showSessions()));
 		this._register(addDisposableListener(this.secretaryButton, EventType.CLICK, () => {
 			if (this.activeResource) { this.chat?.focusInput(); }
@@ -2372,13 +2381,13 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private renderSecretaryArea(shell: HTMLElement): void {
 		this.chatArea = append(shell, $('.ade-side-conversation.is-secretary'));
-		this.chatArea.hidden = !this.onCloseSecretary;
+		this.chatArea.hidden = !this.sidebar;
 		this.chatHeader = append(this.chatArea, $('.ade-side-chat-header'));
 		this.chatHost = append(this.chatArea, $('.ade-side-chat-host'));
 	}
 
 	private activateSecretary(): void {
-		if (!this.onCloseSecretary) {
+		if (!this.sidebar) {
 			this.setProjectActive(false);
 			this.livePollScheduler.cancel();
 			this.listArea.hidden = true;
@@ -2420,9 +2429,9 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	showSessions(filter?: AdeSessionFilterTab): void {
-		if (this.onCloseSecretary) {
+		if (this.sidebar) {
 			this.activeResource = undefined;
-			if (this.isBodyVisible()) { this.onCloseSecretary(); }
+			if (this.isBodyVisible()) { this.sidebar.close(); }
 			return;
 		}
 		this.showList(false, filter);
@@ -2475,13 +2484,13 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			append(this.chatHeader, $('span.codicon.codicon-loading.codicon-modifier-spin', { 'aria-hidden': 'true' }));
 		}
 		this.secretaryButton?.setAttribute('aria-busy', 'true');
-		const preferred = engine || this.storageService?.get('aexus.ade.secretary.engine', StorageScope.PROFILE);
+		const preferred = engine || this.storageService?.get(this.secretaryEngineKey, StorageScope.PROFILE);
 		const load = ++this.secretaryLoad;
 		try {
 			const engines = preferred ? [] : await this.adeSessions.getEngines();
 			const id = preferred ?? engines.find(e => e.id === 'aexus-codex')?.id ?? engines.find(e => e.id.startsWith('aexus-'))?.id;
 			if (!id) { throw new Error('Install an agent engine to use Secretary.'); }
-			const session = await this.adeSessions.secretary(id, fresh, resume);
+			const session = await this.adeSessions.secretary(id, fresh, resume, this.sidebar?.view);
 			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
 			await this.showSecretary(session, focus);
 			return session;
@@ -2520,7 +2529,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	private async pickSecretaryHistory(): Promise<void> {
 		this.rememberSecretaryDraft();
-		const sessions = await this.adeSessions?.secretaries() ?? [];
+		const sessions = await this.adeSessions?.secretaries(this.sidebar?.view) ?? [];
 		const items = sessions.flatMap(session => {
 			const key = session.resource.toString();
 			const active = this.activeResource?.toString() === key;
@@ -2577,11 +2586,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.model.clear();
 		this.activeResource = entry.resource;
 		this.activateSecretary();
-		if (!this.onCloseSecretary) {
+		if (!this.sidebar) {
 			const back = append(this.chatHeader, $('button.codicon.codicon-arrow-left', { title: 'Back to sessions', 'aria-label': 'Back to sessions' }));
 			back.onclick = () => this.showSessions();
 		}
-		this.storageService?.store('aexus.ade.secretary.engine', entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
+		this.storageService?.store(this.secretaryEngineKey, entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
 		const engineName = this.adeSessions?.getEngineName(entry.engineId) ?? entry.engineId;
 		const switchLabel = adeBi('Switch secretary engine', '切换秘书引擎');
 		const choose = append(this.chatHeader, $('button.ade-secretary-engine', { type: 'button', title: switchLabel + ' · ' + engineName, 'aria-label': switchLabel }));
@@ -2605,10 +2614,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		history.onclick = () => void this.pickSecretaryHistory();
 		const fresh = append(this.chatHeader, $('button.codicon.codicon-add', { title: 'New secretary conversation', 'aria-label': 'New secretary conversation' }));
 		fresh.onclick = () => void this.openSecretary(entry.engineId, true);
-		if (this.onCloseSecretary) {
+		if (this.sidebar) {
 			const label = adeBi('Close Secretary', '收起秘书');
 			const close = append(this.chatHeader, $('button.codicon.codicon-close', { type: 'button', title: label, 'aria-label': label }));
-			close.onclick = this.onCloseSecretary;
+			close.onclick = this.sidebar.close;
 		}
 		if (!this.chat) {
 			this.chat = createSidebarChat(this._store, this.instantiationService, this.contextKeyService, this.id, this.chatHost);

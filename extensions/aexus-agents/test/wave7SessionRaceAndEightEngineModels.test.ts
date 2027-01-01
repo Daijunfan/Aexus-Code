@@ -1059,6 +1059,52 @@ rl.on('line', (line) => {
 		assert.ok(models.includes('work-only') && !models.includes('check-only') && !models.includes('secretary-only'));
 	});
 
+	test('Code and Nexus keep separate secretary histories and current sessions across reloads', async t => {
+		const { vscodeMock, activateExtension, ClaudeRuntime } = await loadWave7Bundle();
+		const home = createTempDir('aexus-secretary-views-');
+		for (const [key, value] of Object.entries({ HOME: home, CODEX_HOME: home + '/.codex', CLAUDE_CONFIG_DIR: home + '/.claude' })) {
+			const previous = process.env[key];
+			process.env[key] = value;
+			t.after(() => { if (previous === undefined) { delete process.env[key]; } else { process.env[key] = previous; } });
+		}
+		const storage = home + '/User/globalStorage/aexus.aexus-agents';
+		const disabled = home + '/missing';
+		vscodeMock.cliPaths = { claude: process.execPath, codex: disabled, pi: disabled, dsh: disabled, kilo: disabled, opencode: disabled, cline: disabled, antigravity: disabled };
+		t.mock.method(ClaudeRuntime.prototype, 'list', async () => []);
+		t.mock.method(ClaudeRuntime.prototype, 'getRuntimeCapabilities', async () => ({}));
+		const activate = async (initialState = {}) => {
+			vscodeMock.resetForActivation();
+			const ctx = { ...createExtensionContextStub(vscodeMock, initialState), globalStorageUri: vscodeMock.createUri('file://' + storage), extensionPath: '' };
+			t.after(ctx.disposeAll);
+			await activateExtension(ctx);
+			return ctx;
+		};
+		const ctx = await activate({ nativeSessions: {
+			'claude:old': { id: 'old', engine: 'claude', cwd: storage + '/secretary', secretary: true, label: 'Existing Code session', created: 1, updated: 1 },
+		} });
+		type Row = { nativeId: string; resource: { toString(): string }; current: boolean };
+		const open = (...args: unknown[]) => vscodeMock.registeredCommands.get('aexus.agentEngines.secretary')!('aexus-claude', ...args) as Promise<Row>;
+		const list = (view?: 'nexus' | null) => vscodeMock.registeredCommands.get('aexus.agentEngines.secretaries')!(view) as Row[];
+		const code = await open();
+		assert.equal(code.nativeId, 'old');
+		assert.deepEqual(list('nexus'), []);
+		const nexus = await open(false, undefined, 'nexus');
+		assert.notEqual(nexus.nativeId, code.nativeId);
+		await assert.rejects(open(false, code.resource.toString(), 'nexus'), /unavailable/);
+		await assert.rejects(open(false, nexus.resource.toString()), /unavailable/);
+		const fresh = await open(true, undefined, 'nexus');
+		assert.deepEqual(list('nexus').filter(row => row.current).map(row => row.nativeId), [fresh.nativeId]);
+		assert.equal((await open(false, null, null)).nativeId, code.nativeId);
+		await open(false, nexus.resource.toString(), 'nexus');
+		const nextCode = await open(true, null, null);
+		ctx.disposeAll();
+		await activate();
+		assert.deepEqual(list(null).map(row => row.nativeId), [nextCode.nativeId, 'old']);
+		assert.equal((await open()).nativeId, nextCode.nativeId);
+		assert.deepEqual(list('nexus').map(row => row.nativeId).sort(), [nexus.nativeId, fresh.nativeId].sort());
+		assert.equal((await open(false, undefined, 'nexus')).nativeId, nexus.nativeId);
+	});
+
 	test('liveStatus follows external Codex turns without a process session ID or full catalog scan', async t => {
 		const { vscodeMock, activateExtension } = await loadWave7Bundle();
 		const home = createTempDir('aexus-codex-live-');

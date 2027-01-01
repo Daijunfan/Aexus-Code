@@ -217,6 +217,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	}
 	const records = new Map<string, RecordEntry>();
 	const secretaryCwd = context.globalStorageUri && path.join(context.globalStorageUri.fsPath, 'secretary');
+	// Untagged records belong to Code, including history from before Nexus.
+	const secretaryRecords = (view?: RecordEntry['secretaryView'] | null) =>
+		[...records.values()].filter(record => record.secretary && record.secretaryView === (view ?? undefined));
 	const restoreSecretary = (record: RecordEntry) => {
 		// Only this profile's own native conversations belong in its secretary history.
 		if (!record.secretary && !record.attachedSidebar && !record.attachedProjectUri && !record.parentId && !record.cloudProjectUri && record.cwd === secretaryCwd) {
@@ -2504,16 +2507,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (Date.now() - lastLiveProbe >= 1000) { await refreshLiveSessions(); }
 			return [...records.values()].filter(catalogVisible).map(describeActivity);
 		}),
-		vscode.commands.registerCommand('aexus.agentEngines.secretaries', () =>
-			[...records.values()].filter(record => record.secretary)
+		vscode.commands.registerCommand('aexus.agentEngines.secretaries', (view?: RecordEntry['secretaryView'] | null) =>
+			secretaryRecords(view)
 				.sort((a, b) => b.updated - a.updated)
 				.map(record => ({ ...describeActivity(record), current: !record.archivedSecretary }))),
-		vscode.commands.registerCommand('aexus.agentEngines.secretary', async (engineId: string, fresh = false, resume?: string) => {
+		vscode.commands.registerCommand('aexus.agentEngines.secretary', async (engineId: string, fresh = false, resume?: string, view?: RecordEntry['secretaryView'] | null) => {
 			const definition = available.find(entry => entry.type === engineId);
 			if (!definition || !await ensureEngineCommand(definition.id)) { throw Error('Engine unavailable: ' + engineId); }
-			const previous = [...records.values()].find(r => r.secretary && !r.archivedSecretary && r.engine === definition.id);
+			const conversations = secretaryRecords(view).filter(r => r.engine === definition.id);
+			const previous = conversations.find(r => !r.archivedSecretary);
 			if (resume) {
-				const selected = [...records.values()].find(r => r.secretary && r.engine === definition.id && resource(r).toString() === resume);
+				const selected = conversations.find(r => resource(r).toString() === resume);
 				if (!selected) { throw Error('Secretary conversation unavailable'); }
 				if (previous !== selected) {
 					if (previous) { previous.archivedSecretary = true; }
@@ -2526,7 +2530,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (previous && !fresh) { return describe(previous); }
 			await fs.mkdir(secretaryCwd, { recursive: true });
 			const native = await runtime(definition.id).create(secretaryCwd);
-			const record: RecordEntry = { ...native, engine: definition.id, resourceId: native.id, secretary: true,
+			const record: RecordEntry = { ...native, engine: definition.id, resourceId: native.id, secretary: true, secretaryView: view ?? undefined,
 				secretaryTemplate: context.globalState.get<string>(secretaryTemplateKey),
 				label: 'Secretary · ' + definition.name, customLabel: true, sessionConfig: {} };
 			if (previous) { previous.archivedSecretary = true; }

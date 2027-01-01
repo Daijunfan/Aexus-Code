@@ -192,7 +192,7 @@ export class WorkViewHost extends Disposable {
 		if (visible && !this.secretary) {
 			this.secretary = this._register(this.instantiation.createInstance(WorkSecretary, {
 				id: 'aexus.work.secretary', title: localize('workSecretary', "Secretary"),
-				onCloseSecretary: () => this.commands.executeCommand(TOGGLE_SECRETARY),
+				sidebar: { view: 'nexus', close: () => this.commands.executeCommand(TOGGLE_SECRETARY) },
 			}));
 			this.secretary.mount(this.layoutService.mainContainer);
 		}

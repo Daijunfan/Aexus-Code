@@ -44,6 +44,7 @@ import {
 export interface RecordEntry extends NativeSession {
 	attachedSidebar?: boolean;
 	secretary?: boolean;
+	secretaryView?: 'nexus';
 	secretaryTemplate?: string;
 	archivedSecretary?: boolean;
 	engine: string;

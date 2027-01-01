@@ -463,8 +463,8 @@ export interface IAdeSessionsService {
 	readonly onDidChangeSessionTitles?: Event<readonly URI[]>;
 	readonly onDidRenameSession?: Event<{ resource: URI; label: string }>;
 	catalog(): Promise<IAdeEngineSession[]>;
-	secretary(engineId: string, fresh?: boolean, resume?: string): Promise<IAdeEngineSession>;
-	secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]>;
+	secretary(engineId: string, fresh?: boolean, resume?: string, view?: 'nexus'): Promise<IAdeEngineSession>;
+	secretaries(view?: 'nexus'): Promise<readonly (IAdeEngineSession & { current: boolean })[]>;
 	getIcon(engineId: string): URI | ThemeIcon | undefined;
 	getEngineName(engineId: string): string;
 	getEnabledEngines?(): readonly AdeEngineId[];
@@ -923,15 +923,15 @@ export class AdeSessionsService implements IAdeSessionsService {
 			.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
 	}
 
-	async secretaries(): Promise<readonly (IAdeEngineSession & { current: boolean })[]> {
-		const rows = await this.commands.executeCommand<Array<IAdeEngineSession & { current: boolean }>>('aexus.agentEngines.secretaries');
+	async secretaries(view?: 'nexus'): Promise<readonly (IAdeEngineSession & { current: boolean })[]> {
+		const rows = await this.commands.executeCommand<Array<IAdeEngineSession & { current: boolean }>>('aexus.agentEngines.secretaries', ...(view ? [view] : []));
 		return (rows ?? [])
 			.filter(s => this.isEngineEnabled(s.engineId))
 			.map(s => ({ ...s, resource: URI.revive(s.resource), projectUri: URI.revive(s.projectUri) }));
 	}
 
-	async secretary(engineId: string, fresh = false, resume?: string): Promise<IAdeEngineSession> {
-		const session = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.secretary', this.normalizeEngineId(engineId), fresh, resume);
+	async secretary(engineId: string, fresh = false, resume?: string, view?: 'nexus'): Promise<IAdeEngineSession> {
+		const session = await this.commands.executeCommand<IAdeEngineSession>('aexus.agentEngines.secretary', this.normalizeEngineId(engineId), fresh, resume, ...(view ? [view] : []));
 		if (!session) { throw new Error('Secretary unavailable'); }
 		return { ...session, resource: URI.revive(session.resource), projectUri: URI.revive(session.projectUri) };
 	}
