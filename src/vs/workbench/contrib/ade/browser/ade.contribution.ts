@@ -19,7 +19,6 @@ import { mainWindow } from '../../../../base/browser/window.js';
 import { isWeb } from '../../../../base/common/platform.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { IWorkViewService } from '../../../services/workView/common/workView.js';
-import { IsSessionsWindowContext } from '../../../common/contextkeys.js';
 import { openNativeEditor, nativeSessionResource } from './adeNativeEditor.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { ITextModel } from '../../../../editor/common/model.js';
@@ -70,7 +69,7 @@ import { IQuickInputService } from '../../../../platform/quickinput/common/quick
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { ViewPaneContainer } from '../../../browser/parts/views/viewPaneContainer.js';
-import { WorkspaceFolderCountContext } from '../../../common/contextkeys.js';
+import { IsSessionsWindowContext, WorkspaceFolderCountContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { EditorCloseContext, EditorExtensions, EditorResourceAccessor, GroupModelChangeKind, IEditorFactoryRegistry, SideBySideEditor } from '../../../common/editor.js';
 import { Extensions, IViewContainersRegistry, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';

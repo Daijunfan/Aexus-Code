@@ -8,6 +8,7 @@ import './media/adeActiveSessionsView.css';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { ChatAgentLocation } from '../../chat/common/constants.js';
+import { AexusBuildViewContext, AexusWorkViewContext } from '../../../services/workView/common/workView.js';
 import { renderSessionTrashIcon } from './adeUiGlyphs.js';
 import { AdeSessionCategories, AdeSessionFilterTab, AdeSessionTier, filterName, ISessionCategory, SESSION_CATEGORIES_KEY, sessionCategoryMenu, SessionFilter, tierDisplayTitle } from './adeSessionCategories.js';
 import { bindSessionReorder } from './sessionReorder.js';
@@ -590,9 +591,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private readonly secretaryDrafts = new Map<string, string>();
 	private readonly sidebar?: SecretarySidebar;
 
-	private get secretaryEngineKey(): string {
-		return this.sidebar ? `aexus.ade.secretary.${this.sidebar.view}.engine` : 'aexus.ade.secretary.engine';
-	}
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
 	private searchInputEl: HTMLInputElement | undefined;
@@ -2379,6 +2377,17 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if ((list.getSelection()[0] ?? -1) !== index) { list.setSelection(index < 0 ? [] : [index]); }
 	}
 
+	private get secretaryEngineKey(): string {
+		return this.sidebar ? `aexus.ade.secretary.${this.sidebar.view}.engine` : 'aexus.ade.secretary.engine';
+	}
+
+	private focusSecretaryInput(): void {
+		// Code remains mounted behind the native pages while an engine is loading.
+		if (this.isBodyVisible() && this.contextKeyService.contextMatchesRules(this.sidebar ? AexusWorkViewContext : AexusBuildViewContext)) {
+			this.chat?.focusInput();
+		}
+	}
+
 	private renderSecretaryArea(shell: HTMLElement): void {
 		this.chatArea = append(shell, $('.ade-side-conversation.is-secretary'));
 		this.chatArea.hidden = !this.sidebar;
@@ -2518,7 +2527,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				: adeBi('Review the latest progress of the attached session.', '请查看所附会话的最新进展。');
 			if (!draft.endsWith(prompt)) { this.chat.setInput(draft ? draft + '\n' + prompt : prompt); }
 		}
-		if (this.isBodyVisible()) { this.chat.focusInput(); }
+		this.focusSecretaryInput();
 	}
 
 	private get secretaryPickerAnchor(): HTMLElement {
@@ -2637,7 +2646,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (draft && !this.chat.getInput()) { this.chat.setInput(draft); }
 		this.renderSecretaryWelcome();
 		this.layoutChat();
-		if (focus && this.isBodyVisible()) { this.chat.focusInput(); }
+		if (focus) { this.focusSecretaryInput(); }
 	}
 
 	private renderSecretaryWelcome(): void {
