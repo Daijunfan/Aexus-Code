@@ -24,7 +24,7 @@ import { CommandsRegistry, ICommandService } from '../../../../../platform/comma
 import { IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { IContextKeyService } from '../../../../../platform/contextkey/common/contextkey.js';
 import { BrowserOverlayManager } from '../../../browserView/electron-browser/overlayManager.js';
-import { EXPLORE_CHANNEL_NAME, EXPLORE_STORAGE } from '../../../../../platform/explore/common/explore.js';
+import { EXPLORE_CHANNEL_NAME, EXPLORE_STORAGE, IExploreViewSync } from '../../../../../platform/explore/common/explore.js';
 import { IMainProcessService } from '../../../../../platform/ipc/common/mainProcessService.js';
 import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { KeybindingResolver, ResultKind } from '../../../../../platform/keybinding/common/keybindingResolver.js';
@@ -40,6 +40,7 @@ import { IThemeService } from '../../../../../platform/theme/common/themeService
 import { TestColorTheme, TestThemeService } from '../../../../../platform/theme/test/common/testThemeService.js';
 import { AEXUS_DEFAULT_DARK_THEME, AEXUS_DEFAULT_LIGHT_THEME } from '../../../../browser/parts/titlebar/aexusThemeToggle.js';
 import { createWorkspaceViewSwitch } from '../../../../browser/parts/titlebar/titlebarPart.js';
+import { IViewDescriptorService } from '../../../../common/views.js';
 import { ZoomResetAction } from '../../../../electron-browser/actions/windowActions.js';
 import { NativeMenubarControl } from '../../../../electron-browser/parts/titlebar/menubarControl.js';
 import { MacLinuxKeyboardMapper } from '../../../../services/keybinding/common/macLinuxKeyboardMapper.js';
@@ -48,6 +49,7 @@ import { ILifecycleService } from '../../../../services/lifecycle/common/lifecyc
 import { AexusExploreViewContext, AexusWorkViewContext, IWorkViewService, workViewGlobalCommands } from '../../../../services/workView/common/workView.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { TestLifecycleService } from '../../../../test/common/workbenchTestServices.js';
+import { AdeActiveSessionsViewPane } from '../../../ade/browser/adeActiveSessionsView.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
 import { ShowAllCommandsAction } from '../../../quickaccess/browser/commandsQuickAccess.js';
 import { WorkViewService } from '../../electron-browser/workView.contribution.js';
@@ -172,6 +174,57 @@ suite('Aexus Work view', () => {
 		service.dispose();
 		assert.deepStrictEqual(channels, ['aexusWork']);
 		assert.deepStrictEqual(calls.slice(4), ['dispose']);
+	});
+
+	test('Nexus keeps its own secretary mounted and gives the native page its full width back on close', async () => {
+		const { service, instantiation, root, bounds, model } = setup();
+		instantiation.stub(IViewDescriptorService, { getViewLocationById: () => null, onDidChangeLocation: Event.None });
+		const loading = new DeferredPromise<undefined>();
+		const open = sinon.stub(AdeActiveSessionsViewPane.prototype, 'openSecretary').returns(loading.p);
+		store.add({ dispose: () => open.restore() });
+		service.setActiveView('work');
+		await timeout(0);
+		assert.strictEqual(root.querySelector('.aexus-work-secretary'), null);
+		assert.strictEqual(service.handleEmbeddedSecretary('toggle'), true);
+		const sidebar = root.querySelector<HTMLElement>('.aexus-work-secretary')!;
+		assert.ok(sidebar.querySelector('.ade-side-chat-host'));
+		assert.strictEqual(sidebar.querySelector('.ade-active-sessions-pane'), null);
+		assert.ok(sidebar.offsetWidth > 0 && sidebar.offsetWidth < root.clientWidth);
+		assert.strictEqual(bounds.at(-1)?.width, root.clientWidth - sidebar.offsetWidth);
+		assert.strictEqual(model.visible, true);
+		service.setActiveView('build');
+		assert.strictEqual(sidebar.hidden, true);
+		assert.strictEqual(service.handleEmbeddedSecretary('toggle'), false);
+		service.setActiveView('work');
+		assert.strictEqual(sidebar.hidden, false);
+		assert.strictEqual(root.querySelector('.aexus-work-secretary'), sidebar);
+		service.handleEmbeddedSecretary('toggle');
+		await loading.complete(undefined);
+		await timeout(0);
+		assert.ok(open.calledOnce);
+		assert.strictEqual(sidebar.hidden, true);
+		assert.strictEqual(mainWindow.document.activeElement, root.querySelector('.aexus-work-view'));
+		assert.strictEqual(bounds.at(-1)?.width, root.clientWidth);
+		service.dispose();
+		assert.strictEqual(root.querySelector('.aexus-work-secretary'), null);
+	});
+
+	test('Insight gets a single sidebar command even when focus is still in the titlebar', async () => {
+		const { service, states, navigation, model, loading } = setup();
+		const actions = () => (states as IExploreViewSync[]).map(state => state.secretary).filter(Boolean);
+		assert.strictEqual(service.handleEmbeddedSecretary('toggle'), false);
+		service.setActiveView('explore');
+		service.handleEmbeddedSecretary('open');
+		await timeout(0);
+		assert.deepStrictEqual(actions(), ['open']);
+		service.handleEmbeddedSecretary('toggle');
+		navigation.fire(upcastPartial<IBrowserViewNavigationEvent>({ url: model.url }));
+		loading.fire({ loading: false });
+		assert.strictEqual(service.activeView, 'explore');
+		service.setActiveView('work');
+		await timeout(0);
+		service.setActiveView('explore');
+		assert.deepStrictEqual(actions(), ['open', 'toggle']);
 	});
 
 	test('restores Explore independently, reuses separate views and focuses the editor only on return to Build', async () => {
@@ -742,9 +795,14 @@ suite('Aexus Work view', () => {
 		press(); // plain Cmd/Ctrl+W must never close an empty Build window
 		assert.strictEqual(dispatched, 0);
 		press(true);
+		commandId = 'workbench.action.ade.toggleSecretary';
+		for (const repeat of [false, true]) {
+			keys.fire({ code: 'KeyJ', key: 'j', keyCode: 74, metaKey: isMacintosh, ctrlKey: !isMacintosh, altKey: false, shiftKey: false, repeat });
+		}
+		assert.strictEqual(dispatched, 2);
 		service.setActiveView('build');
 		press(true);
-		assert.strictEqual(dispatched, 1);
+		assert.strictEqual(dispatched, 2);
 	});
 
 	test('desktop reset zoom binds both zero keys and passes the Work command gate', async () => {

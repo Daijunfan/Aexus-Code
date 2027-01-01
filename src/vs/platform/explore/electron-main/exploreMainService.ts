@@ -42,7 +42,10 @@ export class ExploreMainService implements IExploreMainService {
 		}
 		view.setBackgroundColor(state.theme === 'dark' ? '#08090b' : '#ffffff');
 		contents.setZoomFactor(state.zoomFactor);
-		await contents.executeJavaScript(`window.__aexusHostControl?.setTheme?.(${JSON.stringify(state.theme)}); window.__aexusHostControl?.setVisible?.(${!!state.visible})`)
+		const secretary = state.visible && state.secretary
+			? `window.dispatchEvent(new CustomEvent('news:toggle-secretary'${state.secretary === 'open' ? ', { detail: true }' : ''}));`
+			: '';
+		await contents.executeJavaScript(`window.__aexusHostControl?.setTheme?.(${JSON.stringify(state.theme)}); window.__aexusHostControl?.setVisible?.(${!!state.visible});${secretary}`)
 			.catch(error => this.logService.debug('[explore] View navigating', error));
 	}
 }

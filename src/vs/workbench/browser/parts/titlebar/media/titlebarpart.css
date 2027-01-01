@@ -127,9 +127,14 @@
 		--titlebar-reserved: 474px;
 	}
 
+	&:has(.aexus-secretary-toggle) {
+		container: workspace-titlebar / inline-size;
+		--secretary-slot: 96px;
+	}
+
 	> .titlebar-left {
 		min-width: 0;
-		flex: 0 0 clamp(74px, var(--editor-start, 20%), 100% - var(--titlebar-reserved));
+		flex: 0 0 clamp(74px, var(--editor-start, 20%), 100% - var(--titlebar-reserved) - var(--secretary-slot, 0px));
 		container: workspace-navigation / inline-size;
 	}
 
@@ -195,6 +200,54 @@
 
 .monaco-workbench .part.titlebar .aexus-embedded-theme {
 	display: none;
+}
+
+.monaco-workbench .part.titlebar .aexus-secretary-toggle {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	height: 26px;
+	padding: 0 7px;
+	margin-right: 8px;
+	border: none;
+	border-radius: 5px;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	font-size: 12px;
+	cursor: pointer;
+	z-index: var(--aexus-z-titlebar-overlay, 2500);
+	-webkit-app-region: no-drag;
+
+	&:hover {
+		background: var(--vscode-toolbar-hoverBackground);
+	}
+
+	&:focus-visible {
+		outline: 1px solid var(--vscode-focusBorder);
+		outline-offset: 1px;
+	}
+}
+
+.monaco-workbench.aexus-explore-mode-active .part.titlebar .aexus-secretary-toggle {
+	display: none;
+}
+
+@container workspace-titlebar (width < 760px) {
+	.monaco-workbench .part.titlebar .titlebar-left {
+		--secretary-slot: 30px;
+	}
+
+	.monaco-workbench .part.titlebar .aexus-secretary-toggle {
+		width: 26px;
+		margin-right: 4px;
+		padding: 0;
+
+		> :not(.codicon) {
+			display: none;
+		}
+	}
 }
 
 .monaco-workbench:is(.aexus-work-mode-active, .aexus-explore-mode-active) .part.titlebar .aexus-embedded-theme {

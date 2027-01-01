@@ -583,6 +583,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private secretaryLoad = 0;
 	private readonly openingSecretary = new Sequencer();
 	private readonly secretaryDrafts = new Map<string, string>();
+	private readonly onCloseSecretary?: () => void;
 	private groupMode: AdeSessionGroupMode = 'status';
 	private searchQuery = '';
 	private searchInputEl: HTMLInputElement | undefined;
@@ -604,7 +605,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private forcedScanInFlight = false;
 
 	constructor(
-		options: IViewPaneOptions,
+		options: IViewPaneOptions & { readonly onCloseSecretary?: () => void },
 		@IKeybindingService keybindingService: IKeybindingService,
 		@IContextMenuService contextMenuService: IContextMenuService,
 		@IConfigurationService configurationService: IConfigurationService,
@@ -622,12 +623,33 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	) {
 		super(options, keybindingService, contextMenuService, configurationService, contextKeyService, viewDescriptorService, instantiationService, openerService, themeService, hoverService);
 
-		this.adeProjects = tryGetService(instantiationService, IAdeProjectsService);
-		this.projectNavigation = tryGetService(instantiationService, IProjectNavigationService);
+		this.onCloseSecretary = options.onCloseSecretary;
 		this.adeSessions = tryGetService(instantiationService, IAdeSessionsService);
-		this.cloudHosts = tryGetService(instantiationService, IAdeCloudHostBackendService);
 		this.chatService = tryGetService(instantiationService, IChatService);
 		this.storageService = tryGetService(instantiationService, IStorageService);
+		this.rebuildScheduler = this._register(new RunOnceScheduler(() => {
+			this.rebuildAndRender(true);
+		}, 50));
+		this.livePollScheduler = this._register(new RunOnceScheduler(() => {
+			if (!this.shouldPollLiveStatus()) {
+				return;
+			}
+			void this.pollLiveStatusOnly().finally(() => {
+				if (this.shouldPollLiveStatus()) {
+					this.scheduleNextLivePoll();
+				}
+			});
+		}, LIVE_POLL_ACTIVE_MS));
+		// An embedded Secretary has no project list and must not start a second
+		// round of local/remote session discovery or subscribe to editor events.
+		if (this.onCloseSecretary) {
+			this.categories = new AdeSessionCategories(undefined);
+			this._register(this.onDidChangeBodyVisibility(visible => this.chat?.setVisible(visible && !!this.activeResource)));
+			return;
+		}
+		this.adeProjects = tryGetService(instantiationService, IAdeProjectsService);
+		this.projectNavigation = tryGetService(instantiationService, IProjectNavigationService);
+		this.cloudHosts = tryGetService(instantiationService, IAdeCloudHostBackendService);
 		this.usageTracker = this.storageService
 			? this._register(new AdeProjectContextUsageTracker(this.storageService, this.chatService, this.commandService))
 			: undefined;
@@ -653,21 +675,6 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				}
 			}));
 		}
-
-		this.rebuildScheduler = this._register(new RunOnceScheduler(() => {
-			this.rebuildAndRender(true);
-		}, 50));
-
-		this.livePollScheduler = this._register(new RunOnceScheduler(() => {
-			if (!this.shouldPollLiveStatus()) {
-				return;
-			}
-			void this.pollLiveStatusOnly().finally(() => {
-				if (this.shouldPollLiveStatus()) {
-					this.scheduleNextLivePoll();
-				}
-			});
-		}, LIVE_POLL_ACTIVE_MS));
 
 		this._register(this.configurationService.onDidChangeConfiguration(e => {
 			if (e.affectsConfiguration(DEFAULT_MONITORED_HOSTS_CONFIG_KEY) && !this.monitoredHosts) {
@@ -974,6 +981,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	protected override renderBody(container: HTMLElement): void {
 		super.renderBody(container);
 		const shell = append(container, $('.ade-session-shell'));
+		if (this.onCloseSecretary) {
+			this.renderSecretaryArea(shell);
+			return;
+		}
 		const tabs = append(shell, $('.ade-session-tabs'));
 		this.projectPane = this.createProjectPane();
 		if (this.projectPane) {
@@ -1011,10 +1022,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			if (this.activeResource) { this.chat?.focusInput(); }
 			else { void this.openSecretary(); }
 		}));
-		this.chatArea = append(shell, $('.ade-side-conversation.is-secretary'));
-		this.chatArea.hidden = true;
-		this.chatHeader = append(this.chatArea, $('.ade-side-chat-header'));
-		this.chatHost = append(this.chatArea, $('.ade-side-chat-host'));
+		this.renderSecretaryArea(shell);
 		const root = this.listArea = append(shell, $('.ade-active-sessions-pane'));
 
 		// 1. Host Monitor Selector Strip ("N hosts ⌄") + Always-Visible Action Buttons (+, Group, Refresh)
@@ -2362,6 +2370,25 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if ((list.getSelection()[0] ?? -1) !== index) { list.setSelection(index < 0 ? [] : [index]); }
 	}
 
+	private renderSecretaryArea(shell: HTMLElement): void {
+		this.chatArea = append(shell, $('.ade-side-conversation.is-secretary'));
+		this.chatArea.hidden = !this.onCloseSecretary;
+		this.chatHeader = append(this.chatArea, $('.ade-side-chat-header'));
+		this.chatHost = append(this.chatArea, $('.ade-side-chat-host'));
+	}
+
+	private activateSecretary(): void {
+		if (!this.onCloseSecretary) {
+			this.setProjectActive(false);
+			this.livePollScheduler.cancel();
+			this.listArea.hidden = true;
+			this.sessionsButton.setAttribute('aria-pressed', 'false');
+			this.secretaryButton.setAttribute('aria-pressed', 'true');
+		}
+		this.chatArea.hidden = false;
+		clearNode(this.chatHeader);
+	}
+
 	private layoutChat(): void {
 		if (this.chatHost.clientWidth && this.chatHost.clientHeight) {
 			this.chat?.layout(this.chatHost.clientHeight, this.chatHost.clientWidth);
@@ -2393,6 +2420,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	showSessions(filter?: AdeSessionFilterTab): void {
+		if (this.onCloseSecretary) {
+			this.activeResource = undefined;
+			if (this.isBodyVisible()) { this.onCloseSecretary(); }
+			return;
+		}
 		this.showList(false, filter);
 	}
 
@@ -2439,16 +2471,10 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private async loadSecretary(engine: string | undefined, fresh: boolean, resume: string | undefined, focus: boolean): Promise<IAdeEngineSession | undefined> {
 		if (!this.adeSessions || this._store.isDisposed) { return; }
 		if (!this.activeResource) {
-			this.setProjectActive(false);
-			this.livePollScheduler.cancel();
-			this.listArea.hidden = true;
-			this.sessionsButton.setAttribute('aria-pressed', 'false');
-			this.secretaryButton.setAttribute('aria-pressed', 'true');
-			this.chatArea.hidden = false;
-			clearNode(this.chatHeader);
+			this.activateSecretary();
 			append(this.chatHeader, $('span.codicon.codicon-loading.codicon-modifier-spin', { 'aria-hidden': 'true' }));
 		}
-		this.secretaryButton.setAttribute('aria-busy', 'true');
+		this.secretaryButton?.setAttribute('aria-busy', 'true');
 		const preferred = engine || this.storageService?.get('aexus.ade.secretary.engine', StorageScope.PROFILE);
 		const load = ++this.secretaryLoad;
 		try {
@@ -2464,7 +2490,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 			return undefined;
 		} finally {
 			if (!this._store.isDisposed && !this.activeResource && this.currentTab === 'secretary') { this.showSessions(); }
-			this.secretaryButton.removeAttribute('aria-busy');
+			this.secretaryButton?.removeAttribute('aria-busy');
 		}
 	}
 
@@ -2483,7 +2509,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 				: adeBi('Review the latest progress of the attached session.', '请查看所附会话的最新进展。');
 			if (!draft.endsWith(prompt)) { this.chat.setInput(draft ? draft + '\n' + prompt : prompt); }
 		}
-		this.chat.focusInput();
+		if (this.isBodyVisible()) { this.chat.focusInput(); }
 	}
 
 	private get secretaryPickerAnchor(): HTMLElement {
@@ -2550,15 +2576,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		this.chat?.setModel(undefined);
 		this.model.clear();
 		this.activeResource = entry.resource;
-		this.setProjectActive(false);
-		this.livePollScheduler.cancel();
-		this.listArea.hidden = true;
-		this.chatArea.hidden = false;
-		this.secretaryButton.setAttribute('aria-pressed', 'true');
-		this.sessionsButton.setAttribute('aria-pressed', 'false');
-		clearNode(this.chatHeader);
-		const back = append(this.chatHeader, $('button.codicon.codicon-arrow-left', { title: 'Back to sessions', 'aria-label': 'Back to sessions' }));
-		back.onclick = () => this.showSessions();
+		this.activateSecretary();
+		if (!this.onCloseSecretary) {
+			const back = append(this.chatHeader, $('button.codicon.codicon-arrow-left', { title: 'Back to sessions', 'aria-label': 'Back to sessions' }));
+			back.onclick = () => this.showSessions();
+		}
 		this.storageService?.store('aexus.ade.secretary.engine', entry.engineId, StorageScope.PROFILE, StorageTarget.USER);
 		const engineName = this.adeSessions?.getEngineName(entry.engineId) ?? entry.engineId;
 		const switchLabel = adeBi('Switch secretary engine', '切换秘书引擎');
@@ -2583,6 +2605,11 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		history.onclick = () => void this.pickSecretaryHistory();
 		const fresh = append(this.chatHeader, $('button.codicon.codicon-add', { title: 'New secretary conversation', 'aria-label': 'New secretary conversation' }));
 		fresh.onclick = () => void this.openSecretary(entry.engineId, true);
+		if (this.onCloseSecretary) {
+			const label = adeBi('Close Secretary', '收起秘书');
+			const close = append(this.chatHeader, $('button.codicon.codicon-close', { type: 'button', title: label, 'aria-label': label }));
+			close.onclick = this.onCloseSecretary;
+		}
 		if (!this.chat) {
 			this.chat = createSidebarChat(this._store, this.instantiationService, this.contextKeyService, this.id, this.chatHost);
 			this._register(this.chat.onDidChangeEmptyState(() => this.renderSecretaryWelcome()));
@@ -2601,7 +2628,7 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		if (draft && !this.chat.getInput()) { this.chat.setInput(draft); }
 		this.renderSecretaryWelcome();
 		this.layoutChat();
-		if (focus) { this.chat.focusInput(); }
+		if (focus && this.isBodyVisible()) { this.chat.focusInput(); }
 	}
 
 	private renderSecretaryWelcome(): void {

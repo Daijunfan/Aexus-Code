@@ -17,7 +17,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewKeyDownEvent } from '../../../../platform/browserView/common/browserView.js';
-import { EXPLORE_STORAGE, IExploreMainService } from '../../../../platform/explore/common/explore.js';
+import { EXPLORE_STORAGE, IExploreMainService, IExploreViewSync } from '../../../../platform/explore/common/explore.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
 import { ResultKind } from '../../../../platform/keybinding/common/keybindingResolver.js';
@@ -52,6 +52,7 @@ export class ExploreViewHost extends Disposable {
 	private readonly retryTimer = this._register(new RunOnceScheduler(() => this.connect(), 30_000));
 	private loading = false;
 	private attempts = 0;
+	private secretaryRequest: IExploreViewSync['secretary'];
 
 	constructor(
 		private readonly website: IExploreMainService,
@@ -121,6 +122,9 @@ export class ExploreViewHost extends Disposable {
 		}
 		const event = new StandardKeyboardEvent(new KeyboardEvent('keydown', key));
 		const result = this.keybindings.softDispatch(event, this.container);
+		if (key.repeat && result.kind === ResultKind.KbFound && result.commandId === 'workbench.action.ade.toggleSecretary') {
+			return false;
+		}
 		// With no Build editors open, macOS resolves Cmd+W to closeWindow.
 		return !event.equals(KeyMod.CtrlCmd | KeyCode.KeyW) && result.kind === ResultKind.KbFound && !!result.commandId && workViewGlobalCommands.has(result.commandId);
 	}
@@ -190,12 +194,23 @@ export class ExploreViewHost extends Disposable {
 		}
 	}
 
+	requestSecretary(action: 'open' | 'toggle'): void {
+		this.secretaryRequest = action;
+		this.sync();
+	}
+
 	private sync(): void {
 		if (this.model && this.origin) {
+			const visible = this.active && this.model.visible;
+			const secretary = visible && this.ready ? this.secretaryRequest : undefined;
+			if (secretary) {
+				this.secretaryRequest = undefined;
+			}
 			void this.website.syncExploreView(this.model.id, {
 				theme: this.theme,
-				visible: this.active && this.model.visible,
+				visible,
 				zoomFactor: getZoomFactor(mainWindow),
+				...(secretary && { secretary }),
 			}).catch(error => this.log.error(error));
 		}
 	}

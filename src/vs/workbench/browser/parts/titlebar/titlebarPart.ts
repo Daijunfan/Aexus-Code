@@ -17,7 +17,9 @@ import { IBrowserWorkbenchEnvironmentService } from '../../../services/environme
 import { isDark } from '../../../../platform/theme/common/theme.js';
 import { IColorTheme, IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { MODERN_UI_INACTIVE_SHELL_BACKGROUND, MODERN_UI_SHELL_BACKGROUND, TITLE_BAR_ACTIVE_BACKGROUND, TITLE_BAR_ACTIVE_FOREGROUND, TITLE_BAR_INACTIVE_FOREGROUND, TITLE_BAR_INACTIVE_BACKGROUND, TITLE_BAR_BORDER, WORKBENCH_BACKGROUND } from '../../../common/theme.js';
-import { isMacintosh, isWindows, isLinux, isWeb, isNative, platformLocale } from '../../../../base/common/platform.js';
+import { isMacintosh, isWindows, isLinux, isWeb, isNative, language, platformLocale } from '../../../../base/common/platform.js';
+import { Codicon } from '../../../../base/common/codicons.js';
+import { renderIcon } from '../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { Color } from '../../../../base/common/color.js';
 import { EventType, EventHelper, Dimension, append, $, addDisposableListener, prepend, reset, getWindow, getWindowId, isAncestor, getActiveDocument, isHTMLElement, AnimationFrameScheduler } from '../../../../base/browser/dom.js';
 import { CustomMenubarControl } from './menubarControl.js';
@@ -65,6 +67,30 @@ import {
 	createAexusThemeToggleIconSvg,
 	toggleAexusColorTheme,
 } from './aexusThemeToggle.js';
+
+export function createSecretaryButton(accessor: ServicesAccessor, parent: HTMLElement): IDisposable {
+	const store = new DisposableStore();
+	const commands = accessor.get(ICommandService);
+	const keybindings = accessor.get(IKeybindingService);
+	const configuration = accessor.get(IConfigurationService);
+	const command = 'workbench.action.ade.toggleSecretary';
+	const setting = 'aexus.ade.displayLanguage';
+	const label = $('span');
+	const button = append(parent, $<HTMLButtonElement>('button.aexus-secretary-toggle', { type: 'button' }, renderIcon(Codicon.layoutSidebarRight), label));
+	const update = () => {
+		const locale = configuration.getValue<string>(setting);
+		const chinese = locale === 'zh-cn' || (locale === 'auto' && language.startsWith('zh'));
+		label.textContent = chinese ? '秘书' : 'Secretary';
+		const action = chinese ? '切换秘书侧栏' : 'Toggle Secretary Sidebar';
+		button.setAttribute('aria-label', action);
+		button.title = keybindings.appendKeybinding(action, command);
+	};
+	update();
+	store.add(keybindings.onDidUpdateKeybindings(update));
+	store.add(Event.filter(configuration.onDidChangeConfiguration, event => event.affectsConfiguration(setting))(update));
+	store.add(addDisposableListener(button, EventType.CLICK, () => void commands.executeCommand(command)));
+	return store;
+}
 
 export function createWorkspaceViewSwitch(parent: HTMLElement, service: IWorkViewService): IDisposable {
 	const store = new DisposableStore();
@@ -606,7 +632,10 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			if (isNative && !this.environmentService.isSessionsWindow) {
 				this.workViewService = this.instantiationService.invokeFunction(accessor => accessor.get(IWorkViewService));
 				this._register(createWorkspaceViewSwitch(this.centerContent, this.workViewService));
-				this._register(this.workViewService.onDidChangeView(() => this.createActionToolBarMenus({})));
+				this._register(this.workViewService.onDidChangeView(() => {
+					this.createActionToolBarMenus({});
+					this.titleBarToolBarOverflowScheduler.schedule();
+				}));
 
 				const label = localize('embeddedTheme', "Toggle Light/Dark Color Theme");
 				const toggle = append(this.rightContent, $('button.aexus-embedded-theme', { type: 'button', title: label, 'aria-label': label }));
@@ -663,6 +692,11 @@ export class BrowserTitlebarPart extends Part implements ITitlebarPart {
 			this.actionToolBarElement = append(this.rightContent, $('div.action-toolbar-container'));
 			this.createActionToolBar();
 			this.createActionToolBarMenus();
+		}
+
+		// The regular action toolbar is cleared in embedded views.
+		if (this.workViewService) {
+			this._register(this.instantiationService.invokeFunction(createSecretaryButton, this.rightContent));
 		}
 
 		// Window Controls Container

@@ -5,6 +5,7 @@
 
 import assert from 'assert';
 import { setFullscreen } from '../../../../../base/browser/browser.js';
+import { $, append } from '../../../../../base/browser/dom.js';
 import { CodeWindow, mainWindow } from '../../../../../base/browser/window.js';
 import { IAction } from '../../../../../base/common/actions.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
@@ -14,6 +15,8 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/tes
 import { IConfigurationChangeEvent, IConfigurationService } from '../../../../../platform/configuration/common/configuration.js';
 import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
 import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
+import { ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { IKeybindingService } from '../../../../../platform/keybinding/common/keybinding.js';
 import { IMenu, IMenuService } from '../../../../../platform/actions/common/actions.js';
 import { IActionViewItemFactory, IActionViewItemService } from '../../../../../platform/actions/browser/actionViewItemService.js';
 import { ActionViewItem } from '../../../../../base/browser/ui/actionbar/actionViewItems.js';
@@ -24,7 +27,7 @@ import { IUpdateService, StateType } from '../../../../../platform/update/common
 import { isMacintosh, isWeb } from '../../../../../base/common/platform.js';
 import { getMenuBarVisibility, hasNativeMenu } from '../../../../../platform/window/common/window.js';
 import { CustomMenubarControl } from '../../../../browser/parts/titlebar/menubarControl.js';
-import { BrowserTitlebarPart } from '../../../../browser/parts/titlebar/titlebarPart.js';
+import { BrowserTitlebarPart, createSecretaryButton } from '../../../../browser/parts/titlebar/titlebarPart.js';
 import { TitleBarLeadingActionsGroup } from '../../../../browser/parts/titlebar/titlebarActions.js';
 import { WindowTitle } from '../../../../browser/parts/titlebar/windowTitle.js';
 import { IEditorPartOptions } from '../../../../common/editor.js';
@@ -34,6 +37,7 @@ import { ACCOUNTS_ACTIVITY_ID, GLOBAL_ACTIVITY_ID } from '../../../../common/act
 import { IEditorGroupsContainer } from '../../../../services/editor/common/editorGroupsService.js';
 import { IHostService } from '../../../../services/host/browser/host.js';
 import { ActivityBarPosition, EditorActionsLocation, EditorTabsMode, isCompactMenuInTitlebar, IWorkbenchLayoutService, Parts } from '../../../../services/layout/browser/layoutService.js';
+import { IWorkViewService } from '../../../../services/workView/common/workView.js';
 import { TestContextMenuService, TestHostService, TestLayoutService, TestMenuService, workbenchInstantiationService } from '../../workbenchTestServices.js';
 import { TestActivityService } from '../../../common/workbenchTestServices.js';
 
@@ -245,6 +249,52 @@ suite('Workbench - Titlebar Part', () => {
 
 	const updateTitleBarToolBarOverflow = Reflect.get(BrowserTitlebarPart.prototype, 'updateTitleBarToolBarOverflow') as (this: BrowserTitlebarPart) => void;
 
+	test('Code and Nexus share the Secretary shortcut button, while Insight uses its own entry', () => {
+		const services = store.add(new TestInstantiationService());
+		const config = new TestConfigurationService({ 'aexus.ade.displayLanguage': 'en' });
+		const bindings = store.add(new Emitter<void>());
+		const calls: string[] = [];
+		let shortcut = '⌘J';
+		services.stub(IConfigurationService, config);
+		services.stub(ICommandService, { executeCommand: async id => { calls.push(id); return undefined; } });
+		services.stub(IKeybindingService, {
+			onDidUpdateKeybindings: bindings.event,
+			appendKeybinding: (label, id) => id === 'workbench.action.ade.toggleSecretary' ? `${label} (${shortcut})` : label,
+		});
+		const root = append(document.body, $('.monaco-workbench.mac'));
+		store.add(toDisposable(() => root.remove()));
+		const title = append(root, $('.part.titlebar'));
+		title.style.cssText = 'width:1000px; height:35px';
+		const bar = append(title, $('.titlebar-container.has-center'));
+		append(bar, $('.titlebar-left'));
+		append(append(bar, $('.titlebar-center')), $('.aexus-view-mode-switch'));
+		const right = append(bar, $('.titlebar-right'));
+		const controls = append(right, $('.action-toolbar-container'));
+		controls.style.width = '56px';
+		store.add(createSecretaryButton(services, right));
+		const button = right.querySelector('button')!;
+		assert.strictEqual(button.innerText, 'Secretary');
+		assert.strictEqual(button.title, 'Toggle Secretary Sidebar (⌘J)');
+		button.click();
+		root.classList.add('aexus-work-mode-active');
+		config.setUserConfiguration('aexus.ade.displayLanguage', 'zh-cn');
+		config.onDidChangeConfigurationEmitter.fire({ affectsConfiguration: (key: string): boolean => key === 'aexus.ade.displayLanguage' } as IConfigurationChangeEvent);
+		assert.strictEqual(button.innerText, '秘书');
+		shortcut = '⌘U';
+		bindings.fire();
+		assert.strictEqual(button.title, '切换秘书侧栏 (⌘U)');
+		title.style.width = '360px';
+		assert.strictEqual(button.innerText, '');
+		assert.strictEqual(button.offsetWidth, 26);
+		assert.notStrictEqual(mainWindow.getComputedStyle(button.querySelector('.codicon-layout-sidebar-right')!).display, 'none');
+		assert.ok(controls.getBoundingClientRect().right <= button.getBoundingClientRect().left);
+		assert.ok(button.getBoundingClientRect().right <= title.getBoundingClientRect().right);
+		button.click();
+		assert.deepStrictEqual(calls, ['workbench.action.ade.toggleSecretary', 'workbench.action.ade.toggleSecretary']);
+		root.classList.replace('aexus-work-mode-active', 'aexus-explore-mode-active');
+		assert.strictEqual(button.offsetWidth, 0);
+	});
+
 	test('Work preserves the Build edge and removes Build controls from both toolbar and overflow', () => {
 		const part = Object.create(BrowserTitlebarPart.prototype) as BrowserTitlebarPart;
 		const root = mainWindow.document.createElement('div');
@@ -256,7 +306,10 @@ suite('Workbench - Titlebar Part', () => {
 			workViewService: view,
 			element: root, rootContainer: root, rightContent: root, centerContent: root, actionToolBarElement: root,
 			actionOverflow: { maxItems: 4 },
-			layoutService: { getContainer: () => ({ getBoundingClientRect: () => ({ left: edge }) }) },
+			layoutService: {
+				isVisible: (part: Parts) => part === Parts.EDITOR_PART,
+				getContainer: () => ({ getBoundingClientRect: () => new DOMRect(edge, 0, 640, 480) }),
+			},
 			configurationService: { getValue: () => ActivityBarPosition.HIDDEN },
 			editorGroupsContainer: { partOptions: {} },
 			editorActionsChangeDisposable: store.add(new DisposableStore()),
@@ -417,6 +470,7 @@ suite('Workbench - Titlebar Part', () => {
 	function createTitlebar(configurationService: TestConfigurationService, partCtor: typeof BrowserTitlebarPart = BrowserTitlebarPart) {
 		const root = document.createElement('div');
 		const instantiationService = workbenchInstantiationService(undefined, store);
+		instantiationService.stub(IWorkViewService, { activeView: 'build', onDidChangeView: Event.None });
 		instantiationService.stub(IConfigurationService, configurationService);
 		instantiationService.stub(IHostService, new TestHostService());
 		instantiationService.stub(IContextMenuService, new TestContextMenuService());

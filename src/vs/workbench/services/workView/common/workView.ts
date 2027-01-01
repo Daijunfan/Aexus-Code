@@ -28,5 +28,6 @@ export interface IWorkViewService {
 	readonly activeView: WorkspaceView;
 	readonly onDidChangeView: Event<WorkspaceView>;
 	setActiveView(view: WorkspaceView): void;
+	handleEmbeddedSecretary(action: 'open' | 'toggle'): boolean;
 	restore(): void;
 }

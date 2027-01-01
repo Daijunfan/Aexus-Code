@@ -18,6 +18,7 @@ import { localize } from '../../../../nls.js';
 import { IWorkMainService } from '../../../../platform/workView/common/workView.js';
 import { PermissionCategory } from '../../../../platform/browserView/common/browserPermissions.js';
 import { BrowserViewStorageScope, IBrowserViewKeyDownEvent } from '../../../../platform/browserView/common/browserView.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IKeybindingService } from '../../../../platform/keybinding/common/keybinding.js';
@@ -31,10 +32,50 @@ import { AEXUS_DEFAULT_DARK_THEME, AEXUS_DEFAULT_LIGHT_THEME } from '../../../br
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { workViewGlobalCommands } from '../../../services/workView/common/workView.js';
+import { AdeActiveSessionsViewPane } from '../../ade/browser/adeActiveSessionsView.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
 const WORK_IDLE_HIBERNATE_MS = 10 * 60 * 1000;
+const TOGGLE_SECRETARY = 'workbench.action.ade.toggleSecretary';
+
+// Mount just the secretary body, without registering another Code auxiliary bar view.
+class WorkSecretary extends AdeActiveSessionsViewPane {
+	private opening?: ReturnType<AdeActiveSessionsViewPane['openSecretary']>;
+
+	mount(parent: HTMLElement): void {
+		this.element.classList.add('aexus-work-secretary');
+		this.element.tabIndex = -1;
+		this.element.setAttribute('role', 'complementary');
+		this.element.setAttribute('aria-label', this.title);
+		parent.appendChild(this.element);
+		this._register(toDisposable(() => this.element.remove()));
+		this.renderBody(this.element);
+	}
+
+	override setVisible(visible: boolean): void {
+		this.element.hidden = !visible;
+		super.setVisible(visible);
+	}
+
+	layoutSecretary(top: number): number {
+		this.element.style.top = top + 'px';
+		this.layoutBody(this.element.clientHeight, this.element.clientWidth);
+		return this.element.getBoundingClientRect().width;
+	}
+
+	async focusSecretary(): Promise<void> {
+		this.element.focus();
+		if (!this.currentSession && !this.opening) {
+			this.opening = this.openSecretary(undefined, false, undefined, false).finally(() => { this.opening = undefined; });
+		}
+		if (this.opening) { await this.opening; }
+		// A load can finish after the user closed the sidebar or returned to the website.
+		if (this.currentSession && this.isVisible() && mainWindow.document.activeElement === this.element) {
+			await this.askSecretaryAbout();
+		}
+	}
+}
 
 export class WorkViewHost extends Disposable {
 	private readonly container = $('.aexus-work-view.browser-root', { tabindex: -1 });
@@ -47,6 +88,8 @@ export class WorkViewHost extends Disposable {
 	private readonly modelDisposables = this._register(new DisposableStore());
 	private readonly hibernateTimer = this._register(new RunOnceScheduler(() => this.hibernate(), WORK_IDLE_HIBERNATE_MS));
 	private model?: IBrowserViewModel;
+	private secretary?: WorkSecretary;
+	private secretaryOpen = false;
 	private origin?: string;
 	private active = false;
 	private ready = false;
@@ -55,7 +98,8 @@ export class WorkViewHost extends Disposable {
 
 	constructor(
 		private readonly website: IWorkMainService,
-		@IInstantiationService instantiation: IInstantiationService,
+		@IInstantiationService private readonly instantiation: IInstantiationService,
+		@ICommandService private readonly commands: ICommandService,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@IWorkbenchLayoutService private readonly layoutService: IWorkbenchLayoutService,
 		@IKeybindingService private readonly keybindings: IKeybindingService,
@@ -134,8 +178,32 @@ export class WorkViewHost extends Disposable {
 		}
 		const event = new StandardKeyboardEvent(new KeyboardEvent('keydown', key));
 		const result = this.keybindings.softDispatch(event, this.container);
+		if (key.repeat && result.kind === ResultKind.KbFound && result.commandId === TOGGLE_SECRETARY) {
+			return false;
+		}
 		// With no Build editors open, macOS resolves Cmd+W to closeWindow.
 		return !event.equals(KeyMod.CtrlCmd | KeyCode.KeyW) && result.kind === ResultKind.KbFound && !!result.commandId && workViewGlobalCommands.has(result.commandId);
+	}
+
+	get secretaryVisible(): boolean { return this.secretaryOpen; }
+
+	setSecretaryVisible(visible: boolean): void {
+		if (!this.active) { return; }
+		if (visible && !this.secretary) {
+			this.secretary = this._register(this.instantiation.createInstance(WorkSecretary, {
+				id: 'aexus.work.secretary', title: localize('workSecretary', "Secretary"),
+				onCloseSecretary: () => this.commands.executeCommand(TOGGLE_SECRETARY),
+			}));
+			this.secretary.mount(this.layoutService.mainContainer);
+		}
+		this.secretaryOpen = visible;
+		this.secretary?.setVisible(visible);
+		this.layout();
+		if (visible) {
+			void this.secretary?.focusSecretary();
+		} else {
+			this.container.focus();
+		}
 	}
 
 	setVisible(active: boolean): void {
@@ -146,6 +214,7 @@ export class WorkViewHost extends Disposable {
 		this.active = active;
 		this.layoutService.mainContainer.classList.toggle('aexus-work-mode-active', active);
 		this.container.style.display = active ? '' : 'none';
+		this.secretary?.setVisible(active && this.secretaryOpen);
 		if (active) {
 			this.hibernateTimer.cancel();
 			if (!this.ready && !this.starting) {
@@ -195,6 +264,9 @@ export class WorkViewHost extends Disposable {
 		const titlebar = this.layoutService.getContainer(mainWindow, Parts.TITLEBAR_PART);
 		const height = this.layoutService.isVisible(Parts.TITLEBAR_PART, mainWindow) ? titlebar?.getBoundingClientRect().height ?? 35 : 0;
 		this.container.style.setProperty('--aexus-titlebar-height', height + 'px');
+		// The native WebContentsView must stop at the sidebar edge, including while resizing.
+		const right = this.secretary?.isVisible() ? this.secretary.layoutSecretary(height) : 0;
+		this.container.style.right = right + 'px';
 		if (this.model) {
 			const rect = getDomNodePagePosition(this.container);
 			void this.model.layout({

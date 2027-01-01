@@ -6,10 +6,38 @@
 .monaco-workbench > :is(.aexus-work-view, .aexus-explore-view) {
 	position: absolute;
 	inset: var(--aexus-titlebar-height, 35px) 0 0;
+	width: auto;
 	height: auto;
 	z-index: 2400;
 	background: var(--vscode-editor-background);
 	color: var(--vscode-foreground);
+}
+
+.monaco-workbench > .aexus-work-secretary {
+	position: absolute;
+	right: 0;
+	bottom: 0;
+	width: min(clamp(340px, 32%, 520px), calc(100% - 48px));
+	box-sizing: border-box;
+	overflow: hidden;
+	z-index: 2400;
+	border-left: 1px solid var(--vscode-sideBar-border, var(--vscode-panel-border));
+	background: var(--vscode-sideBar-background);
+	color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+}
+
+.monaco-workbench > .aexus-work-secretary[hidden] {
+	display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.monaco-workbench > .aexus-work-secretary:not([hidden]) .ade-session-shell {
+		animation: aexus-secretary-in 160ms cubic-bezier(.2,.75,.25,1);
+	}
+}
+
+@keyframes aexus-secretary-in {
+	from { opacity: 0; transform: translateX(12px); }
 }
 
 :is(.aexus-work-status, .aexus-explore-status):not([hidden]) {

@@ -11,12 +11,15 @@ import { AdePages } from './adePages.js';
 import { AdePageTab, AdePageTabPane, AdePageTabSerializer } from './adePageTab.js';
 import { AdeProjectTagsService, IAdeProjectTagsService } from './adeProjectTags.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { isWeb } from '../../../../base/common/platform.js';
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
+import { IWorkViewService } from '../../../services/workView/common/workView.js';
+import { IsSessionsWindowContext } from '../../../common/contextkeys.js';
 import { openNativeEditor, nativeSessionResource } from './adeNativeEditor.js';
 import { isCodeEditor } from '../../../../editor/browser/editorBrowser.js';
 import { ITextModel } from '../../../../editor/common/model.js';
@@ -51,7 +54,7 @@ import { ContextKeyExpr, IContextKeyService } from '../../../../platform/context
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-import { KeybindingsRegistry } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -760,6 +763,9 @@ registerAction2Safe(class OpenAdeSecretaryAction extends Action2 {
 		});
 	}
 	async run(accessor: ServicesAccessor, resource?: string): Promise<void> {
+		if (!resource && tryGetOptionalService<IWorkViewService>(accessor, IWorkViewService)?.handleEmbeddedSecretary('open')) {
+			return;
+		}
 		const views = accessor.get(IViewsService);
 		const sessions = accessor.get(IAdeSessionsService);
 		const layout = accessor.get(IWorkbenchLayoutService);
@@ -776,23 +782,25 @@ registerAction2Safe(class ToggleAdeSecretaryAction extends Action2 {
 			id: 'workbench.action.ade.toggleSecretary',
 			title: localize2('toggleAdeSecretary', "Aexus: Toggle Secretary"),
 			f1: true,
+			keybinding: {
+				primary: KeyMod.CtrlCmd | KeyCode.KeyJ,
+				weight: KeybindingWeight.WorkbenchContrib,
+				when: IsSessionsWindowContext.negate()
+			},
 		});
 	}
 	async run(accessor: ServicesAccessor): Promise<void> {
+		if (tryGetOptionalService<IWorkViewService>(accessor, IWorkViewService)?.handleEmbeddedSecretary('toggle')) {
+			return;
+		}
 		const layout = accessor.get(IWorkbenchLayoutService);
 		const views = accessor.get(IViewsService);
-		const commands = accessor.get(ICommandService);
 		const activePane = views.getActiveViewWithId<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID);
 		if (layout.isVisible(Parts.AUXILIARYBAR_PART) && activePane?.currentTab === 'secretary') {
 			layout.setPartHidden(true, Parts.AUXILIARYBAR_PART);
 			return;
 		}
-		if (CommandsRegistry.getCommand('workbench.action.aexus.switchToBuild')) {
-			await commands.executeCommand('workbench.action.aexus.switchToBuild').catch(() => { });
-		}
-		layout.setPartHidden(false, Parts.AUXILIARYBAR_PART);
-		const pane = await views.openView<AdeActiveSessionsViewPane>(ADE_ACTIVE_SESSIONS_VIEW_ID, true);
-		await pane?.askSecretaryAbout(undefined);
+		await accessor.get(ICommandService).executeCommand('workbench.action.ade.openSecretary');
 	}
 });
 

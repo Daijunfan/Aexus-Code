@@ -10,6 +10,7 @@ export interface IExploreViewSync {
 	readonly theme: 'light' | 'dark';
 	readonly visible: boolean;
 	readonly zoomFactor: number;
+	readonly secretary?: 'open' | 'toggle';
 }
 
 export interface IExploreMainService {

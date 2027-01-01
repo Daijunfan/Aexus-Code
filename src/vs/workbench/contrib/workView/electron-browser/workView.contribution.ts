@@ -51,6 +51,18 @@ export class WorkViewService extends Disposable implements IWorkViewService {
 
 	get activeView(): WorkspaceView { return this.view ?? 'build'; }
 
+	handleEmbeddedSecretary(action: 'open' | 'toggle'): boolean {
+		if (this.activeView === 'explore') {
+			this.exploreHost?.requestSecretary(action);
+			return true;
+		}
+		if (this.activeView === 'work') {
+			this.host?.setSecretaryVisible(action === 'open' || !this.host.secretaryVisible);
+			return true;
+		}
+		return false;
+	}
+
 	restore(): void {
 		if (this.view) {
 			return;
