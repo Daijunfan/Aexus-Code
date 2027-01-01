@@ -1736,7 +1736,7 @@ export class CodeApplication extends Disposable {
 		const context = isLaunchedFromCli(process.env) ? OpenContext.CLI : OpenContext.DESKTOP;
 		const args = this.environmentMainService.args;
 
-		// Handle standalone Secretary quick popup launch (e.g. triggered via global Cmd+J while app was closed)
+		// Handle an explicit standalone Secretary popup launch.
 		if (args['secretary-popup']) {
 			await this.secretaryQuickWindowMainService?.showPopup();
 			return [];

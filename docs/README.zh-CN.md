@@ -33,7 +33,7 @@
 - **8 大本机原生编码引擎**：统一接入 **Google Antigravity**、**Claude Code**、**Codex**、**OpenCode**、**Kilo Code**、**Pi**、**Cline** 与 **DeepSeek Harness (DSH)**，完整保留各引擎原生的鉴权、配置、套餐余量与会话记录。
 - **本机与 SSH 远端主机**：每个本地仓库或 `aexus-ssh://` 远端目录都是独立项目，支持零服务端 SSH 终端、远端文件编辑与 Git 差异对比。
 - **智能体驱动的无箭头左栏嵌套会话拓扑**：在左侧 `Projects` 栏右键任意项目即可在 **Show Files** 与 **Show Sessions** 间切换；采用无折叠箭头的清晰层级视图，由智能体与 **`Build` 秘书** 通过控制平面 CLI 统一维护递进关系（禁止手动拖拽错乱）。
-- **零重载跨页面会话管理**：通过主区多页面（`page new / switch / move / project`）、右侧实时 `Sessions`（`All` / `Running` / `Idle`）面板、`aexus-code ade` CLI 与 **`Build` 秘书**（`⌥⌘N`）协同调度多项目会话。
+- **零重载跨页面会话管理**：通过主区多页面（`page new / switch / move / project`）、右侧实时 `Sessions`（`All` / `Running` / `Idle`）面板、`aexus-code ade` CLI 与 **`Build` 秘书**协同调度多项目会话。
 
 ### Nexus 多智能体协作
 

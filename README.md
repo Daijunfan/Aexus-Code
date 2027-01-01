@@ -33,7 +33,7 @@ Choose **Code**, **Nexus** or **Insight** from the title bar. Use `Ctrl+Alt+W` /
 - **8 Native BYO-CLI Coding Engines**: First-class adapters for **Google Antigravity**, **Claude Code**, **Codex**, **OpenCode**, **Kilo Code**, **Pi**, **Cline**, and **DeepSeek Harness (DSH)** — preserving each engine's native auth, configs, quota telemetry, and conversation history.
 - **Local & SSH Remote Hosts**: Treat every local repository or `aexus-ssh://` remote folder as a unified project with zero-server SSH terminals, remote file editing, and repository-aware Git diffs.
 - **Agent-Driven No-Chevron Nested Session Tree**: Switch any project folder in the left `Projects` sidebar between **Show Files** and **Show Sessions** to display clean, chevron-free nested team hierarchies managed by agents and the **`Build` Secretary** — never cluttered by manual drag-and-drop.
-- **Zero-Reload Cross-Page Session Management**: Organize workspace pages (`page new / switch / move / project`), monitor live `All` / `Running` / `Idle` sessions in the right `Sessions` sidebar, and coordinate across projects via `aexus-code ade` CLI (`ade.cjs`) and the **`Build` Secretary** (`⌥⌘N`).
+- **Zero-Reload Cross-Page Session Management**: Organize workspace pages (`page new / switch / move / project`), monitor live `All` / `Running` / `Idle` sessions in the right `Sessions` sidebar, and coordinate across projects via `aexus-code ade` CLI (`ade.cjs`) and the **`Build` Secretary** in the Sessions sidebar.
 
 ### Nexus
 

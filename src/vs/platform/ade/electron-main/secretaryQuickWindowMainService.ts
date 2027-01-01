@@ -10,7 +10,7 @@ import * as os from 'os';
 import * as path from '../../../base/common/path.js';
 import { randomBytes } from 'crypto';
 import { ChildProcess, spawn } from 'child_process';
-import { app, BrowserWindow, globalShortcut, nativeTheme, screen } from 'electron';
+import { app, BrowserWindow, nativeTheme, screen } from 'electron';
 import { RunOnceScheduler } from '../../../base/common/async.js';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
@@ -94,7 +94,6 @@ export class SecretaryQuickWindowMainService extends Disposable {
 	private httpPort = 0;
 	private readonly authToken = randomBytes(24).toString('hex');
 	private socketServer: net.Server | undefined;
-	private registeredGlobalShortcut = false;
 	private state: IPopupPersistedState;
 	private activeChild: ChildProcess | undefined;
 	private activeStreamId: string | undefined;
@@ -109,7 +108,6 @@ export class SecretaryQuickWindowMainService extends Disposable {
 		this.state = { engine: 'claude', sessionIds: {}, messages: [] };
 		void this.loadState();
 		void this.startSocketServer();
-		this.tryRegisterGlobalShortcut();
 		const onThemeChange = () => this.broadcastEvent('theme', { dark: nativeTheme.shouldUseDarkColors });
 		nativeTheme.on('updated', onThemeChange);
 		this._register({ dispose: () => nativeTheme.off('updated', onThemeChange) });
@@ -176,21 +174,6 @@ export class SecretaryQuickWindowMainService extends Disposable {
 			this.socketServer = server;
 		} catch (err) {
 			this.logService.warn('[SecretaryQuickWindow] Failed to start Unix socket:', err);
-		}
-	}
-
-	private tryRegisterGlobalShortcut(): void {
-		// If the lightweight macOS LaunchAgent hotkey daemon is installed, it owns Cmd+J
-		// globally (even when Aexus Code is quit) and signals our Unix socket.
-		// Still attempt Electron globalShortcut registration as a clean fallback when the daemon isn't running.
-		try {
-			if (!globalShortcut.isRegistered('CommandOrControl+J')) {
-				this.registeredGlobalShortcut = globalShortcut.register('CommandOrControl+J', () => {
-					void this.handleGlobalTrigger();
-				});
-			}
-		} catch (err) {
-			this.logService.trace('[SecretaryQuickWindow] globalShortcut.register skipped:', err);
 		}
 	}
 
@@ -809,7 +792,7 @@ export class SecretaryQuickWindowMainService extends Disposable {
   <main id="stage"></main>
   <footer>
     <div class="composer">
-      <textarea id="input" rows="1" placeholder="Ask Aexus Secretary anything… (⌘J to toggle, Esc to hide)"></textarea>
+      <textarea id="input" rows="1" placeholder="Ask Aexus Secretary anything… (Esc to hide)"></textarea>
       <button id="sendBtn" class="send-btn" title="Send (Enter)">↑</button>
     </div>
   </footer>
@@ -835,7 +818,7 @@ function formatInline(s) {
 }
 function render() {
   if (!messages.length) {
-    stage.innerHTML = '<div class="empty"><h2>Aexus Secretary</h2><p>Quickly ask questions, delegate coding tasks, or orchestrate projects from anywhere on macOS.</p><div class="kbd-hint">⌘J Toggle · Esc Hide · ↵ Send</div></div>';
+    stage.innerHTML = '<div class="empty"><h2>Aexus Secretary</h2><p>Quickly ask questions, delegate coding tasks, or orchestrate projects from anywhere on macOS.</p><div class="kbd-hint">Esc Hide · ↵ Send</div></div>';
     return;
   }
   const atBottom = stage.scrollHeight - stage.scrollTop - stage.clientHeight < 64;
@@ -949,10 +932,6 @@ void init();
 
 	override dispose(): void {
 		this.cancelActiveStream();
-		if (this.registeredGlobalShortcut) {
-			try { globalShortcut.unregister('CommandOrControl+J'); } catch { /* ignore */ }
-			this.registeredGlobalShortcut = false;
-		}
 		if (this.popupWindow && !this.popupWindow.isDestroyed()) {
 			this.popupWindow.destroy();
 		}

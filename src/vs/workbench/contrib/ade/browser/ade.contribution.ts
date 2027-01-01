@@ -12,7 +12,6 @@ import { AdePageTab, AdePageTabPane, AdePageTabSerializer } from './adePageTab.j
 import { AdeProjectTagsService, IAdeProjectTagsService } from './adeProjectTags.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { mainWindow } from '../../../../base/browser/window.js';
@@ -52,7 +51,7 @@ import { ContextKeyExpr, IContextKeyService } from '../../../../platform/context
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { InstantiationType, registerSingleton } from '../../../../platform/instantiation/common/extensions.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-import { KeybindingsRegistry, KeybindingWeight } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
+import { KeybindingsRegistry } from '../../../../platform/keybinding/common/keybindingsRegistry.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -758,7 +757,6 @@ registerAction2Safe(class OpenAdeSecretaryAction extends Action2 {
 			id: 'workbench.action.ade.openSecretary',
 			title: localize2('openAdeSecretary', "Aexus: Open Secretary"),
 			f1: true,
-			keybinding: { primary: KeyMod.CtrlCmd | KeyMod.Alt | KeyCode.KeyN, weight: KeybindingWeight.WorkbenchContrib },
 		});
 	}
 	async run(accessor: ServicesAccessor, resource?: string): Promise<void> {
@@ -778,7 +776,6 @@ registerAction2Safe(class ToggleAdeSecretaryAction extends Action2 {
 			id: 'workbench.action.ade.toggleSecretary',
 			title: localize2('toggleAdeSecretary', "Aexus: Toggle Secretary"),
 			f1: true,
-			keybinding: { primary: KeyMod.CtrlCmd | KeyCode.KeyJ, weight: KeybindingWeight.WorkbenchContrib + 50 },
 		});
 	}
 	async run(accessor: ServicesAccessor): Promise<void> {
