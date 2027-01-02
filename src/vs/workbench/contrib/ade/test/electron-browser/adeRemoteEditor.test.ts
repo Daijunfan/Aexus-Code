@@ -11,6 +11,8 @@ import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/tes
 import { ITextModelService } from '../../../../../editor/common/services/resolverService.js';
 import { IBrowserViewTitleChangeEvent } from '../../../../../platform/browserView/common/browserView.js';
 import { CommandsRegistry, ICommandService } from '../../../../../platform/commands/common/commands.js';
+import { ColorScheme } from '../../../../../platform/theme/common/theme.js';
+import { IColorTheme, IThemeService } from '../../../../../platform/theme/common/themeService.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../../services/editor/common/editorService.js';
@@ -18,10 +20,12 @@ import { workbenchInstantiationService } from '../../../../test/browser/workbenc
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
 import { IAdeSessionsService } from '../../browser/adeSessionsService.js';
 import {
+	bindRemoteThemeSync,
 	evictAllWarmRemoteViews,
 	parseRemoteBrowserTabTitle,
 	RemoteAgentInput,
 	RemoteAgentSerializer,
+	resolveRemoteHostTheme,
 } from '../../electron-browser/adeRemoteEditor.js';
 
 suite('RemoteAgentInput session binding, title sync & serialization', () => {
@@ -51,6 +55,8 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		assert.strictEqual(parseRemoteBrowserTabTitle('localhost:44423/?aexusRemote=1'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('[::1]:8080/index.html'), undefined);
 		assert.strictEqual(parseRemoteBrowserTabTitle('foo?tkn=123456 — Aexus Code'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('foo?aexusTheme=Default+Light+Modern'), undefined);
+		assert.strictEqual(parseRemoteBrowserTabTitle('foo?aexusThemeKind=light'), undefined);
 	});
 
 	test('binds provisional remote draft via _aexus.updateRemoteTabSession, syncs onDidChangeTitle fallback, matches bound session, and serializes canonical request', async () => {
@@ -493,6 +499,119 @@ suite('RemoteAgentInput session binding, title sync & serialization', () => {
 		const diffCall2 = openedCalls.at(-1)?.ed as { original: { resource: URI }; modified: { resource: URI } };
 		assert.notStrictEqual(diffCall1.original.resource.toString(), diffCall2.original.resource.toString(), 'Full-content hash must distinguish diffs with identical first 256 chars');
 		assert.notStrictEqual(diffCall1.modified.resource.toString(), diffCall2.modified.resource.toString());
+		store.add({ dispose: () => evictAllWarmRemoteViews() });
+	});
+
+	test('propagates host theme params on boot and reconnect and broadcasts live theme toggles via _aexus.syncRemoteTheme', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const onDidColorThemeChange = store.add(new Emitter<IColorTheme>());
+		let activeTheme: IColorTheme & { settingsId?: string } = {
+			type: ColorScheme.LIGHT,
+			settingsId: 'Solarized Light',
+		} as IColorTheme & { settingsId?: string };
+
+		const themeServiceStub = {
+			getColorTheme: () => activeTheme,
+			onDidColorThemeChange: onDidColorThemeChange.event,
+		} as unknown as IThemeService;
+		inst.stub(IThemeService, themeServiceStub);
+
+		// Verify resolveRemoteHostTheme across all 4 ColorSchemes + fallback defaults
+		assert.deepStrictEqual(resolveRemoteHostTheme(themeServiceStub), { theme: 'Solarized Light', kind: 'light' });
+		activeTheme = { type: ColorScheme.LIGHT } as IColorTheme;
+		assert.deepStrictEqual(resolveRemoteHostTheme(themeServiceStub), { theme: 'Default Light Modern', kind: 'light' });
+		activeTheme = { type: ColorScheme.HIGH_CONTRAST_LIGHT } as IColorTheme;
+		assert.deepStrictEqual(resolveRemoteHostTheme(themeServiceStub), { theme: 'Default High Contrast Light', kind: 'hcLight' });
+		activeTheme = { type: ColorScheme.HIGH_CONTRAST_DARK } as IColorTheme;
+		assert.deepStrictEqual(resolveRemoteHostTheme(themeServiceStub), { theme: 'Default High Contrast', kind: 'hcDark' });
+		activeTheme = { type: ColorScheme.DARK } as IColorTheme;
+		assert.deepStrictEqual(resolveRemoteHostTheme(themeServiceStub), { theme: 'Default Dark Modern', kind: 'dark' });
+
+		// Start in Light Mode with explicit settingsId
+		activeTheme = { type: ColorScheme.LIGHT, settingsId: 'Default Light Modern' } as IColorTheme & { settingsId?: string };
+
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidChangeSessions: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+		});
+
+		const createdUrls: string[] = [];
+		const reloadedUrls: string[] = [];
+		const syncedThemes: Array<{ theme: string; kind: string }> = [];
+		const disposeEmitter = store.add(new Emitter<void>());
+		const fakeModel = new class extends mock<IBrowserViewModel>() {
+			override url = '';
+			override title = '';
+			override error = undefined;
+			override onDidChangeTitle = Event.None;
+			override onWillDispose = disposeEmitter.event;
+			override async loadURL(nextUrl: string): Promise<void> {
+				reloadedUrls.push(nextUrl);
+				this.url = nextUrl;
+			}
+			override dispose(): void { disposeEmitter.fire(); }
+		}();
+
+		inst.stub(IBrowserViewWorkbenchService, {
+			createExternalBrowserView: async (url: string) => {
+				createdUrls.push(url);
+				fakeModel.url = url;
+				return fakeModel;
+			},
+		});
+		const commandStub = {
+			executeCommand: async <T>(cmd: string, payload?: unknown) => {
+				if (cmd === '_aexus.acquireRemoteView') {
+					return 'http://127.0.0.1:41234/?tkn=tok1&aexusViewId=v-theme&aexusViewPort=52222' as T;
+				}
+				if (cmd === '_aexus.syncRemoteTheme' && payload && typeof payload === 'object') {
+					syncedThemes.push(payload as { theme: string; kind: string });
+				}
+				return undefined as T;
+			},
+		} as unknown as ICommandService;
+		inst.stub(ICommandService, commandStub);
+
+		// When 0 remote views are live, bindRemoteThemeSync does NOT fire _aexus.syncRemoteTheme
+		const syncBinding = store.add(bindRemoteThemeSync(themeServiceStub, commandStub));
+		onDidColorThemeChange.fire(activeTheme);
+		assert.deepStrictEqual(syncedThemes, []);
+
+		// Connecting a remote view passes aexusTheme & aexusThemeKind in boot URL and seeds _aexus.syncRemoteTheme
+		const req = URI.parse('aexus-native://aexus+bupt208/home/djf/Atlas?codex#conv-theme');
+		const input = store.add(inst.createInstance(RemoteAgentInput, req, undefined, undefined, undefined));
+		await input.getModel();
+
+		assert.strictEqual(createdUrls.length, 1);
+		const bootUrl = new URL(createdUrls[0]);
+		assert.strictEqual(bootUrl.searchParams.get('aexusTheme'), 'Default Light Modern');
+		assert.strictEqual(bootUrl.searchParams.get('aexusThemeKind'), 'light');
+		assert.deepStrictEqual(syncedThemes, [{ theme: 'Default Light Modern', kind: 'light' }]);
+
+		// Live host theme toggle while remote view is open broadcasts via _aexus.syncRemoteTheme
+		activeTheme = { type: ColorScheme.DARK, settingsId: 'Default Dark Modern' } as IColorTheme & { settingsId?: string };
+		onDidColorThemeChange.fire(activeTheme);
+		assert.deepStrictEqual(syncedThemes, [
+			{ theme: 'Default Light Modern', kind: 'light' },
+			{ theme: 'Default Dark Modern', kind: 'dark' },
+		]);
+
+		// Host reconnect updates URL query params to the latest host theme
+		const reconnectCmd = CommandsRegistry.getCommand('_aexus.remoteHostReconnected')!;
+		const count = await inst.invokeFunction(accessor => reconnectCmd.handler(accessor, { alias: 'bupt208', port: 45679, token: 'tok2' }));
+		assert.strictEqual(count, 1);
+		assert.strictEqual(reloadedUrls.length, 1);
+		const reconnectedUrl = new URL(reloadedUrls[0]);
+		assert.strictEqual(reconnectedUrl.searchParams.get('aexusTheme'), 'Default Dark Modern');
+		assert.strictEqual(reconnectedUrl.searchParams.get('aexusThemeKind'), 'dark');
+
+		// Disposing the sync binding stops further broadcasts cleanly
+		syncBinding.dispose();
+		activeTheme = { type: ColorScheme.LIGHT, settingsId: 'Default Light Modern' } as IColorTheme & { settingsId?: string };
+		onDidColorThemeChange.fire(activeTheme);
+		assert.strictEqual(syncedThemes.length, 2);
 		store.add({ dispose: () => evictAllWarmRemoteViews() });
 	});
 });

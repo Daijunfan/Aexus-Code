@@ -35,8 +35,20 @@ import { IHostService } from '../../../services/host/browser/host.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
 import { EditorAreaFocusContext, EditorPartMaximizedEditorGroupContext, EditorPartMultipleEditorGroupsContext, EditorTabsVisibleContext, IsTopRightEditorGroupContext } from '../../../common/contextkeys.js';
+import { isWeb } from '../../../../base/common/platform.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { getGroupTransferVeto } from './editorTransferVeto.js';
+
+function isEmbeddedAexusRemoteSession(): boolean {
+	if (!isWeb) {
+		return false;
+	}
+	try {
+		return mainWindow.location.hostname === '127.0.0.1' && new URLSearchParams(mainWindow.location.search).has('aexusSession');
+	} catch {
+		return false;
+	}
+}
 
 /**
  * The width (in pixels) of each visible editor card border when the
@@ -1278,7 +1290,7 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		parent.appendChild(this.container);
 
 		// Grid control
-		this._willRestoreState = !options || options.restorePreviousState;
+		this._willRestoreState = !isEmbeddedAexusRemoteSession() && (!options || options.restorePreviousState);
 		this.doCreateGridControl();
 
 		// Centered layout widget
@@ -1713,6 +1725,11 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 	}
 
 	protected override saveState(): void {
+		if (isEmbeddedAexusRemoteSession()) {
+			// Embedded Aexus remote tabs share IndexedDB per remote origin; never persist
+			// editor grid state so one remote tab never pollutes sibling remote tabs.
+			return;
+		}
 
 		// Persist grid UI state
 		if (this.gridWidget) {

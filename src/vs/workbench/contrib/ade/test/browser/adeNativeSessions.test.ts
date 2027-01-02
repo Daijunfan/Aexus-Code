@@ -2568,4 +2568,167 @@ suite('Native session tabs', () => {
 		assert.strictEqual(draftCreateCount, 1, 'ordinary open waiting on a cancelled open must fall through and create 1 draft');
 		assert.strictEqual(draftGroup.editors.length, 1);
 	});
+
+	test('fresh non-draft Codex openNativeEditor posts navigate-to-route on webview ready (and skips drafts / disposed tabs)', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = URI.parse('vscode-remote://aexus+bupt208/home/djf/develop/CS/Atlas');
+		const e01Id = '01a2b21b-5ddb-7793-b8da-4494b2572eaa';
+		const e01Res = URI.from({ scheme: 'aexus-codex', path: '/' + e01Id });
+		const draftId = '01a2c1f0-5a72-7000-8000-000000000111';
+		const draftRes = URI.from({ scheme: 'aexus-codex', path: '/' + draftId });
+
+		inst.stub(ICommandService, { executeCommand: async () => undefined } as unknown as ICommandService);
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => undefined });
+		inst.stub(IExtensionService, {
+			getExtension: async () => ({
+				...nullExtensionDescription,
+				identifier: new ExtensionIdentifier('openai.chatgpt'),
+				extensionLocation: URI.parse('vscode-remote://aexus+bupt208/home/djf/.aexus-code-server/extensions/openai.chatgpt'),
+			}),
+			activateById: async () => undefined,
+		});
+		inst.stub(IEditorGroupsService, { groups: [], activeGroup: undefined as unknown as IEditorGroup });
+
+		const postedById: Record<string, unknown[]> = {};
+		const readyEmitters: Record<string, Emitter<unknown>> = {};
+		const createdEditors: CustomEditorInput[] = [];
+
+		inst.stub(IEditorService, {
+			openEditor: (async (input: { resource?: URI }) => {
+				const key = input.resource!.path;
+				const posted: unknown[] = [];
+				const onMsg = store.add(new Emitter<unknown>());
+				postedById[key] = posted;
+				readyEmitters[key] = onMsg;
+				const created = store.add(inst.createInstance(CustomEditorInput, {
+					resource: input.resource!,
+					viewType: 'chatgpt.conversationEditor',
+					preferredName: 'Codex',
+					webviewTitle: 'Codex',
+					iconPath: undefined,
+				}, {
+					postMessage: async (msg: unknown) => { posted.push(msg); return true; },
+					onMessage: onMsg.event,
+					dispose: () => { },
+				} as unknown as IOverlayWebview, {}));
+				createdEditors.push(created);
+				return { input: created };
+			}) as unknown as IEditorService['openEditor'],
+		});
+
+		// 1. Fresh non-draft remote Codex open with delayed readiness (>50ms, e.g. 75ms) posts navigate-to-route
+		//    EXACTLY ONCE on 'ready' (zero premature 50ms send, zero double-post).
+		assert.strictEqual(await openNativeEditor(inst, 'codex', folder, { resource: e01Res, nativeId: e01Id }), true);
+		await new Promise<void>(resolve => setTimeout(resolve, 75));
+		assert.deepStrictEqual(postedById[`/local/${e01Id}`], [], 'fresh open must NOT prematurely post at 50ms before ready');
+		readyEmitters[`/local/${e01Id}`].fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 10));
+		assert.deepStrictEqual(postedById[`/local/${e01Id}`], [{ type: 'navigate-to-route', path: `/local/${e01Id}` }]);
+
+		// 2. Fresh provisional draft open NEVER posts navigate-to-route.
+		assert.strictEqual(await openNativeEditor(inst, 'codex', folder, { resource: draftRes, nativeId: draftId, provisional: true }), true);
+		readyEmitters['/extension/panel/new'].fire({ type: 'ready' });
+		assert.deepStrictEqual(postedById['/extension/panel/new'], []);
+
+		// 3. Disposing a freshly opened tab before 'ready' cancels pending navigation cleanly (zero leaks, zero late posts).
+		const dispId = '01a2b21b-5ddb-7793-b8da-4494b2572ebb';
+		const dispRes = URI.from({ scheme: 'aexus-codex', path: '/' + dispId });
+		assert.strictEqual(await openNativeEditor(inst, 'codex', folder, { resource: dispRes, nativeId: dispId }), true);
+		const disposedEditor = createdEditors[createdEditors.length - 1];
+		disposedEditor.dispose();
+		readyEmitters[`/local/${dispId}`].fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 70));
+		assert.deepStrictEqual(postedById[`/local/${dispId}`], []);
+
+		// 4. Thread switched/rebound before 'ready' arrives -> 0 stale navigate-to-route posts.
+		const reboundId = '01a2b21b-5ddb-7793-b8da-4494b2572ebc';
+		const reboundRes = URI.from({ scheme: 'aexus-codex', path: '/' + reboundId });
+		const otherThreadRes = URI.from({ scheme: 'aexus-codex', path: '/01a2b21b-5ddb-7793-b8da-4494b2572ebd' });
+		assert.strictEqual(await openNativeEditor(inst, 'codex', folder, { resource: reboundRes, nativeId: reboundId }), true);
+		const reboundEditor = createdEditors[createdEditors.length - 1];
+		reboundEditor.agentSessionResource = otherThreadRes;
+		readyEmitters[`/local/${reboundId}`].fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 20));
+		assert.deepStrictEqual(postedById[`/local/${reboundId}`], [], 'rebound editor must NOT receive stale navigate-to-route');
+
+		// 5. Local fresh non-draft Codex open also navigates once on 'ready' (and skips drafts).
+		const localFolder = URI.file('/tmp/aexus-local-codex');
+		const localId = '01a2b21b-5ddb-7793-b8da-4494b2572ebe';
+		const localRes = URI.from({ scheme: 'aexus-codex', path: '/' + localId });
+		assert.strictEqual(await openNativeEditor(inst, 'codex', localFolder, { resource: localRes, nativeId: localId }), true);
+		readyEmitters[`/local/${localId}`].fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 10));
+		assert.deepStrictEqual(postedById[`/local/${localId}`], [{ type: 'navigate-to-route', path: `/local/${localId}` }]);
+
+		// 6. Failed postMessage delivery (returns false / rejects) does not falsely mark delivered and retries on 'ready'.
+		const retryOnMsg = store.add(new Emitter<unknown>());
+		const retryAttempts: unknown[] = [];
+		let allowDeliver = false;
+		const retryTab = store.add(inst.createInstance(CustomEditorInput, {
+			resource: URI.parse('openai-codex://route/local/01a2b21b-5ddb-7793-b8da-4494b2572ebf'),
+			viewType: 'chatgpt.conversationEditor',
+			preferredName: 'Codex',
+			webviewTitle: 'Codex',
+			iconPath: undefined,
+		}, {
+			postMessage: async (msg: unknown) => {
+				retryAttempts.push(msg);
+				return allowDeliver;
+			},
+			onMessage: retryOnMsg.event,
+			dispose: () => { },
+		} as unknown as IOverlayWebview, {}));
+		assert.strictEqual(navigateCodexEditorToConversation(retryTab, '01a2b21b-5ddb-7793-b8da-4494b2572ebf', { waitForReady: true, fallbackTimeoutMs: 25 }), true);
+		await new Promise<void>(resolve => setTimeout(resolve, 45));
+		assert.strictEqual(retryAttempts.length, 1, 'fallback timer attempts once when ready has not arrived');
+		allowDeliver = true;
+		retryOnMsg.fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 15));
+		assert.strictEqual(retryAttempts.length, 2, 'failed delivery must remain armed and retry cleanly on ready');
+		// After successful delivery, subsequent ready must NOT double-post.
+		retryOnMsg.fire({ type: 'ready' });
+		await new Promise<void>(resolve => setTimeout(resolve, 15));
+		assert.strictEqual(retryAttempts.length, 2);
+
+		// 7. When webview is ALREADY ready and immediate postMessage returns false or rejects,
+		//    keep the 'ready' listener armed so a subsequent 'ready' event retries and delivers cleanly.
+		for (const failMode of ['false', 'reject'] as const) {
+			const readyRetryOnMsg = store.add(new Emitter<unknown>());
+			const readyRetryPosts: unknown[] = [];
+			let shouldFail = true;
+			const alreadyReadyTab = store.add(inst.createInstance(CustomEditorInput, {
+				resource: URI.parse(`openai-codex://route/local/01a2b21b-5ddb-7793-b8da-4494b2572ec${failMode === 'false' ? '0' : '1'}`),
+				viewType: 'chatgpt.conversationEditor',
+				preferredName: 'Codex',
+				webviewTitle: 'Codex',
+				iconPath: undefined,
+			}, {
+				postMessage: async (msg: unknown) => {
+					readyRetryPosts.push(msg);
+					if (shouldFail) {
+						if (failMode === 'reject') {
+							throw new Error('webview channel dropped');
+						}
+						return false;
+					}
+					return true;
+				},
+				onMessage: readyRetryOnMsg.event,
+				dispose: () => { },
+			} as unknown as IOverlayWebview, {}));
+			markCodexWebviewReady(alreadyReadyTab.webview);
+			const targetId = `01a2b21b-5ddb-7793-b8da-4494b2572ec${failMode === 'false' ? '0' : '1'}`;
+			assert.strictEqual(navigateCodexEditorToConversation(alreadyReadyTab, targetId, { waitForReady: true }), true);
+			await new Promise<void>(resolve => setTimeout(resolve, 15));
+			assert.strictEqual(readyRetryPosts.length, 1, `alreadyReady immediate send attempted once (${failMode})`);
+			shouldFail = false;
+			readyRetryOnMsg.fire({ type: 'ready' });
+			await new Promise<void>(resolve => setTimeout(resolve, 15));
+			assert.strictEqual(readyRetryPosts.length, 2, `alreadyReady failed post (${failMode}) must retry cleanly on next ready`);
+			// Once delivered, further ready events must NOT double-post.
+			readyRetryOnMsg.fire({ type: 'ready' });
+			await new Promise<void>(resolve => setTimeout(resolve, 15));
+			assert.strictEqual(readyRetryPosts.length, 2);
+		}
+	});
 });

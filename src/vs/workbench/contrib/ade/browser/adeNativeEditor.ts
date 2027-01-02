@@ -329,7 +329,29 @@ export function sanitizeCodexConversationId(idOrResource: string | URI | undefin
 	return raw;
 }
 
-export function postCodexNavigateToRoute(editor: EditorInput | undefined, routePath: string): boolean {
+export interface ICodexNavigateOptions {
+	/**
+	 * When true (fresh cold Codex custom editor opens), wait for webview readiness
+	 * before posting `navigate-to-route` once instead of sending on a 50ms timer and
+	 * replaying again on `'ready'`. A single longer fallback timer guards against
+	 * webviews that never emit an app-ready message.
+	 */
+	readonly waitForReady?: boolean;
+	/**
+	 * Fallback delay in milliseconds when `waitForReady` is true and no readiness
+	 * message arrives. Defaults to `1500` ms.
+	 */
+	readonly fallbackTimeoutMs?: number;
+}
+
+const CODEX_FRESH_NAV_FALLBACK_DELAY_MS = 1500;
+
+function extractCodexRouteConversationId(routePath: string): string | undefined {
+	const match = /^\/local\/([^/?#]+)/.exec(routePath);
+	return match ? sanitizeCodexConversationId(match[1]) : undefined;
+}
+
+export function postCodexNavigateToRoute(editor: EditorInput | undefined, routePath: string, options?: ICodexNavigateOptions): boolean {
 	if (!editor || editor.isDisposed()) {
 		return false;
 	}
@@ -348,21 +370,56 @@ export function postCodexNavigateToRoute(editor: EditorInput | undefined, routeP
 		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
 	}
 
+	const targetConversationId = extractCodexRouteConversationId(routePath);
+	const isStillValidTarget = (): boolean => {
+		if (editor.isDisposed()) {
+			return false;
+		}
+		if (targetConversationId && editor.agentSessionResource?.scheme === 'aexus-codex') {
+			const boundId = sanitizeCodexConversationId(editor.agentSessionResource);
+			if (boundId && boundId !== targetConversationId) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!isStillValidTarget()) {
+		return false;
+	}
+
 	const payload = { type: 'navigate-to-route', path: routePath };
-	const sendOnce = () => {
-		void Promise.resolve(webview.postMessage(payload)).catch(() => { /* ignore */ });
+	const sendOnce = (): Promise<boolean> => {
+		if (!isStillValidTarget()) {
+			return Promise.resolve(false);
+		}
+		return Promise.resolve(webview.postMessage(payload))
+			.then(result => result !== false)
+			.catch(() => false);
 	};
 
-	if (webview[CODEX_WEBVIEW_READY_SYMBOL] || typeof webview.onMessage !== 'function') {
-		sendOnce();
+	if (typeof webview.onMessage !== 'function') {
+		void sendOnce();
 		return true;
 	}
 
-	// Cold / reviving / late-attached webview: coalesce rapid superseding requests into a
-	// single 50ms send (unblocking already-mounted late-attached webviews without flooding
-	// _firstLoadPendingMessages) AND keep a one-shot `ready` listener to replay once React mounts.
+	// Cold / reviving / late-attached / already-ready webview:
+	// - When `alreadyReady` is true, send immediately through the same delivery-checked `deliver()`
+	//   path and keep the `ready` listener armed until `postMessage` actually succeeds (`result !== false`),
+	//   so a failed/rejected immediate post still retries cleanly on a subsequent `'ready'` event.
+	// - When `waitForReady` is true (fresh open), wait for webview readiness and post ONCE
+	//   (no 50ms premature send + replay double-post), with a single longer fallback timer.
+	// - Otherwise (reused/borrowed late-attached tabs), coalesce rapid superseding clicks into
+	//   a single 50ms send while keeping a one-shot explicit `ready` replay if React mounts later.
+	const alreadyReady = Boolean(webview[CODEX_WEBVIEW_READY_SYMBOL]);
+	const waitForReady = Boolean(options?.waitForReady);
+	const timerDelayMs = waitForReady
+		? Math.max(0, options?.fallbackTimeoutMs ?? CODEX_FRESH_NAV_FALLBACK_DELAY_MS)
+		: CODEX_NAV_COALESCE_DELAY_MS;
+
 	let disposed = false;
 	let sent = false;
+	let delivering = false;
+	let retryOnDeliverFailure = false;
 	let msgSub: IDisposable | undefined;
 	let disposeSub: IDisposable | undefined;
 	let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -393,32 +450,92 @@ export function postCodexNavigateToRoute(editor: EditorInput | undefined, routeP
 		handle.dispose();
 		webview[CODEX_STRIP_PENDING_NAV_SYMBOL]?.();
 	});
-	coalesceTimer = setTimeout(() => {
-		coalesceTimer = undefined;
-		if (!disposed && !editor.isDisposed() && !webview[CODEX_WEBVIEW_READY_SYMBOL]) {
-			sent = true;
-			sendOnce();
+
+	const deliver = (disposeOnSuccess: boolean) => {
+		if (disposed) {
+			return;
 		}
-	}, CODEX_NAV_COALESCE_DELAY_MS);
+		if (!isStillValidTarget()) {
+			handle.dispose();
+			return;
+		}
+		delivering = true;
+		void sendOnce().then(delivered => {
+			delivering = false;
+			if (disposed) {
+				return;
+			}
+			if (delivered) {
+				sent = true;
+				if (disposeOnSuccess) {
+					handle.dispose();
+				}
+				return;
+			}
+			if (!isStillValidTarget()) {
+				handle.dispose();
+				return;
+			}
+			if (retryOnDeliverFailure) {
+				retryOnDeliverFailure = false;
+				deliver(disposeOnSuccess);
+			}
+		});
+	};
+
+	if (!alreadyReady) {
+		coalesceTimer = setTimeout(() => {
+			coalesceTimer = undefined;
+			if (!disposed && !sent && !delivering && !webview[CODEX_WEBVIEW_READY_SYMBOL]) {
+				deliver(waitForReady);
+			}
+		}, timerDelayMs);
+	}
+
 	msgSub = webview.onMessage(event => {
-		if (disposed || editor.isDisposed()) {
+		if (disposed || !isStillValidTarget()) {
 			handle.dispose();
 			return;
 		}
 		if (!isCodexWebviewAppReadyMessage(event)) {
 			return;
 		}
-		const shouldReplay = !sent || isCodexWebviewExplicitReadyMessage(event);
-		webview[CODEX_WEBVIEW_READY_SYMBOL] = true;
-		handle.dispose();
-		if (shouldReplay) {
-			sendOnce();
+		if (coalesceTimer !== undefined) {
+			clearTimeout(coalesceTimer);
+			coalesceTimer = undefined;
 		}
+		webview[CODEX_WEBVIEW_READY_SYMBOL] = true;
+		if (alreadyReady || waitForReady) {
+			if (sent) {
+				handle.dispose();
+				return;
+			}
+			if (delivering) {
+				retryOnDeliverFailure = true;
+				return;
+			}
+			deliver(true);
+			return;
+		}
+		const shouldReplay = !sent || isCodexWebviewExplicitReadyMessage(event);
+		if (!shouldReplay) {
+			handle.dispose();
+			return;
+		}
+		if (delivering) {
+			retryOnDeliverFailure = true;
+			return;
+		}
+		deliver(true);
 	});
+
+	if (alreadyReady) {
+		deliver(true);
+	}
 	return true;
 }
 
-export function navigateCodexEditorToConversation(editor: EditorInput | undefined, idOrResource: string | URI | undefined): boolean {
+export function navigateCodexEditorToConversation(editor: EditorInput | undefined, idOrResource: string | URI | undefined, options?: ICodexNavigateOptions): boolean {
 	if (!editor || editor.isDisposed() || isProvisionalDraftEditor(editor)) {
 		return false;
 	}
@@ -431,7 +548,7 @@ export function navigateCodexEditorToConversation(editor: EditorInput | undefine
 	}
 	const querySuffix = extractCodexHostQuery(editor);
 	const routePath = querySuffix ? `/local/${id}?${querySuffix}` : `/local/${id}`;
-	return postCodexNavigateToRoute(editor, routePath);
+	return postCodexNavigateToRoute(editor, routePath, options);
 }
 
 export function normalizeCodexHostQuery(query: string | undefined): string {
@@ -760,6 +877,9 @@ async function doOpenNativeEditor(
 			} else {
 				bindSession(opened, target.resource);
 				clearProvisionalDraftEditor(opened);
+				if (id) {
+					navigateCodexEditorToConversation(opened, id, { waitForReady: true });
+				}
 			}
 		}
 		return { result: true, cancelled: false, opened };

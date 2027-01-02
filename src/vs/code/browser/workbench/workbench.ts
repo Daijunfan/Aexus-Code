@@ -623,6 +623,20 @@ function readCookie(name: string): string | undefined {
 	const inline = params.has('aexusSession') && mainWindow.location.hostname === '127.0.0.1';
 	const viewPort = params.get('aexusViewPort');
 	const viewId = params.get('aexusViewId');
+	const resolveInitialAexusTheme = (): string => {
+		const explicit = params.get('aexusTheme')?.trim();
+		if (explicit) {
+			return explicit;
+		}
+		switch (params.get('aexusThemeKind')?.trim()) {
+			case 'light': return 'Default Light Modern';
+			case 'hcLight': return 'Default High Contrast Light';
+			case 'hcDark': return 'Default High Contrast';
+			case 'dark':
+			default:
+				return 'Default Dark Modern';
+		}
+	};
 	// Create workbench
 	create(mainWindow.document.body, {
 		...(inline && {
@@ -637,7 +651,9 @@ function readCookie(name: string): string | undefined {
 			configurationDefaults: {
 				'workbench.startupEditor': 'none',
 				'workbench.editor.restoreEditors': false,
-				'workbench.colorTheme': 'Default Dark Modern',
+				'window.autoDetectColorScheme': false,
+				'window.autoDetectHighContrast': false,
+				'workbench.colorTheme': resolveInitialAexusTheme(),
 				'workbench.statusBar.visible': false,
 				'workbench.editor.showTabs': 'none',
 				'workbench.editor.editorActionsLocation': 'hidden',

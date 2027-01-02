@@ -872,10 +872,15 @@ export abstract class Layout extends Disposable implements IWorkbenchLayoutServi
 	private shouldRestoreEditors(contextService: IWorkspaceContextService, initialEditorsState: IInitialEditorsState | undefined): boolean {
 
 		// Restore editors based on a set of rules:
+		// - never when running inside an embedded Aexus remote session (shared IndexedDB per remote origin)
 		// - never when running on temporary workspace
 		// - never when `workbench.editor.restoreEditors` is disabled
 		// - not when we have files to open, unless:
 		// - always when `window.restoreWindows: preserve`
+
+		if (isWeb && mainWindow.location.hostname === '127.0.0.1' && new URLSearchParams(mainWindow.location.search).has('aexusSession')) {
+			return false;
+		}
 
 		if (isTemporaryWorkspace(contextService.getWorkspace())) {
 			return false;

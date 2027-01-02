@@ -18,10 +18,202 @@ const IDLE_HOST_TTL_MS = 3 * 60 * 1000;
 const RECONNECT_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000];
 const SPAWN_PRESSURE_COOLDOWN_MS = 15000;
 const IS_ALIVE_RECONNECT_WAIT_MS = 5000;
+const THEME_SSE_READY_TIMEOUT_MS = 15000;
 const cachedWebviewAssets = new Map();
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,128}$/;
 const UNSAFE_TITLE_URL_RE = /^(?:https?:\/\/|(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)|[a-z][a-z0-9+.-]*:\/\/)/i;
-const UNSAFE_TITLE_PARAM_RE = /(?:[?&#]|^|\s)(?:tkn|aexusViewId|aexusViewPort|aexusRemote)=/i;
+const UNSAFE_TITLE_PARAM_RE = /(?:[?&#]|^|\s)(?:tkn|aexusViewId|aexusViewPort|aexusRemote|aexusTheme|aexusThemeKind)=/i;
+
+function normalizeThemeKind(rawKind) {
+	if (rawKind === 'light' || rawKind === 'dark' || rawKind === 'hcLight' || rawKind === 'hcDark') {
+		return rawKind;
+	}
+	// Map vscode.ColorThemeKind numeric enum values (Light=1, Dark=2, HighContrast=3, HighContrastLight=4).
+	if (rawKind === 1) { return 'light'; }
+	if (rawKind === 3) { return 'hcDark'; }
+	if (rawKind === 4) { return 'hcLight'; }
+	return 'dark';
+}
+
+function defaultThemeForKind(kind) {
+	switch (kind) {
+		case 'light': return 'Default Light Modern';
+		case 'hcLight': return 'Default High Contrast Light';
+		case 'hcDark': return 'Default High Contrast';
+		case 'dark':
+		default:
+			return 'Default Dark Modern';
+	}
+}
+
+function normalizeThemePayload(payload) {
+	const kind = normalizeThemeKind(payload && typeof payload === 'object' ? payload.kind : undefined);
+	const rawTheme = payload && typeof payload === 'object' && typeof payload.theme === 'string'
+		? payload.theme.trim()
+		: '';
+	return {
+		theme: rawTheme || defaultThemeForKind(kind),
+		kind,
+	};
+}
+
+function readFallbackHostTheme() {
+	const kind = normalizeThemeKind(vscode.window?.activeColorTheme?.kind);
+	let theme = '';
+	try {
+		const winCfg = vscode.workspace?.getConfiguration?.('window');
+		const wbCfg = vscode.workspace?.getConfiguration?.('workbench');
+		const autoDetectScheme = Boolean(winCfg?.get?.('autoDetectColorScheme'));
+		const autoDetectHighContrast = winCfg?.get?.('autoDetectHighContrast') !== false;
+		const isHc = kind === 'hcLight' || kind === 'hcDark';
+		let configured;
+		if (autoDetectScheme || (isHc && autoDetectHighContrast)) {
+			const preferredKey = kind === 'light'
+				? 'preferredLightColorTheme'
+				: kind === 'hcLight'
+					? 'preferredHighContrastLightColorTheme'
+					: kind === 'hcDark'
+						? 'preferredHighContrastColorTheme'
+						: 'preferredDarkColorTheme';
+			configured = wbCfg?.get?.(preferredKey);
+		} else {
+			configured = wbCfg?.get?.('colorTheme');
+		}
+		if (typeof configured === 'string') {
+			theme = configured.trim();
+		}
+	} catch { /* ignore */ }
+	return {
+		theme: theme || defaultThemeForKind(kind),
+		kind,
+	};
+}
+
+function formatThemeSseEvent(themeState) {
+	const normalized = normalizeThemePayload(themeState);
+	return `event: theme\ndata: ${JSON.stringify(normalized)}\n\n`;
+}
+
+function normalizeThemeHostKey(rawHostKey) {
+	return String(rawHostKey || '').trim().toLowerCase();
+}
+
+function createThemeEventHub(initialTheme) {
+	let currentTheme = normalizeThemePayload(initialTheme);
+	let hasExplicitTheme = false;
+	const clients = new Set();
+	const pending = new Set();
+	const endClient = client => {
+		clients.delete(client);
+		try { client.res.end(); } catch { /* ignore */ }
+	};
+	const abortPending = entry => {
+		pending.delete(entry);
+		try { entry.abort(); } catch { /* ignore */ }
+	};
+	return {
+		getCurrentTheme() {
+			return currentTheme;
+		},
+		hasExplicitTheme() {
+			return hasExplicitTheme;
+		},
+		setFallbackTheme(next) {
+			if (!hasExplicitTheme) {
+				currentTheme = normalizeThemePayload(next);
+			}
+			return currentTheme;
+		},
+		broadcast(next, { explicit = true, force = false } = {}) {
+			if (!explicit && hasExplicitTheme) {
+				return currentTheme;
+			}
+			if (explicit) {
+				hasExplicitTheme = true;
+			}
+			const normalized = normalizeThemePayload(next);
+			const unchanged = !force && currentTheme.theme === normalized.theme && currentTheme.kind === normalized.kind;
+			currentTheme = normalized;
+			if (unchanged) {
+				return currentTheme;
+			}
+			const chunk = formatThemeSseEvent(currentTheme);
+			for (const client of [...clients]) {
+				if (client.res.writableEnded || client.res.destroyed) {
+					clients.delete(client);
+					continue;
+				}
+				try {
+					client.res.write(chunk);
+				} catch {
+					endClient(client);
+				}
+			}
+			return currentTheme;
+		},
+		addPending(entry) {
+			pending.add(entry);
+		},
+		removePending(entry) {
+			pending.delete(entry);
+		},
+		addClient(client) {
+			clients.add(client);
+		},
+		removeClient(client) {
+			clients.delete(client);
+		},
+		closeHandle(handle) {
+			for (const entry of [...pending]) {
+				if (entry.handle === handle) {
+					abortPending(entry);
+				}
+			}
+			for (const client of [...clients]) {
+				if (client.handle === handle) {
+					endClient(client);
+				}
+			}
+		},
+		closeHost(rawHostKey) {
+			const hostKey = normalizeThemeHostKey(rawHostKey);
+			if (!hostKey) { return; }
+			for (const entry of [...pending]) {
+				if (entry.hostKey === hostKey) {
+					abortPending(entry);
+				}
+			}
+			for (const client of [...clients]) {
+				if (client.hostKey === hostKey) {
+					endClient(client);
+				}
+			}
+		},
+		closeHostOriginMismatch(rawHostKey, expectedOrigin) {
+			const hostKey = normalizeThemeHostKey(rawHostKey);
+			if (!hostKey) { return; }
+			for (const client of [...clients]) {
+				if (client.hostKey === hostKey && client.origin !== expectedOrigin) {
+					endClient(client);
+				}
+			}
+		},
+		closeAll() {
+			for (const entry of [...pending]) {
+				abortPending(entry);
+			}
+			for (const client of [...clients]) {
+				endClient(client);
+			}
+		},
+		get clientCount() {
+			return clients.size;
+		},
+		get pendingCount() {
+			return pending.size;
+		},
+	};
+}
 
 function isUnsafeOrUrlSessionTitle(label) {
 	if (!label) { return false; }
@@ -239,10 +431,127 @@ async function forwardUnixSocket(ssh, ctlSocket, alias, preferredPort, remoteSoc
 	}
 }
 
-function startAssets(root, host, handle, leasePorts) {
+function startAssets(root, host, handle, leasePorts, themeHub, opts) {
 	const scopes = new Set();
 	const assets = getWebviewAssets(root);
 	const server = http.createServer(async (req, res) => {
+		const themeEventsMatch = /^\/theme-events\/([a-f0-9-]+)$/.exec(req.url);
+		if (themeEventsMatch) {
+			const addr = server.address();
+			const listenPort = addr && typeof addr === 'object' ? addr.port : 0;
+			if (themeEventsMatch[1] !== handle || !listenPort || req.headers.host !== `127.0.0.1:${listenPort}`) {
+				res.writeHead(403).end();
+				return;
+			}
+			if (req.method !== 'GET') {
+				res.writeHead(405).end();
+				return;
+			}
+			const activeHub = themeHub || createThemeEventHub(readFallbackHostTheme());
+			const hostKey = normalizeThemeHostKey(host?.key || host?.alias);
+			const readyTimeoutMs = typeof opts?.themeReadyTimeoutMs === 'number' && opts.themeReadyTimeoutMs > 0
+				? opts.themeReadyTimeoutMs
+				: THEME_SSE_READY_TIMEOUT_MS;
+			let aborted = false;
+			let readyTimer;
+			let rejectPending;
+			const abortPromise = new Promise((_, reject) => { rejectPending = reject; });
+			const abortPendingRequest = statusCode => {
+				if (aborted) { return; }
+				aborted = true;
+				if (readyTimer !== undefined) {
+					clearTimeout(readyTimer);
+					readyTimer = undefined;
+				}
+				activeHub.removePending(pendingEntry);
+				res.off('close', onPrematureClose);
+				req.off('aborted', onPrematureClose);
+				if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+					try { res.writeHead(statusCode).end(); } catch { /* ignore */ }
+				} else if (!res.writableEnded && !res.destroyed) {
+					try { res.end(); } catch { /* ignore */ }
+				}
+				rejectPending(new Error('Theme SSE readiness aborted'));
+			};
+			const onPrematureClose = () => {
+				if (!res.writableEnded) {
+					abortPendingRequest(503);
+				}
+			};
+			const pendingEntry = {
+				handle,
+				hostKey,
+				abort: () => abortPendingRequest(503),
+			};
+			activeHub.addPending(pendingEntry);
+			res.once('close', onPrematureClose);
+			req.once('aborted', onPrematureClose);
+			readyTimer = setTimeout(() => abortPendingRequest(503), readyTimeoutMs);
+			readyTimer.unref?.();
+			try {
+				const remote = await Promise.race([host.ready, abortPromise]);
+				if (readyTimer !== undefined) {
+					clearTimeout(readyTimer);
+					readyTimer = undefined;
+				}
+				activeHub.removePending(pendingEntry);
+				res.off('close', onPrematureClose);
+				req.off('aborted', onPrematureClose);
+				if (aborted || !server.listening || req.destroyed || res.destroyed || host?.dead || host?.disposed) {
+					if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+						res.writeHead(503).end();
+					} else if (!res.writableEnded && !res.destroyed) {
+						res.end();
+					}
+					return;
+				}
+				const origin = `http://127.0.0.1:${remote.port}`;
+				if (req.headers.origin !== origin) {
+					res.writeHead(403).end();
+					return;
+				}
+				res.writeHead(200, {
+					'Access-Control-Allow-Origin': origin,
+					'Content-Type': 'text/event-stream',
+					'Cache-Control': 'no-cache',
+					'Connection': 'keep-alive',
+				});
+				res.flushHeaders?.();
+				const client = {
+					res,
+					handle,
+					hostKey: hostKey || normalizeThemeHostKey(remote?.alias),
+					origin,
+				};
+				activeHub.addClient(client);
+				const cleanup = () => { activeHub.removeClient(client); };
+				res.once('close', cleanup);
+				res.once('error', cleanup);
+				try {
+					res.write(formatThemeSseEvent(activeHub.getCurrentTheme()));
+				} catch {
+					cleanup();
+					try { res.end(); } catch { /* ignore */ }
+				}
+			} catch {
+				if (readyTimer !== undefined) {
+					clearTimeout(readyTimer);
+					readyTimer = undefined;
+				}
+				activeHub.removePending(pendingEntry);
+				res.off('close', onPrematureClose);
+				req.off('aborted', onPrematureClose);
+				if (aborted) {
+					return;
+				}
+				if (!res.headersSent) {
+					res.writeHead(502).end();
+				} else {
+					try { res.end(); } catch { /* ignore */ }
+				}
+			}
+			return;
+		}
 		const hostOpenMatch = /^\/(open-in-host|open-fork)\/([a-f0-9-]+)$/.exec(req.url);
 		if (hostOpenMatch) {
 			if (hostOpenMatch[2] !== handle || req.headers.host !== `127.0.0.1:${server.address().port}`) {
@@ -872,9 +1181,11 @@ exports.activate = function (context) {
 	let connection;
 	const hosts = new Map();
 	const leases = new Map();
+	const themeHub = createThemeEventHub(readFallbackHostTheme());
 	const disposeHost = host => {
 		host.disposed = true;
 		host.dead = true;
+		themeHub.closeHost(host.key || host.alias);
 		host.reconnectController?.cancel();
 		if (host.idleTimer) {
 			clearTimeout(host.idleTimer);
@@ -893,6 +1204,7 @@ exports.activate = function (context) {
 		const lease = leases.get(handle);
 		if (!lease) { return; }
 		const { host, assets, ports } = lease;
+		themeHub.closeHandle(handle);
 		assets.then(server => server.close(), () => {});
 		leases.delete(handle);
 		if (ports && ports.size > 0) {
@@ -933,9 +1245,21 @@ exports.activate = function (context) {
 	};
 	context.subscriptions.push({ dispose() {
 		connection?.stdin.end();
+		themeHub.closeAll();
 		for (const handle of [...leases.keys()]) { release(handle); }
 		for (const host of [...hosts.values()]) { disposeHost(host); }
 	} });
+	context.subscriptions.push(vscode.commands.registerCommand('_aexus.syncRemoteTheme', payload => {
+		if (!payload || typeof payload !== 'object') {
+			return themeHub.broadcast(readFallbackHostTheme(), { explicit: true });
+		}
+		return themeHub.broadcast(payload, { explicit: true });
+	}));
+	if (typeof vscode.window?.onDidChangeActiveColorTheme === 'function') {
+		context.subscriptions.push(vscode.window.onDidChangeActiveColorTheme(() => {
+			themeHub.broadcast(readFallbackHostTheme(), { explicit: false });
+		}));
+	}
 	context.subscriptions.push(vscode.commands.registerCommand('_aexus.isRemoteViewAlive', async handle => {
 		const lease = leases.get(handle);
 		if (!lease || lease.host.dead) { return false; }
@@ -994,6 +1318,7 @@ exports.activate = function (context) {
 			hosts.set(key, host);
 			const forget = () => {
 				host.dead = true;
+				themeHub.closeHost(host.key || host.alias);
 				if (host.idleTimer) { clearTimeout(host.idleTimer); host.idleTimer = undefined; }
 				if (hosts.get(key) === host) { hosts.delete(key); }
 			};
@@ -1003,6 +1328,7 @@ exports.activate = function (context) {
 				shutdown: shutdownRemote,
 				onHostAbandoned: forget,
 				onPortTokenChanged: newRemote => {
+					themeHub.closeHostOriginMismatch(host.key || host.alias, `http://127.0.0.1:${newRemote.port}`);
 					void Promise.resolve(vscode.commands.executeCommand('_aexus.remoteHostReconnected', {
 						alias: host.alias,
 						port: newRemote.port,
@@ -1061,8 +1387,9 @@ exports.activate = function (context) {
 			}
 		}
 		host.users++;
+		themeHub.setFallbackTheme(readFallbackHostTheme());
 		const leasePorts = new Set();
-		const assets = startAssets(vscode.env.appRoot, host, handle, leasePorts);
+		const assets = startAssets(vscode.env.appRoot, host, handle, leasePorts, themeHub);
 		leases.set(handle, { host, assets, ports: leasePorts });
 		try {
 			const [remote, local] = await Promise.all([host.ready, assets]);
@@ -1092,3 +1419,7 @@ exports.activate = function (context) {
 exports._normalizeSessionMetaPayload = normalizeSessionMetaPayload;
 exports._buildClaudeForkFindScript = buildClaudeForkFindScript;
 exports._createHostReconnectController = createHostReconnectController;
+exports._createThemeEventHub = createThemeEventHub;
+exports._normalizeThemePayload = normalizeThemePayload;
+exports._readFallbackHostTheme = readFallbackHostTheme;
+exports._startAssets = startAssets;

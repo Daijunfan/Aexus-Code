@@ -26,6 +26,7 @@ import { INotificationService } from '../../../../platform/notification/common/n
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+import { ColorScheme } from '../../../../platform/theme/common/theme.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
 import { IWebviewManagerService } from '../../../../platform/webview/common/webviewManagerService.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
@@ -73,8 +74,51 @@ export interface IRemoteHostReconnectedPayload {
 	readonly token?: string;
 }
 
+export type RemoteHostThemeKind = 'light' | 'dark' | 'hcLight' | 'hcDark';
+
+export interface IRemoteHostThemeState {
+	readonly theme: string;
+	readonly kind: RemoteHostThemeKind;
+}
+
+export function defaultRemoteThemeForKind(kind: RemoteHostThemeKind): string {
+	switch (kind) {
+		case 'light': return 'Default Light Modern';
+		case 'hcLight': return 'Default High Contrast Light';
+		case 'hcDark': return 'Default High Contrast';
+		case 'dark':
+		default:
+			return 'Default Dark Modern';
+	}
+}
+
+export function resolveRemoteHostTheme(themeService: IThemeService): IRemoteHostThemeState {
+	const colorTheme = themeService.getColorTheme();
+	let kind: RemoteHostThemeKind;
+	switch (colorTheme.type) {
+		case ColorScheme.LIGHT:
+			kind = 'light';
+			break;
+		case ColorScheme.HIGH_CONTRAST_LIGHT:
+			kind = 'hcLight';
+			break;
+		case ColorScheme.HIGH_CONTRAST_DARK:
+			kind = 'hcDark';
+			break;
+		case ColorScheme.DARK:
+		default:
+			kind = 'dark';
+			break;
+	}
+	const settingsId = (colorTheme as { readonly settingsId?: unknown }).settingsId;
+	const theme = typeof settingsId === 'string' && settingsId.trim()
+		? settingsId.trim()
+		: defaultRemoteThemeForKind(kind);
+	return { theme, kind };
+}
+
 const REMOTE_URL_OR_LOOPBACK_TITLE_RE = /^(?:https?:\/\/|wss?:\/\/|file:\/\/|[a-z][a-z0-9+.-]*:\/\/|(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:[/?#]|$))/i;
-const REMOTE_QUERY_PARAM_TITLE_RE = /(?:^|[?&])(?:aexusViewId|aexusViewPort|aexusRemote|aexusToken|tkn)=/i;
+const REMOTE_QUERY_PARAM_TITLE_RE = /(?:^|[?&])(?:aexusViewId|aexusViewPort|aexusRemote|aexusToken|aexusTheme|aexusThemeKind|tkn)=/i;
 
 /**
  * Extracts a clean session title from an embedded remote workbench's `page-title-updated`
@@ -142,6 +186,7 @@ class RemoteAgentView extends Disposable {
 		private readonly request: URI,
 		@IBrowserViewWorkbenchService private readonly browser: IBrowserViewWorkbenchService,
 		@ICommandService private readonly commands: ICommandService,
+		@IThemeService private readonly themeService: IThemeService,
 	) {
 		super();
 		this.effectiveRequest = request;
@@ -193,6 +238,9 @@ class RemoteAgentView extends Disposable {
 		if (this.effectiveRequest.fragment && !nextUrl.searchParams.get('conversation')) {
 			nextUrl.searchParams.set('conversation', this.effectiveRequest.fragment);
 		}
+		const hostTheme = resolveRemoteHostTheme(this.themeService);
+		nextUrl.searchParams.set('aexusTheme', hostTheme.theme);
+		nextUrl.searchParams.set('aexusThemeKind', hostTheme.kind);
 		this.loadedUrl = nextUrl.href;
 		this.consecutiveLivenessFailures = 0;
 		this.lastAliveCheckAt = Date.now();
@@ -390,9 +438,13 @@ class RemoteAgentView extends Disposable {
 		}
 		const url = new URL(endpoint);
 		const req = this.effectiveRequest;
+		const hostTheme = resolveRemoteHostTheme(this.themeService);
 		url.searchParams.set('folder', req.path);
 		url.searchParams.set('aexusSession', req.query);
 		if (req.fragment) { url.searchParams.set('conversation', req.fragment); }
+		url.searchParams.set('aexusTheme', hostTheme.theme);
+		url.searchParams.set('aexusThemeKind', hostTheme.kind);
+		void Promise.resolve(this.commands.executeCommand('_aexus.syncRemoteTheme', hostTheme)).catch(() => { /* ignore */ });
 		if (this._store.isDisposed || handle !== this.handle) { throw new Error('Closed remote session'); }
 		this.loadedUrl = url.href;
 		const created = await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
@@ -1578,13 +1630,26 @@ interface IAntigravityHubMainChannel {
 	ensureRunningForAppDataDir?(appDataDir: AntigravityAppDataDir): Promise<string | undefined>;
 }
 
+export function bindRemoteThemeSync(themeService: IThemeService, commandService: ICommandService): { dispose(): void } {
+	return themeService.onDidColorThemeChange(() => {
+		if (liveRemoteViews.size === 0) {
+			return;
+		}
+		const payload = resolveRemoteHostTheme(themeService);
+		void Promise.resolve(commandService.executeCommand('_aexus.syncRemoteTheme', payload)).catch(() => { /* ignore */ });
+	});
+}
+
 class AdeEvictionSafetyContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.adeEvictionSafety';
 
 	constructor(
 		@IMainProcessService mainProcessService: IMainProcessService,
+		@IThemeService themeService: IThemeService,
+		@ICommandService commandService: ICommandService,
 	) {
 		super();
+		this._register(bindRemoteThemeSync(themeService, commandService));
 		const webviewService = ProxyChannel.toService<IWebviewManagerService>(mainProcessService.getChannel('webview'));
 		const browserViewService = ProxyChannel.toService<IBrowserViewService>(mainProcessService.getChannel(ipcBrowserViewChannelName));
 		const antigravityHubService = ProxyChannel.toService<IAntigravityHubMainChannel>(mainProcessService.getChannel('antigravityHub'));

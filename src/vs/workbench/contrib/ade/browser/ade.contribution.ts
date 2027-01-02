@@ -13,7 +13,7 @@ import { AdeProjectTagsService, IAdeProjectTagsService } from './adeProjectTags.
 import { RunOnceScheduler } from '../../../../base/common/async.js';
 import { KeyCode, KeyMod } from '../../../../base/common/keyCodes.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { Disposable, DisposableStore, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { basename, removeTrailingPathSeparator } from '../../../../base/common/resources.js';
 import { mainWindow } from '../../../../base/browser/window.js';
 import { isWeb } from '../../../../base/common/platform.js';
@@ -74,6 +74,7 @@ import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase 
 import { EditorCloseContext, EditorExtensions, EditorResourceAccessor, GroupModelChangeKind, IEditorFactoryRegistry, SideBySideEditor } from '../../../common/editor.js';
 import { Extensions, IViewContainersRegistry, IViewsRegistry, ViewContainerLocation } from '../../../common/views.js';
 import { IStatusbarEntry, IStatusbarEntryAccessor, IStatusbarService, StatusbarAlignment } from '../../../services/statusbar/browser/statusbar.js';
+import { IWorkbenchThemeService } from '../../../services/themes/common/workbenchThemeService.js';
 import { IViewsService } from '../../../services/views/common/viewsService.js';
 import { WorkbenchModeContext, WorkbenchModeViewContainers } from '../../../services/workbenchMode/common/workbenchMode.js';
 import { DELETE_ROOT_FOLDER_COMMAND_ID } from '../../files/browser/fileConstants.js';
@@ -1071,15 +1072,42 @@ registerAction2Safe(class SwitchAdeDisplayLanguageAction extends Action2 {
 	}
 });
 
+export type RemoteHostThemeKind = 'light' | 'dark' | 'hcLight' | 'hcDark';
+
+export function resolveRemoteHostThemeFallback(kind: string | null | undefined): string {
+	switch (kind) {
+		case 'light':
+			return 'Default Light Modern';
+		case 'hcLight':
+			return 'Default High Contrast Light';
+		case 'hcDark':
+			return 'Default High Contrast';
+		case 'dark':
+		default:
+			return 'Default Dark Modern';
+	}
+}
+
+export interface IRemoteThemeEventSource {
+	readonly readyState?: number;
+	addEventListener(type: string, listener: (event: MessageEvent) => void): void;
+	onopen?: ((event: Event) => unknown) | null;
+	onerror: ((event: Event) => unknown) | null;
+	close(): void;
+}
+
 export interface IRemoteEmbeddedSessionGuardOptions {
 	readonly agent: string;
 	readonly folder: URI;
 	readonly viewId?: string | null;
 	readonly viewPort?: string | null;
 	readonly initialConversationId?: string | null;
+	readonly initialTheme?: string | null;
+	readonly initialThemeKind?: string | null;
 	readonly showTabsGraceMs?: number;
 	readonly postToHostTimeoutMs?: number;
 	readonly postToHostOverride?: (payload: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+	readonly createThemeEventSource?: (url: string) => IRemoteThemeEventSource;
 }
 
 /**
@@ -1107,6 +1135,7 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	private readonly showTabsGraceMs: number;
 	private readonly postToHostTimeoutMs: number;
 	private readonly postToHostOverride?: (payload: Record<string, unknown>) => Promise<Record<string, unknown> | undefined>;
+	private readonly createThemeEventSource?: (url: string) => IRemoteThemeEventSource;
 
 	private currentInitialId: string;
 	private primaryAgentEditor: EditorInput | undefined;
@@ -1114,6 +1143,11 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	private baseChromeApplied = false;
 	private lastShowTabs: 'none' | 'multiple' | undefined;
 	private showTabsGraceExpired = false;
+	private themeApplyGeneration = 0;
+	private latestRequestedTheme: { readonly themeName: string; readonly themeKind: string } | undefined;
+	private latestRequestedThemeMatchedExact = false;
+	private postRegistrationThemeRetryScheduled = false;
+	private readonly stalePreReadyEditors = new WeakSet<EditorInput>();
 	private readonly inFlightEditors = new Set<EditorInput>();
 	private readonly failedAttempts = new WeakMap<EditorInput, { count: number; lastAt: number }>();
 	private readonly watchedGroups = new Map<number, DisposableStore>();
@@ -1132,6 +1166,8 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		@ITextModelService private readonly textModelService: ITextModelService,
 		@IModelService private readonly modelService: IModelService,
 		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
+		@IWorkbenchThemeService private readonly themeService: IWorkbenchThemeService,
+		@IExtensionService private readonly extensionService: IExtensionService,
 	) {
 		super();
 		this.agent = options.agent;
@@ -1142,12 +1178,23 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		this.showTabsGraceMs = options.showTabsGraceMs ?? RemoteEmbeddedSessionGuard.DEFAULT_SHOW_TABS_GRACE_MS;
 		this.postToHostTimeoutMs = options.postToHostTimeoutMs ?? RemoteEmbeddedSessionGuard.DEFAULT_POST_TIMEOUT_MS;
 		this.postToHostOverride = options.postToHostOverride;
+		this.createThemeEventSource = options.createThemeEventSource;
 
 		this.sessionMetaScheduler = this._register(new RunOnceScheduler(() => this.flushSessionMeta(), 150));
 		this.showTabsGraceTimer = this._register(new RunOnceScheduler(() => {
 			this.showTabsGraceExpired = true;
 			this.enforceSingleChrome();
 		}, this.showTabsGraceMs));
+
+		const searchParams = isWeb && mainWindow.location.hostname === '127.0.0.1'
+			? new URLSearchParams(mainWindow.location.search)
+			: undefined;
+		const bootTheme = options.initialTheme !== undefined ? options.initialTheme : searchParams?.get('aexusTheme');
+		const bootThemeKind = options.initialThemeKind !== undefined ? options.initialThemeKind : searchParams?.get('aexusThemeKind');
+		if ((bootTheme && bootTheme.trim()) || (bootThemeKind && bootThemeKind.trim())) {
+			void this.applyRemoteHostTheme(bootTheme, bootThemeKind);
+		}
+		this.connectThemeEventStream();
 
 		this.enforceSingleChrome(true);
 		void this.groups.whenReady.then(() => {
@@ -1186,6 +1233,134 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		this._register(editorService.onDidVisibleEditorsChange(() => this.sweepVisibleEditors()));
 	}
 
+	async applyRemoteHostTheme(themeName?: string | null, themeKind?: string | null, allowPostRegistrationRetry = true): Promise<string> {
+		const gen = ++this.themeApplyGeneration;
+		const requestedName = typeof themeName === 'string' ? themeName.trim() : '';
+		const requestedKind = typeof themeKind === 'string' ? themeKind.trim() : '';
+		if (allowPostRegistrationRetry) {
+			this.latestRequestedTheme = { themeName: requestedName, themeKind: requestedKind };
+			this.latestRequestedThemeMatchedExact = false;
+		}
+		const fallback = resolveRemoteHostThemeFallback(requestedKind);
+		let resolved = fallback;
+		let matchedExact = false;
+		let themes: readonly { readonly id: string; readonly label: string; readonly settingsId: string }[] = [];
+		if (typeof this.themeService?.getColorThemes === 'function') {
+			try {
+				themes = await this.themeService.getColorThemes();
+			} catch {
+				themes = [];
+			}
+		}
+		if (this._store.isDisposed || gen !== this.themeApplyGeneration) {
+			return resolved;
+		}
+		if (themes.length > 0) {
+			const matched = requestedName
+				? themes.find(t => t.settingsId === requestedName || t.id === requestedName || t.label === requestedName)
+				: undefined;
+			if (matched) {
+				matchedExact = true;
+				resolved = matched.settingsId || matched.label || fallback;
+			} else {
+				const fallbackMatch = themes.find(t => t.settingsId === fallback || t.id === fallback || t.label === fallback);
+				resolved = fallbackMatch ? (fallbackMatch.settingsId || fallbackMatch.label || fallback) : fallback;
+			}
+		}
+		// Never accept an unvalidated requestedName when the theme registry is empty or
+		// incomplete; apply the kind fallback provisionally and schedule one re-resolution
+		// after extension registration so extension-contributed themes still upgrade cleanly.
+		if (matchedExact) {
+			this.latestRequestedThemeMatchedExact = true;
+		}
+		await Promise.all([
+			this.configuration.updateValue('window.autoDetectColorScheme', false, ConfigurationTarget.MEMORY),
+			this.configuration.updateValue('window.autoDetectHighContrast', false, ConfigurationTarget.MEMORY),
+			this.configuration.updateValue('workbench.colorTheme', resolved, ConfigurationTarget.MEMORY),
+		]).catch(() => { });
+		if (
+			!this._store.isDisposed
+			&& gen === this.themeApplyGeneration
+			&& allowPostRegistrationRetry
+			&& requestedName
+			&& !matchedExact
+			&& !this.postRegistrationThemeRetryScheduled
+			&& typeof this.extensionService?.whenInstalledExtensionsRegistered === 'function'
+		) {
+			this.postRegistrationThemeRetryScheduled = true;
+			void this.extensionService.whenInstalledExtensionsRegistered().then(() => {
+				if (this._store.isDisposed || this.latestRequestedThemeMatchedExact || !this.latestRequestedTheme?.themeName) {
+					return;
+				}
+				const latest = this.latestRequestedTheme;
+				void this.applyRemoteHostTheme(latest.themeName, latest.themeKind, false);
+			}).catch(() => { });
+		}
+		return resolved;
+	}
+
+	private connectThemeEventStream(): void {
+		if (!this.viewId || !this.viewPort || !/^\d+$/.test(this.viewPort)) {
+			return;
+		}
+		const url = `http://127.0.0.1:${this.viewPort}/theme-events/${encodeURIComponent(this.viewId)}`;
+		let source: IRemoteThemeEventSource | undefined;
+		try {
+			if (this.createThemeEventSource) {
+				source = this.createThemeEventSource(url);
+			} else if (typeof mainWindow.EventSource === 'function') {
+				source = new mainWindow.EventSource(url);
+			}
+		} catch {
+			return;
+		}
+		if (!source) {
+			return;
+		}
+		let closed = false;
+		let consecutiveErrors = 0;
+		const closeQuietly = () => {
+			if (closed) { return; }
+			closed = true;
+			try { source.close(); } catch { /* ignore */ }
+		};
+		this._register(toDisposable(closeQuietly));
+		source.onopen = () => {
+			if (closed || this._store.isDisposed) { return; }
+			consecutiveErrors = 0;
+		};
+		source.addEventListener('theme', (event: MessageEvent) => {
+			if (closed || this._store.isDisposed) { return; }
+			consecutiveErrors = 0;
+			try {
+				const payload = JSON.parse(String(event.data)) as { readonly theme?: unknown; readonly kind?: unknown };
+				const nextTheme = typeof payload?.theme === 'string' ? payload.theme : undefined;
+				const nextKind = typeof payload?.kind === 'string' ? payload.kind : undefined;
+				if (nextTheme || nextKind) {
+					void this.applyRemoteHostTheme(nextTheme, nextKind);
+				}
+			} catch {
+				// Ignore malformed SSE payloads.
+			}
+		});
+		source.onerror = () => {
+			if (closed || this._store.isDisposed) { return; }
+			// EventSource.CLOSED (2) indicates a terminal rejection (e.g. HTTP 404/non-200 on
+			// older hosts) -> close immediately with zero retries.
+			if (source.readyState === 2) {
+				closeQuietly();
+				return;
+			}
+			// EventSource.CONNECTING (0) indicates a transient error where native EventSource
+			// auto-reconnects (e.g. startup race or brief loopback glitch). Allow bounded retries
+			// before closing so transient boot errors never permanently kill live theme sync.
+			consecutiveErrors++;
+			if (consecutiveErrors >= 5) {
+				closeQuietly();
+			}
+		};
+	}
+
 	get primaryEditor(): EditorInput | undefined {
 		return this.primaryAgentEditor;
 	}
@@ -1196,13 +1371,72 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		}
 	}
 
+	isMatchingInitialEditor(editor: EditorInput): boolean {
+		return Boolean(this.currentInitialId)
+			&& !editor.isDisposed()
+			&& this.isAgentSessionEditor(editor)
+			&& this.extractRemoteSessionId(editor) === this.currentInitialId;
+	}
+
+	isStaleStartupEditor(editor: EditorInput): boolean {
+		if (editor.isDisposed()) {
+			return false;
+		}
+		if (this.stalePreReadyEditors.has(editor)) {
+			return true;
+		}
+		return this.isAgentSessionEditor(editor) && !this.isMatchingInitialEditor(editor);
+	}
+
+	async closeStaleStartupEditors(): Promise<void> {
+		for (const group of [...this.groups.groups]) {
+			for (const editor of [...group.editors]) {
+				if (this._store.isDisposed) {
+					return;
+				}
+				if (this.isStaleStartupEditor(editor)) {
+					this.stalePreReadyEditors.delete(editor);
+					await group.closeEditor(editor);
+				}
+			}
+		}
+	}
+
 	markReady(): void {
 		this.watchAllGroups();
 		const activeEditor = this.groups.activeGroup?.activeEditor;
 		let primaryCandidate: { group: IEditorGroup; editor: EditorInput } | undefined;
-		if (activeEditor && !activeEditor.isDisposed() && this.isAgentSessionEditor(activeEditor)) {
+		if (this.currentInitialId) {
+			for (const g of this.groups.groups) {
+				const exact = g.editors.find(ed => this.isMatchingInitialEditor(ed));
+				if (exact) {
+					primaryCandidate = { group: g, editor: exact };
+					break;
+				}
+			}
+		}
+		if (!primaryCandidate && activeEditor && !activeEditor.isDisposed() && this.isAgentSessionEditor(activeEditor)) {
+			if (!this.currentInitialId || !this.extractRemoteSessionId(activeEditor)) {
+				primaryCandidate = { group: this.groups.activeGroup, editor: activeEditor };
+			}
+		}
+		if (!primaryCandidate) {
+			for (const g of this.groups.groups) {
+				const found = g.editors.find(ed =>
+					!ed.isDisposed()
+					&& this.isAgentSessionEditor(ed)
+					&& (!this.currentInitialId || !this.extractRemoteSessionId(ed)),
+				);
+				if (found) {
+					primaryCandidate = { group: g, editor: found };
+					break;
+				}
+			}
+		}
+		if (!primaryCandidate && activeEditor && !activeEditor.isDisposed() && this.isAgentSessionEditor(activeEditor)) {
 			primaryCandidate = { group: this.groups.activeGroup, editor: activeEditor };
-		} else {
+		}
+		if (!primaryCandidate) {
 			for (const g of this.groups.groups) {
 				const found = g.editors.find(ed => !ed.isDisposed() && this.isAgentSessionEditor(ed));
 				if (found) {
@@ -1212,9 +1446,22 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 			}
 		}
 		if (primaryCandidate) {
+			this.stalePreReadyEditors.delete(primaryCandidate.editor);
 			this.assignPrimaryEditor(primaryCandidate.group, primaryCandidate.editor);
 		}
+		// Any other agent editor already sitting in Group 0 before markReady() leaked from
+		// shared IndexedDB restore / startup extension hooks; mark for direct cleanup.
+		for (const g of this.groups.groups) {
+			for (const ed of g.editors) {
+				if (!ed.isDisposed() && ed !== this.primaryAgentEditor && this.isAgentSessionEditor(ed)) {
+					this.stalePreReadyEditors.add(ed);
+				}
+			}
+		}
 		this.readyForForwarding = true;
+		if (this.primaryAgentEditor && !this.primaryAgentEditor.isDisposed()) {
+			this.scheduleSessionMeta(false);
+		}
 		this.sweepVisibleEditors();
 		this.hideChrome();
 		this.enforceSingleChrome();
@@ -1233,6 +1480,9 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	}
 
 	private hasSecondaryEditor(): boolean {
+		if (!this.readyForForwarding) {
+			return false;
+		}
 		if (this.groups.groups.length > 1) {
 			return true;
 		}
@@ -1290,7 +1540,7 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	}
 
 	private flushSessionMeta(): void {
-		if (!this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
+		if (!this.readyForForwarding || !this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
 			return;
 		}
 		const sessionId = this.extractRemoteSessionId(this.primaryAgentEditor) || this.currentInitialId;
@@ -1326,6 +1576,9 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 	private scheduleSessionMeta(custom = false): void {
 		if (custom) {
 			this.pendingCustomTitle = true;
+		}
+		if (!this.readyForForwarding) {
+			return;
 		}
 		this.sessionMetaScheduler.schedule();
 	}
@@ -1730,6 +1983,23 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 			// 2. Secondary agent session / fork (Claude Code, Codex, Antigravity, OpenCode, Kilo, Pi, Cline, DSH)
 			if (this.isAgentSessionEditor(candidate)) {
 				const sessionId = this.extractRemoteSessionId(candidate);
+				const primarySessionId = (this.primaryAgentEditor && !this.primaryAgentEditor.isDisposed()
+					? this.extractRemoteSessionId(this.primaryAgentEditor)
+					: '') || this.currentInitialId;
+				// Cleanly close ONLY stale pre-ready leaked agent tabs (from shared IndexedDB
+				// restore / startup extension hooks before markReady()) or exact same-ID duplicates
+				// of the already-open primary conversation. NEVER auto-close post-ready different
+				// conversations or intentional blank "New chat" tabs: EditorGroupModel emits
+				// EDITOR_OPEN before updating group.activeEditor, so activeEditor cannot distinguish
+				// background restore from foreground user navigation.
+				const isStalePreReady = this.stalePreReadyEditors.has(candidate);
+				const isExactPrimaryDuplicate = Boolean(primarySessionId && sessionId && sessionId === primarySessionId);
+				if (isStalePreReady || isExactPrimaryDuplicate) {
+					this.stalePreReadyEditors.delete(candidate);
+					forwarded = true;
+					await this.restorePrimaryOnly(group, candidate);
+					return;
+				}
 				const data = await this.postToHost({
 					kind: 'session',
 					engine: this.agent,
@@ -1828,6 +2098,16 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 		this.watchedGroups.set(group.id, store);
 		store.add(group.onDidModelChange(e => {
 			if ((e.kind === GroupModelChangeKind.EDITOR_OPEN || e.kind === GroupModelChangeKind.EDITOR_ACTIVE) && e.editor) {
+				if (!this.readyForForwarding) {
+					// Before markReady(), never prematurely bind primaryAgentEditor, publish
+					// sessionMeta, or flip showTabs='multiple' for startup/restored tabs.
+					// Mark non-matching pre-ready agent editors so markReady() sweeps them.
+					if (this.isAgentSessionEditor(e.editor) && !this.isMatchingInitialEditor(e.editor)) {
+						this.stalePreReadyEditors.add(e.editor);
+					}
+					this.enforceSingleChrome();
+					return;
+				}
 				if (!this.primaryAgentEditor || this.primaryAgentEditor.isDisposed()) {
 					if (this.isAgentSessionEditor(e.editor)) {
 						this.assignPrimaryEditor(group, e.editor);
@@ -1839,9 +2119,7 @@ export class RemoteEmbeddedSessionGuard extends Disposable {
 								break;
 							}
 						}
-						if (this.readyForForwarding) {
-							void this.handleSecondaryEditor(group, e.editor);
-						}
+						void this.handleSecondaryEditor(group, e.editor);
 					}
 				} else if (e.editor !== this.primaryAgentEditor) {
 					this.pinPrimaryEditorIfPresent();
@@ -1903,6 +2181,8 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 					viewId,
 					viewPort,
 					initialConversationId: id,
+					initialTheme: params.get('aexusTheme'),
+					initialThemeKind: params.get('aexusThemeKind'),
 				}));
 				// A failed Google check is cached by the remote plugin process.
 				// Reload only this embedded workbench, once per tab and only on startup.
@@ -1934,17 +2214,21 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 				let initializedEditors = false;
 				const open = async () => {
 					try {
+						// Wait for EditorPart restore lifecycle to settle before sweeping any stale
+						// editors (defense-in-depth alongside hard-disabled restore for aexusSession).
+						await Promise.all([
+							groups.whenReady ?? Promise.resolve(),
+							groups.whenRestored ?? Promise.resolve(),
+						]);
+						if (this._store.isDisposed) { return; }
 						guard.watchAllGroups();
 						if (!initializedEditors) {
 							initializedEditors = true;
 							// Persistent BrowserViewStorageScope.Workspace shares IndexedDB across tabs on
-							// the same SSH host. Clear any stale restored editors (e.g. old artifact viewers
-							// or sibling sessions) before opening the requested conversation.
-							for (const group of [...groups.groups]) {
-								if (group.count > 0) {
-									await group.closeAllEditors();
-								}
-							}
+							// the same SSH host. Clear ONLY stale non-matching agent session editors (never
+							// an editor already matching the requested conversation or an unrelated file editor).
+							await guard.closeStaleStartupEditors();
+							if (this._store.isDisposed) { return; }
 						}
 						// Some extensions inspect explicit user values and ignore contributed
 						// defaults. Only initialize this provider, never workspace settings.
@@ -1953,6 +2237,7 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							readTrustedApplicationConfigValue<boolean>(configuration, 'aexus.ade.autonomousMode') !== false
 						) {
 							await extensions.whenInstalledExtensionsRegistered();
+							if (this._store.isDisposed) { return; }
 							const initialize = async (key: string, value: string | boolean, scope: ConfigurationTarget) => {
 								const current = configuration.inspect(key);
 								if (current.policyValue === undefined && current.userValue === undefined && current.applicationValue === undefined) {
@@ -1970,12 +2255,16 @@ if (isWeb && mainWindow.location.hostname === '127.0.0.1') {
 							} else if (agent === 'pi') {
 								await initialize('piAgent.agent.permissionMode', 'autoConfirm', ConfigurationTarget.USER_REMOTE);
 							}
+							if (this._store.isDisposed) { return; }
 						}
 						if (!await openNativeEditor(instantiation, agent!, folder, target)) {
+							if (this._store.isDisposed) { return; }
 							throw new Error(localize('ade.remoteEngineUnavailable', "This remote session provider is unavailable."));
 						}
+						if (this._store.isDisposed) { return; }
 						guard.markReady();
 					} catch (error) {
+						if (this._store.isDisposed) { return; }
 						notifications.prompt(Severity.Error, error instanceof Error ? error.message : String(error), [
 							{ label: localize('ade.remoteRetry', "Retry"), run: open }
 						], { sticky: true });
