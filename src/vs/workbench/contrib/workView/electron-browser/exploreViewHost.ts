@@ -28,12 +28,40 @@ import { IThemeService } from '../../../../platform/theme/common/themeService.js
 import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser/layoutService.js';
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { workViewGlobalCommands } from '../../../services/workView/common/workView.js';
+import { registerExploreViewHooks } from '../../ade/browser/adeSessionHibernation.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
 const EXPLORE_IDLE_HIBERNATE_MS = 5 * 60 * 1000;
+const TOGGLE_SECRETARY = 'workbench.action.ade.toggleSecretary';
+const OPEN_SECRETARY = 'workbench.action.ade.openSecretary';
 // Electron reports these in both loadURL rejections and navigation errors.
 const EXPLORE_CONNECTION_ERROR = /\bERR_(?:CONNECTION_[A-Z_]+|TIMED_OUT|NETWORK_CHANGED|INTERNET_DISCONNECTED|ADDRESS_UNREACHABLE|NAME_NOT_RESOLVED|EMPTY_RESPONSE)\b/;
+const activeExploreViewHosts = new Set<ExploreViewHost>();
+
+export function hasLiveExploreView(): boolean {
+	for (const host of activeExploreViewHosts) {
+		if (host.hasLiveView()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function hibernateExploreViewsNow(): number {
+	let hibernated = 0;
+	for (const host of [...activeExploreViewHosts]) {
+		if (host.hibernateNow()) {
+			hibernated++;
+		}
+	}
+	return hibernated;
+}
+
+registerExploreViewHooks({
+	hasLiveView: hasLiveExploreView,
+	hibernateNow: hibernateExploreViewsNow,
+});
 
 export class ExploreViewHost extends Disposable {
 	private readonly container = $('.aexus-explore-view.browser-root', { tabindex: -1 });
@@ -66,6 +94,8 @@ export class ExploreViewHost extends Disposable {
 		@ILifecycleService private readonly lifecycle: ILifecycleService,
 	) {
 		super();
+		activeExploreViewHosts.add(this);
+		this._register(toDisposable(() => activeExploreViewHosts.delete(this)));
 		const { mainContainer } = layoutService;
 		this.container.style.display = 'none';
 		mainContainer.appendChild(this.container);
@@ -122,7 +152,7 @@ export class ExploreViewHost extends Disposable {
 		}
 		const event = new StandardKeyboardEvent(new KeyboardEvent('keydown', key));
 		const result = this.keybindings.softDispatch(event, this.container);
-		if (key.repeat && result.kind === ResultKind.KbFound && result.commandId === 'workbench.action.ade.toggleSecretary') {
+		if (key.repeat && result.kind === ResultKind.KbFound && (result.commandId === TOGGLE_SECRETARY || result.commandId === OPEN_SECRETARY)) {
 			return false;
 		}
 		// With no Build editors open, macOS resolves Cmd+W to closeWindow.
@@ -154,10 +184,24 @@ export class ExploreViewHost extends Disposable {
 		}
 	}
 
+	hasLiveView(): boolean {
+		return Boolean(this.model);
+	}
+
+	hibernateNow(): boolean {
+		if (this.active || this.closing) {
+			return false;
+		}
+		const hadLive = Boolean(this.model || this.ready || this.retryTimer.isScheduled());
+		this.hibernate();
+		return hadLive;
+	}
+
 	private hibernate(): void {
 		if (this.active || this.closing) {
 			return;
 		}
+		this.retryTimer.cancel();
 		this.hibernateTimer.cancel();
 		this.attempts = 0;
 		this.origin = undefined;

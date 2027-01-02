@@ -15,16 +15,20 @@ import { IModelService } from '../../../../editor/common/services/model.js';
 import { ITextModelService } from '../../../../editor/common/services/resolverService.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, MenuId, registerAction2 } from '../../../../platform/actions/common/actions.js';
-import { BrowserViewStorageScope } from '../../../../platform/browserView/common/browserView.js';
+import { BrowserViewStorageScope, IBrowserViewService, ipcBrowserViewChannelName } from '../../../../platform/browserView/common/browserView.js';
+import { ProxyChannel } from '../../../../base/parts/ipc/common/ipc.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { SyncDescriptor } from '../../../../platform/instantiation/common/descriptors.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { IMainProcessService } from '../../../../platform/ipc/common/mainProcessService.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { IThemeService } from '../../../../platform/theme/common/themeService.js';
+import { IWebviewManagerService } from '../../../../platform/webview/common/webviewManagerService.js';
+import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
 import { EditorPaneDescriptor, IEditorPaneRegistry } from '../../../browser/editor.js';
 import { EditorPane } from '../../../browser/parts/editor/editorPane.js';
 import { ActiveEditorContext } from '../../../common/contextkeys.js';
@@ -37,11 +41,16 @@ import { CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE } from '../browser/adeNa
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
-import { registerWarmRemoteViewEvictor } from '../browser/adeSessionHibernation.js';
+import {
+	registerRemoteEvictionSafetyChecker,
+	registerWarmRemoteViewCounter,
+	registerWarmRemoteViewEvictor,
+	registerWebviewEvictionSafetyChecker,
+} from '../browser/adeSessionHibernation.js';
 import { IAdeEngineSession, IAdeSessionsService, isGenericSessionTitle, isGroupOnCurrentPage, sessionKey } from '../browser/adeSessionsService.js';
 
-const WARM_REMOTE_VIEW_TTL_MS = 2 * 60 * 1000;
-const MAX_WARM_REMOTE_VIEWS = 2;
+const WARM_REMOTE_VIEW_TTL_MS = 45 * 1000;
+const MAX_WARM_REMOTE_VIEWS = 1;
 const LIVENESS_CHECK_MIN_INTERVAL_MS = 30 * 1000;
 const MAX_CONSECUTIVE_LIVENESS_FAILURES = 2;
 const SAFE_REMOTE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
@@ -387,7 +396,7 @@ class RemoteAgentView extends Disposable {
 		this.loadedUrl = url.href;
 		const created = await this.browser.createExternalBrowserView(url.href, undefined, undefined, {
 			session: { scope: BrowserViewStorageScope.Workspace, affinity: 'aexus-remote-agent' },
-			backgroundThrottling: false,
+			backgroundThrottling: true,
 		});
 		if (handle !== this.handle || this._store.isDisposed) {
 			created.dispose();
@@ -424,6 +433,10 @@ function evictWarmRemoteView(key: string): void {
 	entry.ref.dispose();
 }
 
+export function getWarmRemoteViewCount(): number {
+	return warmRemoteViews.size;
+}
+
 export function evictAllWarmRemoteViews(): number {
 	const keys = [...warmRemoteViews.keys()];
 	for (const key of keys) {
@@ -432,7 +445,33 @@ export function evictAllWarmRemoteViews(): number {
 	return keys.length;
 }
 
+export function flushWarmRemoteViews(): number {
+	return evictAllWarmRemoteViews();
+}
+
+export function isRemoteViewLive(input: RemoteAgentInput): boolean {
+	return input.hasLiveView;
+}
+
+export function getLiveRemoteViewCount(): number {
+	const liveModels = new Set<IBrowserViewModel>();
+	for (const input of liveRemoteInputs) {
+		const model = input.getConnectedModel();
+		if (model) {
+			liveModels.add(model);
+		}
+	}
+	for (const entry of warmRemoteViews.values()) {
+		const model = entry.ref.object.getConnectedModel();
+		if (model) {
+			liveModels.add(model);
+		}
+	}
+	return liveModels.size;
+}
+
 registerWarmRemoteViewEvictor(evictAllWarmRemoteViews);
+registerWarmRemoteViewCounter(getWarmRemoteViewCount);
 
 function parkWarmRemoteView(key: string, request: URI, instantiation: IInstantiationService): void {
 	evictWarmRemoteView(key);
@@ -1533,3 +1572,35 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 	}, targetGroup);
 	return isOpenedEditorPane(pane);
 });
+
+class AdeEvictionSafetyContribution extends Disposable implements IWorkbenchContribution {
+	static readonly ID = 'workbench.contrib.adeEvictionSafety';
+
+	constructor(
+		@IMainProcessService mainProcessService: IMainProcessService,
+	) {
+		super();
+		const webviewService = ProxyChannel.toService<IWebviewManagerService>(mainProcessService.getChannel('webview'));
+		const browserViewService = ProxyChannel.toService<IBrowserViewService>(mainProcessService.getChannel(ipcBrowserViewChannelName));
+		this._register(registerWebviewEvictionSafetyChecker(async (windowId, frameName) => {
+			try {
+				return typeof webviewService.checkFrameEvictionSafety === 'function'
+					? await webviewService.checkFrameEvictionSafety(windowId, frameName)
+					: 'unknown';
+			} catch {
+				return 'unknown';
+			}
+		}));
+		this._register(registerRemoteEvictionSafetyChecker(async id => {
+			try {
+				return typeof browserViewService.checkEvictionSafety === 'function'
+					? await browserViewService.checkEvictionSafety(id)
+					: 'unknown';
+			} catch {
+				return 'unknown';
+			}
+		}));
+	}
+}
+
+registerWorkbenchContribution2(AdeEvictionSafetyContribution.ID, AdeEvictionSafetyContribution, WorkbenchPhase.AfterRestored);

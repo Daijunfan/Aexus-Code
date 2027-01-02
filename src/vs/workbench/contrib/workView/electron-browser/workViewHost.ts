@@ -33,11 +33,37 @@ import { IWorkbenchLayoutService, Parts } from '../../../services/layout/browser
 import { ILifecycleService } from '../../../services/lifecycle/common/lifecycle.js';
 import { workViewGlobalCommands } from '../../../services/workView/common/workView.js';
 import { AdeActiveSessionsViewPane } from '../../ade/browser/adeActiveSessionsView.js';
+import { registerWorkViewHooks } from '../../ade/browser/adeSessionHibernation.js';
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 
 const WORK_IDLE_HIBERNATE_MS = 10 * 60 * 1000;
 const TOGGLE_SECRETARY = 'workbench.action.ade.toggleSecretary';
+const activeWorkViewHosts = new Set<WorkViewHost>();
+
+export function hasLiveWorkView(): boolean {
+	for (const host of activeWorkViewHosts) {
+		if (host.hasLiveView()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function hibernateWorkViewsNow(): number {
+	let hibernated = 0;
+	for (const host of [...activeWorkViewHosts]) {
+		if (host.hibernateNow()) {
+			hibernated++;
+		}
+	}
+	return hibernated;
+}
+
+registerWorkViewHooks({
+	hasLiveView: hasLiveWorkView,
+	hibernateNow: hibernateWorkViewsNow,
+});
 
 // Mount just the secretary body, without registering another Code auxiliary bar view.
 class WorkSecretary extends AdeActiveSessionsViewPane {
@@ -66,12 +92,22 @@ class WorkSecretary extends AdeActiveSessionsViewPane {
 
 	async focusSecretary(): Promise<void> {
 		this.element.focus();
-		if (!this.currentSession && !this.opening) {
-			this.opening = this.openSecretary(undefined, false, undefined, false).finally(() => { this.opening = undefined; });
+		const inFlight = this.pendingSecretaryOpenPromise ?? this.opening;
+		if ((!this.currentSession || !this.hasLiveSecretaryModel) && !inFlight) {
+			const resume = this.pendingResumeResource?.toString();
+			this.opening = this.openSecretary(undefined, false, resume, false).finally(() => { this.opening = undefined; });
 		}
-		if (this.opening) { await this.opening; }
+		const pending = this.pendingSecretaryOpenPromise ?? this.opening;
+		if (pending) { await pending; }
+		// If the awaited open was cancelled mid-flight (e.g. rapid hide/reopen) and we are visible again,
+		// immediately trigger a fresh resume so Secretary is never left blank.
+		if ((!this.currentSession || !this.hasLiveSecretaryModel) && this.isVisible() && !this.pendingSecretaryOpenPromise && !this.opening) {
+			const resume = this.pendingResumeResource?.toString();
+			this.opening = this.openSecretary(undefined, false, resume, false).finally(() => { this.opening = undefined; });
+			await this.opening;
+		}
 		// A load can finish after the user closed the sidebar or returned to the website.
-		if (this.currentSession && this.isVisible() && mainWindow.document.activeElement === this.element) {
+		if (this.currentSession && this.hasLiveSecretaryModel && this.isVisible() && mainWindow.document.activeElement === this.element) {
 			await this.askSecretaryAbout();
 		}
 	}
@@ -111,6 +147,8 @@ export class WorkViewHost extends Disposable {
 		@INotificationService notifications: INotificationService,
 	) {
 		super();
+		activeWorkViewHosts.add(this);
+		this._register(toDisposable(() => activeWorkViewHosts.delete(this)));
 		const { mainContainer } = layoutService;
 		this.container.style.display = 'none';
 		mainContainer.appendChild(this.container);
@@ -233,17 +271,33 @@ export class WorkViewHost extends Disposable {
 		}
 	}
 
+	hasLiveView(): boolean {
+		return Boolean(this.model);
+	}
+
+	hibernateNow(): boolean {
+		if (this.active || this.closing) {
+			return false;
+		}
+		const hadLive = Boolean(this.model || this.starting || this.ready);
+		this.hibernate();
+		return hadLive;
+	}
+
 	private hibernate(): void {
 		if (this.active || this.closing) {
 			return;
 		}
 		this.hibernateTimer.cancel();
 		this.generation++;
+		this.starting = undefined;
 		this.ready = false;
 		this.origin = undefined;
 		this.host.setModel(undefined);
 		this.modelDisposables.clear();
 		this.model = undefined;
+		const releasableSecretary = this.secretary as (WorkSecretary & { releaseIdleChatModel?(): void }) | undefined;
+		releasableSecretary?.releaseIdleChatModel?.();
 		this.status.hidden = false;
 		this.retry.hidden = true;
 	}
@@ -289,10 +343,15 @@ export class WorkViewHost extends Disposable {
 
 	private start(): Promise<void> {
 		if (this.closing) { return Promise.resolve(); }
-		return this.starting ??= this.startWork(this.generation).finally(() => {
-			this.starting = undefined;
-			this.retry.disabled = false;
+		if (this.starting) { return this.starting; }
+		const startPromise = this.startWork(this.generation).finally(() => {
+			if (this.starting === startPromise) {
+				this.starting = undefined;
+				this.retry.disabled = false;
+			}
 		});
+		this.starting = startPromise;
+		return startPromise;
 	}
 
 	private async startWork(generation: number): Promise<void> {

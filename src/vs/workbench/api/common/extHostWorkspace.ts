@@ -17,7 +17,7 @@ import { compare } from '../../../base/common/strings.js';
 import { isUriComponents, URI, UriComponents } from '../../../base/common/uri.js';
 import { localize } from '../../../nls.js';
 import { ExtensionIdentifier, IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
-import { isCodingAgentExtension, isWorkspaceIndependentExtension } from '../../services/extensions/common/codingAgentExtensions.js';
+import { isCodingAgentExtension, isOpenCodeCodingAgentId, isWorkspaceIndependentExtension } from '../../services/extensions/common/codingAgentExtensions.js';
 import { FileSystemProviderCapabilities } from '../../../platform/files/common/files.js';
 import { createDecorator } from '../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../platform/log/common/log.js';
@@ -306,7 +306,8 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, IExtHostWorkspac
 			return undefined;
 		}
 		const key = extension.identifier.value.toLowerCase();
-		const project = this._codingAgentProjects.has(key) ? this._codingAgentProjects.get(key) : this._codingAgentProject;
+		// OpenCode starts a server per folder. Only an explicit binding may select its root.
+		const project = this._codingAgentProjects.has(key) || isOpenCodeCodingAgentId(key) ? this._codingAgentProjects.get(key) : this._codingAgentProject;
 		if (!project || project.scheme !== Schemas.file) { return undefined; }
 		const source = this.getWorkspaceFolder(project);
 		if (!source) {
@@ -364,6 +365,9 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, IExtHostWorkspac
 		const project = this.getCodingAgentWorkspaceFolder(extension);
 		if (project) {
 			return [project];
+		}
+		if (extension && isOpenCodeCodingAgentId(extension.identifier)) {
+			return [];
 		}
 		if (!this._actualWorkspace) {
 			return undefined;
@@ -452,7 +456,7 @@ export class ExtHostWorkspace implements ExtHostWorkspaceShape, IExtHostWorkspac
 			}
 			return isEqualOrParent(uri, project.uri, ignorePathCasing(project.uri, this._extHostFileSystemInfo)) ? project : undefined;
 		}
-		if (!this._actualWorkspace) {
+		if (!this._actualWorkspace || (extension && isOpenCodeCodingAgentId(extension.identifier))) {
 			return undefined;
 		}
 		return this._actualWorkspace.getWorkspaceFolder(uri, resolveParent);

@@ -200,6 +200,16 @@ export class BrowserEditorInput extends EditorInput {
 	static readonly DEFAULT_LABEL = localize('browser.editorLabel', "Browser");
 	static readonly hotPool = new BrowserViewModelHotPool(BROWSER_MODEL_HOT_POOL_TTL_MS);
 
+	static getHotPoolCount(): number {
+		return BrowserEditorInput.hotPool.size;
+	}
+
+	static flushHotPool(): number {
+		const count = BrowserEditorInput.hotPool.size;
+		BrowserEditorInput.hotPool.clear(true);
+		return count;
+	}
+
 	private readonly _id: string;
 	private readonly _associatedResource: URI | undefined;
 	private _initialData: IBrowserEditorInputData;
@@ -608,4 +618,12 @@ export class BrowserEditorSerializer implements IEditorSerializer {
 			return undefined;
 		}
 	}
+}
+
+export function getHotPoolCount(): number {
+	return BrowserEditorInput.getHotPoolCount();
+}
+
+export function flushHotPool(): number {
+	return BrowserEditorInput.flushHotPool();
 }

@@ -14,6 +14,7 @@ import { URI, UriComponents } from '../../../base/common/uri.js';
 import { ILogService } from '../../../platform/log/common/log.js';
 import { ExtHostExtensionServiceShape, MainContext, MainThreadExtensionServiceShape, MainThreadTelemetryShape, MainThreadWorkspaceShape } from './extHost.protocol.js';
 import { IExtensionDescriptionDelta, IExtensionHostInitData } from '../../services/extensions/common/extensionHostProtocol.js';
+import { shouldDeferStartupFinishedActivation } from '../../services/extensions/common/codingAgentExtensions.js';
 import { ExtHostConfiguration, IExtHostConfiguration } from './extHostConfiguration.js';
 import { ActivatedExtension, EmptyExtension, ExtensionActivationTimes, ExtensionActivationTimesBuilder, ExtensionsActivator, IExtensionAPI, IExtensionModule, HostExtension, ExtensionActivationTimesFragment } from './extHostExtensionActivator.js';
 import { ExtHostStorage, IExtHostStorage } from './extHostStorage.js';
@@ -602,6 +603,9 @@ export abstract class AbstractExtHostExtensionService extends Disposable impleme
 	// -- eager activation
 
 	private _activateOneStartupFinished(desc: IExtensionDescription, activationEvent: string): void {
+		if (shouldDeferStartupFinishedActivation(desc.identifier)) {
+			return;
+		}
 		this._activateById(desc.identifier, {
 			startup: false,
 			extensionId: desc.identifier,

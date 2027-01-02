@@ -54,6 +54,7 @@ interface ThreadItem {
 interface Turn { id: string; model?: string; status: string; startedAt?: number | null; error?: { message: string }; items: ThreadItem[]; usage?: unknown }
 interface Thread { id: string; parentThreadId?: string; agentNickname?: string; cwd: string; name?: string; preview: string; path?: string; createdAt: number; updatedAt: number; turns: Turn[] }
 interface RolloutEntry { type: string; payload?: { type?: string; id?: string; session_id?: string; role?: string; model?: string; effort?: string; text?: string; content?: CodexContent[]; cwd?: string; parent_thread_id?: string; multi_agent_version?: string; agent_nickname?: string; source?: { subagent?: { thread_spawn?: { parent_thread_id: string; agent_nickname?: string } } }; timestamp?: string; message?: string; images?: string[]; local_images?: string[]; item?: { type: string; id: string; text?: string; summary?: unknown; summary_text?: unknown; raw_content?: unknown; content?: Array<CodexContent | string> } } }
+interface SqliteTitle { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }
 interface SessionIndexEntry { id: string; thread_name: string; updated_at: string }
 interface Notification { threadId?: string; turnId?: string | null; itemId?: string; plan?: unknown; goal?: { status: string; objective: string }; model?: string; toModel?: string; delta?: string; turn?: Turn; item?: ThreadItem; message?: string; usage?: unknown; tokenUsage?: unknown; status?: { activeFlags?: string[] }; willRetry?: boolean }
 interface Question { id: string; header: string; question: string; options?: { label: string; description: string }[]; isSecret?: boolean }
@@ -340,6 +341,7 @@ export class CodexRuntime implements EngineRuntime {
 	private codexHome!: string;
 	private readonly changed = new vscode.EventEmitter<readonly NativeSession[]>();
 	readonly onDidChangeSessions = this.changed.event;
+	// Parent chains and request routing must survive unrelated history scans.
 	private readonly knownSessions = new Map<string, NativeSession>();
 	private readonly supportedModels = new Set<string>();
 	private readonly supportedEffortsByModel = new Map<string, string[]>();
@@ -479,7 +481,15 @@ export class CodexRuntime implements EngineRuntime {
 				const current = this.clientSlots.get(scopeKey);
 				return Boolean(current && current.activeTurns === 0);
 			},
-			() => this.disposeSlot(scopeKey),
+			() => {
+				this.disposeSlot(scopeKey);
+				// A private scope can be resumed by identity. Only shared routes are disposable.
+				if (scopeKey === SHARED_PURE_SCOPE_KEY) {
+					for (const [id, key] of this.sessionScopeKeys) {
+						if (key === scopeKey) { this.sessionScopeKeys.delete(id); }
+					}
+				}
+			},
 		);
 	}
 
@@ -1194,8 +1204,9 @@ export class CodexRuntime implements EngineRuntime {
 		return sessions;
 	}
 
-	private readLocalSqliteTitles(codexHome: string): Map<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }> {
-		const out = new Map<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }>();
+	private readLocalSqliteTitles(codexHome: string, ids: readonly string[]): Map<string, SqliteTitle> {
+		const out = new Map<string, SqliteTitle>();
+		if (!ids.length) { return out; }
 		let db: import('node:sqlite').DatabaseSync | undefined;
 		try {
 			const sqlite = process.getBuiltinModule?.('node:sqlite');
@@ -1217,29 +1228,32 @@ export class CodexRuntime implements EngineRuntime {
 				columns.has('updated_at_ms') ? 'updated_at_ms' : '0 AS updated_at_ms',
 				columns.has('updated_at') ? 'updated_at' : '0 AS updated_at',
 			];
-			const whereSql = columns.has('archived') ? ' WHERE COALESCE(archived, 0) <> 1' : '';
-			const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads${whereSql}`).all() as Array<{
-				id?: unknown; name?: unknown; title?: unknown; agent_nickname?: unknown; first_user_message?: unknown; updated_at_ms?: unknown; updated_at?: unknown;
-			}>;
-			for (const row of rows) {
-				const id = typeof row.id === 'string' ? row.id.trim() : '';
-				if (!id) { continue; }
-				const rawName = typeof row.name === 'string' ? row.name.trim() : '';
-				const validName = rawName && rawName !== id ? rawName : '';
-				const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
-				const rawNick = typeof row.agent_nickname === 'string' ? row.agent_nickname.trim() : '';
-				const rawFirst = typeof row.first_user_message === 'string' ? row.first_user_message.trim() : '';
-				const firstLine = rawFirst && !(rawFirst.startsWith('<') && rawFirst.slice(0, 40).includes('>'))
-					? rawFirst.split(/\r?\n/)[0].trim().slice(0, 100)
-					: '';
-				const resolved = validName || rawTitle || rawNick || firstLine || undefined;
-				const rawMs = Number(row.updated_at_ms);
-				const rawSec = Number(row.updated_at);
-				const updatedMs = Number.isFinite(rawMs) && rawMs > 0
-					? rawMs
-					: (Number.isFinite(rawSec) && rawSec > 0 ? (rawSec < 1e12 ? rawSec * 1000 : rawSec) : undefined);
-				if (resolved || updatedMs) {
-					out.set(id, { title: resolved, custom: Boolean(validName), updatedMs });
+			const archivedFilter = columns.has('archived') ? ' AND COALESCE(archived, 0) <> 1' : '';
+			const chunkSize = 128;
+			for (let start = 0; start < ids.length; start += chunkSize) {
+				const chunk = ids.slice(start, start + chunkSize);
+				const placeholders = chunk.map(() => '?').join(', ');
+				const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads WHERE id IN (${placeholders})${archivedFilter}`).all(...chunk);
+				for (const row of rows) {
+					const id = typeof row.id === 'string' ? row.id.trim() : '';
+					if (!id) { continue; }
+					const rawName = typeof row.name === 'string' ? row.name.trim() : '';
+					const validName = rawName && rawName !== id ? rawName : '';
+					const rawTitle = typeof row.title === 'string' ? row.title.trim() : '';
+					const rawNick = typeof row.agent_nickname === 'string' ? row.agent_nickname.trim() : '';
+					const rawFirst = typeof row.first_user_message === 'string' ? row.first_user_message.trim() : '';
+					const firstLine = rawFirst && !(rawFirst.startsWith('<') && rawFirst.slice(0, 40).includes('>'))
+						? rawFirst.split(/\r?\n/)[0].trim().slice(0, 100)
+						: '';
+					const resolved = validName || rawTitle || rawNick || firstLine || undefined;
+					const rawMs = Number(row.updated_at_ms);
+					const rawSec = Number(row.updated_at);
+					const updatedMs = Number.isFinite(rawMs) && rawMs > 0
+						? rawMs
+						: (Number.isFinite(rawSec) && rawSec > 0 ? (rawSec < 1e12 ? rawSec * 1000 : rawSec) : undefined);
+					if (resolved || updatedMs) {
+						out.set(id, { title: resolved, custom: Boolean(validName), updatedMs });
+					}
 				}
 			}
 		} catch {
@@ -1262,7 +1276,6 @@ export class CodexRuntime implements EngineRuntime {
 				try { const entry = JSON.parse(line) as SessionIndexEntry; index.set(entry.id, entry); } catch { /* The last append may still be incomplete. */ }
 			}
 		} catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
-		const sqliteTitles = this.readLocalSqliteTitles(codexHome);
 		const files: string[] = [];
 		for (const folder of nativeId ? ['sessions', 'archived_sessions'] : ['sessions']) {
 			try {
@@ -1288,9 +1301,18 @@ export class CodexRuntime implements EngineRuntime {
 		}));
 		statEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
 		const topFiles = (nativeId ? statEntries : statEntries.slice(0, 120)).map(e => e.file);
+		if (token.isCancellationRequested) { return []; }
+		const ids = new Set<string>();
+		for (const file of topFiles) {
+			const id = /-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/i.exec(file)?.[1];
+			if (id) { ids.add(id); }
+		}
+		const sqliteTitles = this.readLocalSqliteTitles(codexHome, [...ids]);
+		// session_meta is authoritative for legacy or renamed rollout files.
+		const lookupTitle = (id: string) => ids.has(id) ? sqliteTitles.get(id) : this.readLocalSqliteTitles(codexHome, [id]).get(id);
 		const sessions: NativeSession[] = [];
 		for (let offset = 0; offset < topFiles.length && !token.isCancellationRequested; offset += 16) {
-			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, sqliteTitles, token, nativeId ? projectCwd || os.homedir() : undefined)));
+			const batch = await Promise.all(topFiles.slice(offset, offset + 16).map(file => this.readSession(file, index, lookupTitle, token, nativeId ? projectCwd || os.homedir() : undefined)));
 			sessions.push(...batch.filter((session): session is NativeSession => !!session));
 		}
 		return sessions;
@@ -1299,7 +1321,7 @@ export class CodexRuntime implements EngineRuntime {
 	private async readSession(
 		file: string,
 		index: ReadonlyMap<string, SessionIndexEntry>,
-		sqliteTitles: ReadonlyMap<string, { readonly title?: string; readonly custom?: boolean; readonly updatedMs?: number }>,
+		lookupTitle: (id: string) => SqliteTitle | undefined,
 		token: vscode.CancellationToken,
 		fallbackCwd?: string,
 	): Promise<NativeSession | undefined> {
@@ -1320,7 +1342,7 @@ export class CodexRuntime implements EngineRuntime {
 				if (!session && event.type === 'session_meta' && metaId && event.payload && cwd) {
 					const meta = event.payload;
 					const named = index.get(metaId);
-					const dbInfo = sqliteTitles.get(metaId);
+					const dbInfo = lookupTitle(metaId);
 					const stat = await fs.stat(file);
 					// session_index and state_5.sqlite record title edits, not every message in a resumed thread.
 					const updated = Math.max(stat.mtimeMs, Date.parse(named?.updated_at ?? '') || 0, dbInfo?.updatedMs ?? 0);
@@ -1663,6 +1685,8 @@ export class CodexRuntime implements EngineRuntime {
 			let fail!: (error: Error) => void;
 			const completed = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
 			void completed.catch(() => { });
+			// Keep in-flight usage local so only completed snapshots compete for cache space.
+			let turnUsage: EngineTurnTokenUsage | undefined;
 			const preTurnBaseline = this.lastRawThreadUsageBySession.get(session.id);
 			let activeModel = modelOverride ?? this.threadModels.get(session.id) ?? this.defaultModel;
 			const steps = createMultiStepTurnUsageAccumulator();
@@ -1745,13 +1769,12 @@ export class CodexRuntime implements EngineRuntime {
 								seenFailedItemIds.add(itemKey);
 							}
 							usageTracker.recordToolError();
-							const currentUsage = this.lastTurnUsageBySession.get(session.id);
-							if (currentUsage) {
-								this.lastTurnUsageBySession.set(session.id, {
-									...currentUsage,
+							if (turnUsage) {
+								turnUsage = {
+									...turnUsage,
 									hadToolError: true,
-									toolErrorCount: Math.max(currentUsage.toolErrorCount ?? 0, usageTracker.getToolErrorCount()),
-								});
+									toolErrorCount: Math.max(turnUsage.toolErrorCount ?? 0, usageTracker.getToolErrorCount()),
+								};
 							}
 						}
 					}
@@ -1770,7 +1793,7 @@ export class CodexRuntime implements EngineRuntime {
 							steps.recordStep(String(rawUsage.totalTokens), { ...last, model: last.model ?? model });
 						}
 						if (threadUpdate) {
-							this.lastRawThreadUsageBySession.set(session.id, rawUsage);
+							setBoundedMapEntry(this.lastRawThreadUsageBySession, session.id, rawUsage, 512);
 						}
 						const aggregate = steps.getAggregatedUsage();
 						// On resume without a local baseline, thread.total includes older turns.
@@ -1778,7 +1801,7 @@ export class CodexRuntime implements EngineRuntime {
 						const normalized = usageTracker.recordRealUsage(useLast || { ...rawUsage, model }, {
 							cumulativeAcrossThread: threadUpdate && !useLast,
 						});
-						this.lastTurnUsageBySession.set(session.id, withMatchingUsageSteps(normalized, aggregate));
+						turnUsage = withMatchingUsageSteps(normalized, aggregate);
 					}
 				}
 				const isCompactionEvent = packet.method === 'thread/compacted'
@@ -1920,6 +1943,9 @@ export class CodexRuntime implements EngineRuntime {
 				activeExternalItemIds.clear();
 				options?.abortSignal?.removeEventListener('abort', onAbort);
 				listener.dispose();
+				if (turnUsage) {
+					setBoundedMapEntry(this.lastTurnUsageBySession, session.id, turnUsage, 512);
+				}
 				finishMessage();
 				if (activeSlot) {
 					activeSlot.activeTurns = Math.max(0, activeSlot.activeTurns - 1);
@@ -2219,7 +2245,7 @@ export class CodexRuntime implements EngineRuntime {
 
 	async delete(session: NativeSession, token: vscode.CancellationToken): Promise<void> {
 		if (session.unmaterialized) {
-			this.knownSessions.delete(session.id);
+			this.hibernateSession(session.id);
 			return;
 		}
 		const scopeKey = this.resolveLiveScopeKey(session.id);
@@ -2251,10 +2277,7 @@ export class CodexRuntime implements EngineRuntime {
 			this.scopeIdentities.delete(scopeKey);
 			this.disposeSlot(scopeKey);
 		}
-		this.knownSessions.delete(session.id);
-		this.lastTurnUsageBySession.delete(session.id);
-		this.lastRawThreadUsageBySession.delete(session.id);
-		this.threadModels.delete(session.id);
+		this.hibernateSession(session.id);
 	}
 
 	hibernateSession(nativeId: string): void {

@@ -29,6 +29,8 @@ export interface FoundInFrameResult {
 	readonly finalUpdate: boolean;
 }
 
+export type WebviewEvictionSafety = 'safe' | 'busy' | 'unknown';
+
 export interface IWebviewManagerService {
 	_serviceBrand: unknown;
 
@@ -41,6 +43,9 @@ export interface IWebviewManagerService {
 
 	/** Requests for unavailable hosts or frames are ignored. */
 	stopFindInFrame(id: WebviewWebContentsId | WebviewWindowId, frameName: string, options: { keepSelection?: boolean }): Promise<void>;
+
+	/** A legacy provider without this capability must be treated as 'unknown'. */
+	checkFrameEvictionSafety?(windowId: number, frameName: string): Promise<WebviewEvictionSafety>;
 
 	/** Returns true when any embedded webview or remote view in the window has an unsent text/image draft or very recent typing. */
 	hasUnsentDraft(id: WebviewWindowId): Promise<boolean>;

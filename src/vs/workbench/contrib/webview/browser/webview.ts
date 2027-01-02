@@ -191,6 +191,8 @@ export interface WebviewMessageReceivedEvent {
 }
 
 export interface IWebview extends IDisposable {
+	/** Last focus or key press in the live frame, in epoch milliseconds. */
+	readonly lastInteractionAt?: number;
 
 	/**
 	 * The original view type of the webview.
@@ -290,6 +292,8 @@ export interface IWebview extends IDisposable {
  * Basic webview rendered directly in the dom
  */
 export interface IWebviewElement extends IWebview {
+	readonly id: string;
+
 	/**
 	 * Append the webview to a HTML element.
 	 *
@@ -313,6 +317,9 @@ export interface IWebviewElement extends IWebview {
  * and destroyed depending on who has {@link IOverlayWebview.claim claimed} or {@link IOverlayWebview.release released} it.
  */
 export interface IOverlayWebview extends IWebview {
+	readonly hasMountedWebview: boolean;
+	readonly frameName: string | undefined;
+
 	/**
 	 * The HTML element that holds the webview.
 	 */

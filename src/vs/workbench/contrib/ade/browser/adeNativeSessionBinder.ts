@@ -8,11 +8,13 @@ import { Disposable, DisposableStore, IDisposable, toDisposable } from '../../..
 import { isEqual } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
+import type { EditorInput } from '../../../common/editor/editorInput.js';
 import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/common/editorGroupsService.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { cancelPendingCodexNavigation, clearCodexWebviewNavigation, clearProvisionalDraftEditor, ensureCodexWebviewReadinessTracked } from './adeNativeEditor.js';
-import { IAdeSessionsService, isGenericSessionTitle } from './adeSessionsService.js';
+import type { AdeExtensionWebviewEditorInput } from './adeSessionEditor.js';
+import { IAdeSessionsService, isGenericSessionTitle, schedulePassiveStreamingPrune } from './adeSessionsService.js';
 
 export const CODEX_EDITOR_VIEW_TYPE = 'chatgpt.conversationEditor';
 export const CLAUDE_PANEL_VIEW_TYPE = 'mainThreadWebview-claudeVSCodePanel';
@@ -75,12 +77,29 @@ const CODEX_STREAM_END_NOTIFICATIONS = new Set(['turn/completed', 'turn/failed',
 const CLAUDE_ACTIVE_STATES = new Set(['running', 'working', 'streaming', 'pending_permission', 'busy', 'thinking', 'tool_use']);
 const CLAUDE_IDLE_STATES = new Set(['idle', 'completed', 'done', 'stopped', 'ready', 'error', 'cancelled', 'aborted']);
 
+const lastSend = new WeakMap<WebviewInput, number>();
+
+export function getLastWebviewInteractionAt(editor: EditorInput): number | undefined {
+	if (editor instanceof WebviewInput) {
+		const sent = lastSend.get(editor);
+		const interaction = editor.webview.lastInteractionAt;
+		return sent === undefined ? interaction : Math.max(sent, interaction ?? 0);
+	}
+	if (editor.typeId === 'workbench.input.adeExtensionWebview') {
+		return (editor as AdeExtensionWebviewEditorInput).surface.overlay?.lastInteractionAt;
+	}
+	return undefined;
+}
+
 const passiveStreamingInputs = new WeakMap<WebviewInput, number>();
 const passiveStreamingResources = new Map<string, number>();
 
 function setInputStreaming(input: WebviewInput, resource: URI | undefined, streaming: boolean): void {
 	const now = Date.now();
 	if (streaming) {
+		// Outgoing turn requests arrive here. Broadcast notifications update
+		// streaming state separately and must not count as user interaction.
+		lastSend.set(input, now);
 		passiveStreamingInputs.set(input, now);
 		if (resource) {
 			passiveStreamingResources.set(resource.toString(), now);
@@ -481,6 +500,7 @@ export class AdeNativeSessionBinder extends Disposable implements IWorkbenchCont
 	) {
 		super();
 
+		this._register(schedulePassiveStreamingPrune(passiveStreamingResources, PASSIVE_STREAMING_STALE_MS));
 		this._register(this.editors.onDidEditorsChange(() => this.scanAllEditors()));
 		this._register(this.editors.onDidVisibleEditorsChange(() => {
 			this.scanAllEditors();

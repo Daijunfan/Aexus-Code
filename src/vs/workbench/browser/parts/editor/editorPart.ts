@@ -47,6 +47,35 @@ import { getGroupTransferVeto } from './editorTransferVeto.js';
  */
 const EDITOR_FRAME_BORDER_WIDTH = 1;
 
+const ADE_MAIN_PAGES_STORAGE_KEY = 'aexus.mainPages.v1';
+
+interface ISavedMainPageState {
+	readonly groups?: unknown;
+}
+
+function collectSerializedGroupIds(grid: ISerializedGrid): Set<GroupIdentifier> {
+	const ids = new Set<GroupIdentifier>();
+	const visit = (node: ISerializedNode | undefined): void => {
+		if (!node || typeof node !== 'object') {
+			return;
+		}
+		if (node.type === 'leaf') {
+			const data = node.data as { readonly id?: unknown } | undefined;
+			if (typeof data?.id === 'number' && Number.isInteger(data.id)) {
+				ids.add(data.id);
+			}
+			return;
+		}
+		if (node.type === 'branch' && Array.isArray(node.data)) {
+			for (const child of node.data) {
+				visit(child);
+			}
+		}
+	};
+	visit(grid.root);
+	return ids;
+}
+
 export interface IEditorPartUIState {
 	readonly serializedGrid: ISerializedGrid;
 	readonly activeGroup: GroupIdentifier;
@@ -193,14 +222,23 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		let visibilityChanged = false;
 		for (const group of this.groups) {
 			const nextHidden = !ids.has(group.id);
-			if (group.pageHidden !== nextHidden) {
-				group.pageHidden = nextHidden;
-				visibilityChanged = true;
+			if (!nextHidden) {
+				if (!this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, true); }
+				if (group.pageHidden) {
+					group.pageHidden = false;
+					visibilityChanged = true;
+				}
 			}
-			if (!group.pageHidden && !this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, true); }
 		}
 		for (const group of this.groups) {
-			if (group.pageHidden && this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, false); }
+			const nextHidden = !ids.has(group.id);
+			if (nextHidden) {
+				if (!group.pageHidden) {
+					group.pageHidden = true;
+					visibilityChanged = true;
+				}
+				if (this.gridWidget.isViewVisible(group)) { this.gridWidget.setViewVisible(group, false); }
+			}
 		}
 		if (visibilityChanged) {
 			this.notifyGroupIndexChange();
@@ -1477,6 +1515,15 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		this.notifyGroupIndexChange();
 	}
 
+	/**
+	 * Optional hook for initial boot restore to identify serialized editor group IDs
+	 * that belong to non-active Pages and should start `pageHidden` so their active
+	 * editors are lazily hydrated only when first revealed.
+	 */
+	protected getInitialHiddenGroupIds(_activeGroupId: GroupIdentifier, _serializedGroupIds: ReadonlySet<GroupIdentifier>): ReadonlySet<GroupIdentifier> | undefined {
+		return undefined;
+	}
+
 	private doCreateGridControlWithPreviousState(): boolean {
 		const state: IEditorPartUIState | undefined = this.loadState();
 		if (state?.serializedGrid) {
@@ -1485,8 +1532,11 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 				// MRU
 				this.mostRecentActiveGroups = state.mostRecentActiveGroups;
 
+				// Pre-hide groups belonging to non-active Pages during initial boot restore only.
+				const initialHiddenGroupIds = this.getInitialHiddenGroupIds(state.activeGroup, collectSerializedGroupIds(state.serializedGrid));
+
 				// Grid Widget
-				this.doCreateGridControlWithState(state.serializedGrid, state.activeGroup);
+				this.doCreateGridControlWithState(state.serializedGrid, state.activeGroup, undefined, undefined, initialHiddenGroupIds);
 			} catch (error) {
 
 				// Log error
@@ -1502,7 +1552,7 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 		return true; // success
 	}
 
-	private doCreateGridControlWithState(serializedGrid: ISerializedGrid, activeGroupId: GroupIdentifier, editorGroupViewsToReuse?: IEditorGroupView[], options?: IEditorGroupViewOptions): void {
+	private doCreateGridControlWithState(serializedGrid: ISerializedGrid, activeGroupId: GroupIdentifier, editorGroupViewsToReuse?: IEditorGroupView[], options?: IEditorGroupViewOptions, initialHiddenGroupIds?: ReadonlySet<GroupIdentifier>): void {
 
 		// Determine group views to reuse if any
 		let reuseGroupViews: IEditorGroupView[];
@@ -1520,7 +1570,11 @@ export class EditorPart extends Part<IEditorPartMemento> implements IEditorPart,
 				if (reuseGroupViews.length > 0) {
 					groupView = reuseGroupViews.shift()!;
 				} else {
-					groupView = this.doCreateGroupView(serializedEditorGroup, options);
+					const serializedId = serializedEditorGroup && typeof serializedEditorGroup.id === 'number' ? serializedEditorGroup.id : undefined;
+					const groupOptions = serializedId !== undefined && initialHiddenGroupIds?.has(serializedId)
+						? { ...options, initialPageHidden: true }
+						: options;
+					groupView = this.doCreateGroupView(serializedEditorGroup, groupOptions);
 				}
 
 				groupViews.push(groupView);
@@ -1845,11 +1899,68 @@ export class MainEditorPart extends EditorPart {
 		@IInstantiationService instantiationService: IInstantiationService,
 		@IThemeService themeService: IThemeService,
 		@IConfigurationService configurationService: IConfigurationService,
-		@IStorageService storageService: IStorageService,
+		@IStorageService private readonly mainStorageService: IStorageService,
 		@IWorkbenchLayoutService layoutService: IWorkbenchLayoutService,
 		@IHostService hostService: IHostService,
 		@IContextKeyService contextKeyService: IContextKeyService
 	) {
-		super(editorPartsView, Parts.EDITOR_PART, '', mainWindow.vscodeWindowId, instantiationService, themeService, configurationService, storageService, layoutService, hostService, contextKeyService);
+		super(editorPartsView, Parts.EDITOR_PART, '', mainWindow.vscodeWindowId, instantiationService, themeService, configurationService, mainStorageService, layoutService, hostService, contextKeyService);
+	}
+
+	protected override getInitialHiddenGroupIds(activeGroupId: GroupIdentifier, serializedGroupIds: ReadonlySet<GroupIdentifier>): ReadonlySet<GroupIdentifier> | undefined {
+		let raw: unknown;
+		try {
+			raw = this.mainStorageService.getObject<object>(ADE_MAIN_PAGES_STORAGE_KEY, StorageScope.WORKSPACE);
+		} catch {
+			return undefined;
+		}
+		if (!Array.isArray(raw) || raw.length <= 1) {
+			return undefined;
+		}
+
+		const validPages: GroupIdentifier[][] = [];
+		for (const entry of raw as readonly ISavedMainPageState[]) {
+			if (!entry || typeof entry !== 'object' || !Array.isArray(entry.groups)) {
+				return undefined;
+			}
+			const groups: GroupIdentifier[] = [];
+			for (const id of entry.groups) {
+				if (typeof id !== 'number' || !Number.isInteger(id)) {
+					return undefined;
+				}
+				if (serializedGroupIds.has(id)) {
+					groups.push(id);
+				}
+			}
+			if (groups.length > 0) {
+				validPages.push(groups);
+			}
+		}
+
+		if (validPages.length <= 1) {
+			return undefined;
+		}
+
+		const ownerPage = validPages.find(groups => groups.includes(activeGroupId));
+		if (!ownerPage) {
+			return undefined;
+		}
+
+		const visibleIds = new Set<GroupIdentifier>(ownerPage);
+		visibleIds.add(activeGroupId);
+
+		const hiddenIds = new Set<GroupIdentifier>();
+		for (const groups of validPages) {
+			if (groups === ownerPage) {
+				continue;
+			}
+			for (const id of groups) {
+				if (!visibleIds.has(id)) {
+					hiddenIds.add(id);
+				}
+			}
+		}
+
+		return hiddenIds.size > 0 ? hiddenIds : undefined;
 	}
 }

@@ -78,7 +78,9 @@ const webviewIdContext = 'webviewId';
 
 export class WebviewElement extends Disposable implements IWebviewElement, WebviewFindDelegate {
 
-	protected readonly id = generateUuid();
+	public readonly id = generateUuid();
+	private _lastInteractionAt?: number;
+	public get lastInteractionAt(): number | undefined { return this._lastInteractionAt; }
 
 	/**
 	 * The provided identifier of this webview.
@@ -263,6 +265,7 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 		}));
 
 		this._register(this.on('did-keydown', (data) => {
+			this._lastInteractionAt = Date.now();
 			this.handleKeyEvent('keydown', data);
 		}));
 
@@ -750,6 +753,7 @@ export class WebviewElement extends Disposable implements IWebviewElement, Webvi
 	protected handleFocusChange(isFocused: boolean): void {
 		this._focused = isFocused;
 		if (isFocused) {
+			this._lastInteractionAt = Date.now();
 			this._onDidFocus.fire();
 		} else {
 			this._onDidBlur.fire();

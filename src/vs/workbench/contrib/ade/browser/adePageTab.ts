@@ -73,9 +73,9 @@ export class AdePageTab extends EditorInput {
 export class AdePageTabSerializer implements IEditorSerializer {
 	canSerialize(input: EditorInput) { return input instanceof AdePageTab; }
 	serialize(input: AdePageTab) {
-		const { resource, projectUri, engineId, nativeId, provisional, hibernated, codexHostQuery } = input.session;
+		const { resource, projectUri, engineId, nativeId, provisional, unmaterialized, customLabel, hibernated, codexHostQuery } = input.session;
 		const label = input.getName() || input.session.label;
-		return JSON.stringify({ resource, projectUri, label, engineId, nativeId, provisional, hibernated, ...(codexHostQuery ? { codexHostQuery } : {}) });
+		return JSON.stringify({ resource, projectUri, label, engineId, nativeId, provisional, unmaterialized, customLabel, hibernated, codexHostQuery });
 	}
 	deserialize(factory: IInstantiationService, text: string) {
 		const session = JSON.parse(text);

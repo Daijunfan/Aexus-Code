@@ -8,6 +8,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { NativeSession } from './runtime';
 import { codexPlan } from './codexProgress.ts';
+import { ByteBoundedLruCache, estimateUtf8Bytes } from './lruCache.ts';
 import { type LiveSession, openTurnActivity, type SessionProgress, STALE_MS } from './sessionActivity.ts';
 
 const BLOCK = 256 * 1024;
@@ -252,7 +253,11 @@ async function addActiveGoals(home: string, sessions: LiveSession[]): Promise<vo
 }
 
 export class CodexLiveSessions {
-	private readonly cache = new Map<string, RolloutState>();
+	private readonly cache = new ByteBoundedLruCache<string, RolloutState>({
+		maxEntries: 512,
+		maxBytes: 8 * 1024 * 1024,
+		sizeOf: state => 32 + (state.progress ? estimateUtf8Bytes(JSON.stringify(state.progress)) : 0),
+	});
 	// Include completed threads even when an entire reply fell between polls.
 	readonly recentUpdates = new Map<string, number>();
 	// Track native/custom titles seen across recent threads and session_index.jsonl.
@@ -289,9 +294,7 @@ export class CodexLiveSessions {
 			}
 		}
 		const files = new Set(threads.map(thread => thread.file));
-		for (const file of this.cache.keys()) {
-			if (!files.has(file)) { this.cache.delete(file); }
-		}
+		this.cache.deleteMatching(file => !files.has(file));
 		const inspect = async (thread: IndexedThread) => {
 			const file = thread.file!;
 			try {

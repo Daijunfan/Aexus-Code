@@ -15,7 +15,7 @@ import { IInstantiationService } from '../../../instantiation/common/instantiati
 import { NullLogService } from '../../../log/common/log.js';
 import { ICodeWindow } from '../../../window/electron-main/window.js';
 import { IWindowsMainService } from '../../../windows/electron-main/windows.js';
-import { WebviewMainService } from '../../electron-main/webviewMainService.js';
+import { checkWebContentsEvictionSafety, WebviewMainService } from '../../electron-main/webviewMainService.js';
 
 suite('WebviewMainService', () => {
 	const store = ensureNoDisposablesAreLeakedInTestSuite();
@@ -225,5 +225,102 @@ suite('WebviewMainService', () => {
 		await service.setIgnoreMenuShortcuts({ windowId: 1 }, true);
 		await service.setIgnoreMenuShortcuts({ windowId: 1 }, false);
 		assert.deepStrictEqual(setIgnoreMenuShortcuts.args, [[true], [false]]);
+	});
+
+	test('checkWebContentsEvictionSafety probes *.localhost and [::1] remote subframes and fails closed on unprobed or initializing frames', async () => {
+		const makeContents = (mainFrame: WebFrameMain) => Object.assign(new EventEmitter(), upcastPartial<WebContents>({
+			isDestroyed: () => false,
+			isLoading: () => false,
+			mainFrame,
+		}));
+
+		// 1. Remote SSH agent webview hosted on http://<uuid>.localhost:<port>/ with unsent draft MUST return 'busy'.
+		const remoteContentFrame = createFrame({
+			url: 'http://0a1b2c3d.localhost:44423/fake.html?id=1',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('busy'),
+		});
+		const remoteShellFrame = createFrame({
+			url: 'http://0a1b2c3d.localhost:44423/index.html?id=1',
+			frames: [remoteContentFrame],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		const remoteMainFrame = createFrame({
+			url: 'http://127.0.0.1:44423/?aexusViewId=abc',
+			frames: [remoteShellFrame],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(remoteMainFrame, { framesInSubtree: [remoteMainFrame, remoteShellFrame, remoteContentFrame] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(remoteMainFrame), remoteMainFrame), 'busy');
+
+		// 2. IPv6 loopback [::1] frame is probed and returns 'safe' when clean.
+		const ipv6Frame = createFrame({
+			url: 'http://[::1]:44423/session',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(ipv6Frame, { framesInSubtree: [ipv6Frame] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(ipv6Frame), ipv6Frame), 'safe');
+
+		// 3. Initializing remote index.html shell with NO mounted child frame fails closed ('unknown').
+		const initShell = createFrame({
+			url: 'http://0a1b2c3d.localhost:44423/index.html?id=2',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		const initRoot = createFrame({
+			url: 'http://127.0.0.1:44423/?aexusViewId=def',
+			frames: [initShell],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(initRoot, { framesInSubtree: [initRoot, initShell] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(initRoot), initRoot), 'unknown');
+
+		// 4. Any unprobed non-blank child frame fails closed ('unknown').
+		const externalChild = createFrame({
+			url: 'https://third-party.example.com/embed',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		const hostRoot = createFrame({
+			url: 'http://127.0.0.1:44423/?aexusViewId=ghi',
+			frames: [externalChild],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(hostRoot, { framesInSubtree: [hostRoot, externalChild] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(hostRoot), hostRoot), 'unknown');
+
+		// 5. about:srcdoc child frame inside a probed webview IS probed (draft -> 'busy', probe error -> 'unknown').
+		const srcdocBusy = createFrame({
+			url: 'about:srcdoc',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('busy'),
+		});
+		const srcdocShell = createFrame({
+			url: 'vscode-webview://agent-1/index.html',
+			frames: [srcdocBusy],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(srcdocShell, { framesInSubtree: [srcdocShell, srcdocBusy] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(srcdocShell), srcdocShell), 'busy');
+
+		// 6. index.html webview shell whose only child is about:blank MUST fail closed ('unknown').
+		const blankChild = createFrame({
+			url: 'about:blank',
+			frames: [],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		const blankShell = createFrame({
+			url: 'http://0a1b2c3d.localhost:44423/index.html?id=blank',
+			frames: [blankChild],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		const blankRoot = createFrame({
+			url: 'http://127.0.0.1:44423/?aexusViewId=blank',
+			frames: [blankShell],
+			executeJavaScript: sinon.stub().resolves('safe'),
+		});
+		Object.assign(blankRoot, { framesInSubtree: [blankRoot, blankShell, blankChild] });
+		assert.strictEqual(await checkWebContentsEvictionSafety(makeContents(blankRoot), blankRoot), 'unknown');
 	});
 });

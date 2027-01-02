@@ -12,7 +12,7 @@ import { Sequencer } from '../../../../base/common/async.js';
 import { IAction } from '../../../../base/common/actions.js';
 import { Codicon } from '../../../../base/common/codicons.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
-import { Disposable, DisposableStore, IDisposable, MutableDisposable } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../base/common/lifecycle.js';
 import { isMacintosh, isWeb, isWindows } from '../../../../base/common/platform.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
@@ -41,6 +41,7 @@ import { adeBi } from '../../ade/common/adeLocalization.js';
 import { TitleBarLeadingActionsGroup } from '../../../browser/parts/titlebar/titlebarActions.js';
 import { IsSessionsWindowContext } from '../../../common/contextkeys.js';
 import { IWorkbenchContribution, registerWorkbenchContribution2, WorkbenchPhase } from '../../../common/contributions.js';
+import { EditorInput } from '../../../common/editor/editorInput.js';
 import { Extensions, ICustomViewDescriptor, IViewContainersRegistry, IViewDescriptorService, IViewsRegistry, ViewContainer, ViewContainerLocation } from '../../../common/views.js';
 import { IEditorGroupsService, IEditorWorkingSet } from '../../../services/editor/common/editorGroupsService.js';
 import { IWorkbenchEnvironmentService } from '../../../services/environment/common/environmentService.js';
@@ -985,12 +986,64 @@ function isCodingAgentContainer(container: ViewContainer, descriptors: IViewDesc
 	});
 }
 
+export interface IInactiveViewSafetyTarget {
+	readonly kind: 'webview' | 'remote' | 'other';
+	readonly editor: EditorInput;
+	readonly frameName?: string;
+	readonly remoteModelId?: string;
+}
+
+export type InactiveViewSafetyChecker = (target: IInactiveViewSafetyTarget) => Promise<'safe' | 'busy' | 'unknown'>;
+
+interface IRetainedInactiveViewEntry {
+	readonly kind: 'webview' | 'remote' | 'other';
+	readonly disposable: IDisposable;
+	readonly isProtected: () => boolean;
+	readonly getSafetyTarget: () => IInactiveViewSafetyTarget;
+}
+
+const activeWorkbenchModeContributions = new Set<WorkbenchModeLayoutContribution>();
+let registeredInactiveViewSafetyChecker: InactiveViewSafetyChecker | undefined;
+
+export function registerInactiveViewSafetyChecker(checker: InactiveViewSafetyChecker): IDisposable {
+	registeredInactiveViewSafetyChecker = checker;
+	return toDisposable(() => {
+		if (registeredInactiveViewSafetyChecker === checker) {
+			registeredInactiveViewSafetyChecker = undefined;
+		}
+	});
+}
+
+export function getInactiveModeViewCount(): number {
+	let count = 0;
+	for (const contrib of activeWorkbenchModeContributions) {
+		count += contrib.getInactiveViewCount();
+	}
+	return count;
+}
+
+export function flushColdInactiveViews(force = false): number {
+	let flushed = 0;
+	for (const contrib of [...activeWorkbenchModeContributions]) {
+		flushed += contrib.flushColdInactiveViews(force);
+	}
+	return flushed;
+}
+
+export async function flushColdInactiveViewsSafe(force = false, checkSafety?: InactiveViewSafetyChecker): Promise<number> {
+	let flushed = 0;
+	for (const contrib of [...activeWorkbenchModeContributions]) {
+		flushed += await contrib.flushColdInactiveViewsSafe(force, checkSafety);
+	}
+	return flushed;
+}
+
 export class WorkbenchModeLayoutContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.aexusWorkbenchMode';
 	private routing = false;
 	private lastIdeAuxiliaryContainerId: string | undefined;
 	private readonly _modeSwitchSequencer = new Sequencer();
-	private readonly inactiveViews = this._register(new MutableDisposable<DisposableStore>());
+	private _inactiveRetainedEntries: IRetainedInactiveViewEntry[] = [];
 	private _currentMode: WorkbenchMode;
 	private _isRollingBackMode = false;
 	private readonly editorGroupsService: IEditorGroupsService | undefined;
@@ -1008,6 +1061,11 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 		@IInstantiationService instantiationService: IInstantiationService,
 	) {
 		super();
+		activeWorkbenchModeContributions.add(this);
+		this._register(toDisposable(() => {
+			activeWorkbenchModeContributions.delete(this);
+			this.clearInactiveRetainedEntries();
+		}));
 		this._currentMode = modeService.mode;
 		this.editorGroupsService = instantiationService.invokeFunction(accessor => {
 			let eg: IEditorGroupsService | undefined;
@@ -1159,6 +1217,110 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 		return removed;
 	}
 
+	getInactiveViewCount(): number {
+		return this._inactiveRetainedEntries.length;
+	}
+
+	private clearInactiveRetainedEntries(): void {
+		const entries = this._inactiveRetainedEntries;
+		this._inactiveRetainedEntries = [];
+		for (const entry of entries) {
+			try {
+				entry.disposable.dispose();
+			} catch { /* ignore */ }
+		}
+	}
+
+	flushColdInactiveViews(_force = false): number {
+		if (this._inactiveRetainedEntries.length === 0) {
+			return 0;
+		}
+		const kept: IRetainedInactiveViewEntry[] = [];
+		let flushed = 0;
+		for (const entry of this._inactiveRetainedEntries) {
+			// Bound webviews and remote views require an async 3-state DOM safety probe
+			// (`flushColdInactiveViewsSafe`) before disposal — fail closed synchronously.
+			if (entry.kind !== 'other') {
+				kept.push(entry);
+				continue;
+			}
+			let protectedEntry = false;
+			try {
+				protectedEntry = entry.isProtected();
+			} catch {
+				// Fail closed: keep the retained view if liveness/draft inspection throws.
+				protectedEntry = true;
+			}
+			if (protectedEntry) {
+				kept.push(entry);
+				continue;
+			}
+			flushed++;
+			try {
+				entry.disposable.dispose();
+			} catch { /* ignore */ }
+		}
+		this._inactiveRetainedEntries = kept;
+		return flushed;
+	}
+
+	async flushColdInactiveViewsSafe(_force = false, checkSafety?: InactiveViewSafetyChecker): Promise<number> {
+		if (this._inactiveRetainedEntries.length === 0) {
+			return 0;
+		}
+		const checker = checkSafety ?? registeredInactiveViewSafetyChecker;
+		const snapshot = [...this._inactiveRetainedEntries];
+		let flushed = 0;
+		for (const entry of snapshot) {
+			if (this._store.isDisposed || !this._inactiveRetainedEntries.includes(entry)) {
+				continue;
+			}
+			let protectedEntry = false;
+			try {
+				protectedEntry = entry.isProtected();
+			} catch {
+				protectedEntry = true;
+			}
+			if (protectedEntry) {
+				continue;
+			}
+			if (entry.kind === 'webview' || entry.kind === 'remote') {
+				if (!checker) {
+					// Fail closed: never dispose a bound webview or remote view without a 3-state safety probe.
+					continue;
+				}
+				let verdict: 'safe' | 'busy' | 'unknown' = 'unknown';
+				try {
+					verdict = await checker(entry.getSafetyTarget());
+				} catch {
+					verdict = 'unknown';
+				}
+				if (verdict !== 'safe') {
+					continue;
+				}
+				if (this._store.isDisposed || !this._inactiveRetainedEntries.includes(entry)) {
+					continue;
+				}
+				try {
+					if (entry.isProtected()) {
+						continue;
+					}
+				} catch {
+					continue;
+				}
+			}
+			const idx = this._inactiveRetainedEntries.indexOf(entry);
+			if (idx >= 0) {
+				this._inactiveRetainedEntries.splice(idx, 1);
+				flushed++;
+				try {
+					entry.disposable.dispose();
+				} catch { /* ignore */ }
+			}
+		}
+		return flushed;
+	}
+
 	private async handleModeTransition(prevMode: WorkbenchMode, nextMode: WorkbenchMode): Promise<void> {
 		this.saveModeChromeState(prevMode);
 		if (this.editorGroupsService) {
@@ -1170,7 +1332,7 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 			const targetWs: IEditorWorkingSet | undefined = this.editorGroupsService.getWorkingSets().find(ws => ws.name === nextSlot);
 			// Retain the departing views before the grid closes its inputs.
 			// Release the previous set only after the new inputs have acquired them.
-			const leaving = new DisposableStore();
+			const leavingEntries: IRetainedInactiveViewEntry[] = [];
 			for (const group of this.editorGroupsService.mainPart.groups) {
 				for (const editor of group.editors) {
 					if (editor instanceof CustomEditorInput) {
@@ -1181,9 +1343,52 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 							continue;
 						}
 					}
-					const retainable = editor as { retainForModeSwitch?(): IDisposable };
+					const retainable = editor as {
+						retainForModeSwitch?(): IDisposable;
+						isDirty?(): boolean;
+						getConnectedModel?(): { readonly id: string } | undefined;
+						readonly webview?: { readonly frameName?: string };
+						readonly surface?: { readonly overlay?: { readonly frameName?: string } };
+						readonly request?: { readonly fragment?: string };
+						readonly sessionResource?: unknown;
+						readonly conversation?: { readonly nativeId?: string };
+					};
 					if (typeof retainable.retainForModeSwitch === 'function') {
-						leaving.add(retainable.retainForModeSwitch());
+						const kind: 'webview' | 'remote' | 'other' = (editor instanceof WebviewInput || editor instanceof CustomEditorInput || Boolean(retainable.webview || retainable.surface))
+							? 'webview'
+							: (Boolean(retainable.request || typeof retainable.getConnectedModel === 'function') ? 'remote' : 'other');
+						const isProtected = (): boolean => {
+							if (isNativeWebviewStreaming(editor)) {
+								return true;
+							}
+							if (editor instanceof CustomEditorInput) {
+								const isUnboundDraft = !editor.agentSessionResource && editor.resource.path.startsWith('/extension/panel/new');
+								if (isUnboundDraft) {
+									return true;
+								}
+							}
+							if (typeof retainable.isDirty === 'function' && retainable.isDirty()) {
+								return true;
+							}
+							if (retainable.request && !retainable.request.fragment && !retainable.sessionResource) {
+								return true;
+							}
+							if (retainable.conversation && !retainable.sessionResource && !retainable.conversation.nativeId) {
+								return true;
+							}
+							return false;
+						};
+						leavingEntries.push({
+							kind,
+							disposable: retainable.retainForModeSwitch(),
+							isProtected,
+							getSafetyTarget: () => ({
+								kind,
+								editor,
+								frameName: retainable.webview?.frameName ?? retainable.surface?.overlay?.frameName,
+								remoteModelId: retainable.getConnectedModel?.()?.id,
+							}),
+						});
 					}
 				}
 			}
@@ -1194,9 +1399,12 @@ export class WorkbenchModeLayoutContribution extends Disposable implements IWork
 				applied = false;
 			} finally {
 				if (applied && !this._store.isDisposed) {
-					this.inactiveViews.value = leaving;
+					this.clearInactiveRetainedEntries();
+					this._inactiveRetainedEntries = leavingEntries;
 				} else {
-					leaving.dispose();
+					for (const entry of leavingEntries) {
+						try { entry.disposable.dispose(); } catch { /* ignore */ }
+					}
 				}
 			}
 			if (this._store.isDisposed) {

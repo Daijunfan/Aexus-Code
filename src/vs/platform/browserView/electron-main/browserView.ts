@@ -1117,10 +1117,10 @@ export class BrowserView extends Disposable {
 		// Dispose debugger. This detaches debug sessions first.
 		this.debugger.dispose();
 
-		// Remove from parent window (guard against already-destroyed window)
-		const currentWin = this._currentWindow?.win;
-		if (currentWin && !currentWin.isDestroyed()) {
-			currentWin.contentView.removeChildView(this._view);
+		// Remove from parent window (use _hostWindow so pre-layout views attached to ownerWindow are also detached)
+		const hostWin = this._hostWindow;
+		if (hostWin && !hostWin.isDestroyed()) {
+			hostWin.contentView.removeChildView(this._view);
 		}
 
 		// Fire close event BEFORE disposing emitters. This signals the view has been destroyed.

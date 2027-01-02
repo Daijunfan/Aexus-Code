@@ -69,12 +69,16 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 	keepEmpty = false;
 
 	private _pageHidden = false;
+	private _hasDeferredActiveRestore = false;
 	get pageHidden(): boolean { return this._pageHidden; }
 	set pageHidden(hidden: boolean) {
 		if (this._pageHidden === hidden) { return; }
 		this._pageHidden = hidden;
 		// Webviews live outside the grid. A hidden group may never get a zero-size layout.
 		this.editorPane.setVisible(!hidden);
+		if (!hidden && this._hasDeferredActiveRestore) {
+			this.materializeDeferredActiveEditor();
+		}
 	}
 
 	//#region factory
@@ -265,6 +269,12 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 			this.updateStyles();
 		}
 		//#endregion
+
+		// Apply initialPageHidden before restoring editors so inactive Pages skip eager pane hydration.
+		if (options?.initialPageHidden) {
+			this._pageHidden = true;
+			this.editorPane.setVisible(false);
+		}
 
 		// Restore editors if provided
 		const restoreEditorsPromise = this.restoreEditors(from, options) ?? Promise.resolve();
@@ -598,6 +608,14 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 		const activeEditor = this.model.activeEditor;
 		if (!activeEditor) {
 			return;
+		}
+
+		if (this._pageHidden) {
+			this._hasDeferredActiveRestore = true;
+			// Restore tab-strip metadata immediately (order, sticky, pins, labels, badges)
+			// without hydrating the active editor pane until this page is first revealed.
+			this.titleControl.openEditors(this.editors);
+			return undefined;
 		}
 
 		options.pinned = this.model.isPinned(activeEditor);	// preserve pinned state
@@ -1338,8 +1356,22 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 			}
 		}
 
-		// Show editor
-		const showEditorResult = this.doShowEditor(openedEditor, { active: !!openEditorOptions.active, isNew }, options, internalOptions);
+		// Show editor — defer pane hydration when opening into an unmounted pageHidden group
+		// with `inactive: true` (first tab forced active by model) or updating the deferred active tab silently.
+		let showEditorResult: Promise<IEditorPane | undefined>;
+		const deferHiddenPane = this._pageHidden
+			&& Boolean(openEditorOptions.active)
+			&& !this.editorPane.activeEditorPane
+			&& (Boolean(options?.inactive) || (this._hasDeferredActiveRestore && Boolean(options?.preserveFocus) && options?.activation === EditorActivation.PRESERVE));
+		if (deferHiddenPane) {
+			this._hasDeferredActiveRestore = true;
+			if (!internalOptions?.skipTitleUpdate) {
+				this.titleControl.openEditor(openedEditor, internalOptions);
+			}
+			showEditorResult = Promise.resolve(undefined);
+		} else {
+			showEditorResult = this.doShowEditor(openedEditor, { active: !!openEditorOptions.active, isNew }, options, internalOptions);
+		}
 
 		// Finally make sure the group is active or restored as instructed
 		if (activateGroup) {
@@ -1351,11 +1383,33 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 		return showEditorResult;
 	}
 
+	private materializeDeferredActiveEditor(): void {
+		this._hasDeferredActiveRestore = false;
+		const active = this.model.activeEditor;
+		if (!active || active.isDisposed() || !this.model.contains(active) || this.editorPane.activeEditorPane) {
+			return;
+		}
+		void this.doShowEditor(
+			active,
+			{ active: true, isNew: false },
+			{
+				pinned: this.model.isPinned(active),
+				sticky: this.model.isSticky(active),
+				preserveFocus: this.groupsView.activeGroup !== this,
+			},
+			{
+				preserveWindowOrder: true,
+				skipTitleUpdate: true,
+			},
+		);
+	}
+
 	private doShowEditor(editor: EditorInput, context: { active: boolean; isNew: boolean }, options?: IEditorOptions, internalOptions?: IInternalEditorOpenOptions): Promise<IEditorPane | undefined> {
 
 		// Show in editor control if the active editor changed
 		let openEditorPromise: Promise<IEditorPane | undefined>;
 		if (context.active) {
+			this._hasDeferredActiveRestore = false;
 			openEditorPromise = (async () => {
 				const { pane, changed, cancelled, error } = await this.editorPane.openEditor(editor, options, internalOptions, { newInGroup: context.isNew });
 
@@ -1658,7 +1712,9 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 
 		// Closing the active editor of the group is a bit more work
 		if (this.model.isActive(editor)) {
-			this.doCloseActiveEditor(preserveFocus, internalOptions);
+			const wasDeferred = this._hasDeferredActiveRestore;
+			this._hasDeferredActiveRestore = false;
+			this.doCloseActiveEditor(preserveFocus, internalOptions, wasDeferred);
 		}
 
 		// Closing inactive editor is just a model update
@@ -1672,7 +1728,7 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 		}
 	}
 
-	private doCloseActiveEditor(preserveFocus = (this.groupsView.activeGroup !== this), internalOptions?: IInternalEditorCloseOptions): void {
+	private doCloseActiveEditor(preserveFocus = (this.groupsView.activeGroup !== this), internalOptions?: IInternalEditorCloseOptions, wasDeferred = false): void {
 		const editorToClose = this.activeEditor;
 		const restoreFocus = !preserveFocus && this.shouldRestoreFocus(this.element);
 
@@ -1704,6 +1760,12 @@ export class EditorGroupView extends Themable implements IEditorGroupView {
 		// Open next active if there are more to show
 		const nextActiveEditor = this.model.activeEditor;
 		if (nextActiveEditor) {
+			if (wasDeferred && this._pageHidden && !this.editorPane.activeEditorPane) {
+				// Keep the replacement active tab deferred while this group remains hidden.
+				this._hasDeferredActiveRestore = true;
+				this._onDidActiveEditorChange.fire({ editor: nextActiveEditor });
+				return;
+			}
 			let activation: EditorActivation | undefined = undefined;
 			if (preserveFocus && this.groupsView.activeGroup !== this) {
 				// If we are opening the next editor in an inactive group

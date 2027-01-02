@@ -42,6 +42,8 @@ interface NativeConversation {
 // Keep each conversation's native composer mounted while its tab is open,
 // and share a single live surface cleanly across multiple pages showing the same session.
 class NativeSessionSurface extends Disposable {
+	private static nextId = 0;
+	readonly key = `native-surface-${NativeSessionSurface.nextId++}`;
 	private static activeAntigravity: NativeSessionSurface | undefined;
 	readonly viewDisposables = this._register(new DisposableStore());
 	readonly visibility = this._register(new Emitter<boolean>());
@@ -176,6 +178,14 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 			this.conversation = { ...this.conversation, label: row.label };
 			this._onDidChangeLabel.fire();
 		}
+	}
+
+	hasLiveSurface(): boolean {
+		return Boolean(this.surface.overlay?.hasMountedWebview);
+	}
+
+	getSurfaceKey(): string {
+		return this.surface.key;
 	}
 
 	get hasLiveOverlay(): boolean {

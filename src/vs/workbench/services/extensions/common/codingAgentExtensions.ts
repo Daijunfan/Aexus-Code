@@ -44,6 +44,19 @@ export function isKnownCodingAgentId(id: ExtensionIdentifier | string): boolean 
 	return knownCodingAgentIds.has(id);
 }
 
+export function isOpenCodeCodingAgentId(id: ExtensionIdentifier | string): boolean {
+	return ExtensionIdentifier.equals(id, 'zgy.opencode-vscode-ui');
+}
+
+/**
+ * Skip only automatic startup dispatch for these daemon-backed extensions.
+ * Explicit ADE opens also use 'onStartupFinished' as their activation reason,
+ * so this policy must never be applied to activation by ID.
+ */
+export function shouldDeferStartupFinishedActivation(id: ExtensionIdentifier | string): boolean {
+	return isOpenCodeCodingAgentId(id) || ExtensionIdentifier.equals(id, 'kilocode.kilo-code');
+}
+
 /** Identifies Agent providers without treating every AI-related tool as a Coding Agent. */
 export function isCodingAgentExtension(extension: IExtensionDescription): boolean {
 	const sessions = (extension.contributes as IExtensionContributions & { readonly chatSessions?: readonly { readonly type: string }[] } | undefined)?.chatSessions;

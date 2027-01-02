@@ -29,6 +29,8 @@ import { ILogService } from '../../log/common/log.js';
 import { IAgentNetworkFilterService } from '../../networkFilter/common/networkFilterService.js';
 import { formatBrowserViewAccessibility } from './browserViewAccessibility.js';
 import { ISandboxNetworkRestrictions } from '../../sandbox/common/sandboxSettingsResolutionHelper.js';
+import type { WebviewEvictionSafety } from '../../webview/common/webviewManagerService.js';
+import { checkWebContentsEvictionSafety } from '../../webview/electron-main/webviewMainService.js';
 
 export const IBrowserViewMainService = createDecorator<IBrowserViewMainService>('browserViewMainService');
 
@@ -90,6 +92,15 @@ export class BrowserViewMainService extends Disposable implements IBrowserViewMa
 			BrowserSession.updateNetworkFiltering();
 			this._updateAgentAccess();
 		}));
+	}
+
+	async checkEvictionSafety(id: string): Promise<WebviewEvictionSafety> {
+		try {
+			const contents = this.tryGetBrowserView(id)?.webContents;
+			return contents ? checkWebContentsEvictionSafety(contents, contents.mainFrame) : 'unknown';
+		} catch {
+			return 'unknown';
+		}
 	}
 
 	async getOrCreateBrowserView(id: string, options: IBrowserViewCreateOptions): Promise<IBrowserViewInfo> {

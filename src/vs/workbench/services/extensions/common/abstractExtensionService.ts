@@ -47,7 +47,7 @@ import { IExtensionManifestPropertiesService } from './extensionManifestProperti
 import { ExtensionRunningLocation, LocalProcessRunningLocation, LocalWebWorkerRunningLocation, RemoteRunningLocation } from './extensionRunningLocation.js';
 import { ExtensionRunningLocationTracker, filterExtensionIdentifiers } from './extensionRunningLocationTracker.js';
 import { ActivationKind, ActivationTimes, ExtensionActivationReason, ExtensionHostScope, ExtensionHostStartup, ExtensionPointContribution, IExtensionHost, IExtensionInspectInfo, IExtensionService, IExtensionsStatus, IInternalExtensionService, IMessage, IResponsiveStateChangeEvent, IWillActivateEvent, WillStopExtensionHostsEvent, toExtension, toExtensionDescription } from './extensions.js';
-import { isWorkspaceIndependentExtension } from './codingAgentExtensions.js';
+import { isWorkspaceIndependentExtension, shouldDeferStartupFinishedActivation } from './codingAgentExtensions.js';
 import { ExtensionsProposedApi } from './extensionsProposedApi.js';
 import { ExtensionMessageCollector, ExtensionPoint, ExtensionsRegistry, IExtensionPoint, IExtensionPointUser } from './extensionsRegistry.js';
 import { LazyCreateExtensionHostManager } from './lazyCreateExtensionHostManager.js';
@@ -409,6 +409,9 @@ export abstract class AbstractExtensionService extends Disposable implements IEx
 		let hasWorkspaceContains = false;
 		const activationEvents = this._activationEventReader.readActivationEvents(extensionDescription);
 		for (const activationEvent of activationEvents) {
+			if (activationEvent === 'onStartupFinished' && shouldDeferStartupFinishedActivation(extensionDescription.identifier)) {
+				continue; // Other events may already have been requested.
+			}
 			if (this._allRequestedActivateEvents.has(activationEvent)) {
 				// This activation event was fired before the extension was added
 				shouldActivateReason = activationEvent;

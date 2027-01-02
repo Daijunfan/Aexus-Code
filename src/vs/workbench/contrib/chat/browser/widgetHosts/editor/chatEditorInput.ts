@@ -6,7 +6,8 @@
 import { CancellationToken } from '../../../../../../base/common/cancellation.js';
 import { CancellationError, isCancellationError } from '../../../../../../base/common/errors.js';
 import { Codicon } from '../../../../../../base/common/codicons.js';
-import { Disposable, MutableDisposable } from '../../../../../../base/common/lifecycle.js';
+import { Emitter } from '../../../../../../base/common/event.js';
+import { Disposable, IDisposable, MutableDisposable, toDisposable } from '../../../../../../base/common/lifecycle.js';
 import { revive } from '../../../../../../base/common/marshalling.js';
 import { Schemas } from '../../../../../../base/common/network.js';
 import { isEqual } from '../../../../../../base/common/resources.js';
@@ -61,7 +62,11 @@ export class ChatEditorInput extends EditorInput implements IEditorCloseHandler 
 	private cachedIcon: ThemeIcon | URI | undefined;
 
 	private readonly modelRef = this._register(new MutableDisposable<IChatModelReference>());
+	private readonly _editorModel = this._register(new MutableDisposable<ChatEditorModel>());
 	private readonly _modelChangeListener = this._register(new MutableDisposable());
+	private readonly _onWillReleaseModel = this._register(new Emitter<void>());
+	readonly onWillReleaseModel = this._onWillReleaseModel.event;
+	private readonly _unsentInputCheckers = new Set<() => boolean>();
 
 	private get model(): IChatModel | undefined {
 		return this.modelRef.value?.object;
@@ -70,6 +75,59 @@ export class ChatEditorInput extends EditorInput implements IEditorCloseHandler 
 	/** Whether this input holds the chat model it resolved, e.g. because it was shown before. */
 	get hasResolvedModel(): boolean {
 		return !!this.model;
+	}
+
+	/** Non-hydrating check for whether this input currently holds a live model reference. */
+	hasLiveModel(): boolean {
+		return Boolean(this.modelRef.value);
+	}
+
+	registerUnsentInputChecker(checker: () => boolean): IDisposable {
+		this._unsentInputCheckers.add(checker);
+		return toDisposable(() => this._unsentInputCheckers.delete(checker));
+	}
+
+	/**
+	 * Returns true only when this input's model is safe to release under hibernation
+	 * (idle, no active/pending turn, no edit confirmation, not dirty, not untitled, and no unsent draft).
+	 */
+	canReleaseIdleModel(): boolean {
+		const model = this.model;
+		if (!model) {
+			return false;
+		}
+		if (model.requestInProgress.get() || model.getPendingRequests().length > 0) {
+			return false;
+		}
+		if (this.showConfirm() || this.isDirty()) {
+			return false;
+		}
+		if (this._sessionResource && isUntitledChatSession(this._sessionResource)) {
+			return false;
+		}
+		const inputState = model.inputModel.state.get();
+		if (Boolean(inputState?.inputText?.trim()) || (inputState?.attachments.length ?? 0) > 0) {
+			return false;
+		}
+		for (const checker of this._unsentInputCheckers) {
+			try {
+				if (checker()) {
+					return false;
+				}
+			} catch {
+				// Fail closed if checking composer draft throws.
+				return false;
+			}
+		}
+		return true;
+	}
+
+	releaseIdleModel(): boolean {
+		if (!this.canReleaseIdleModel()) {
+			return false;
+		}
+		this.releaseModel();
+		return true;
 	}
 
 	static getNewEditorUri(): URI {
@@ -447,7 +505,9 @@ export class ChatEditorInput extends EditorInput implements IEditorCloseHandler 
 
 		this._onDidChangeLabel.fire();
 
-		return this._register(new ChatEditorModel(this.model));
+		const editorModel = new ChatEditorModel(this.model);
+		this._editorModel.value = editorModel;
+		return editorModel;
 	}
 
 	private shouldReplaceEmptyLocalSession(sessionResource: URI): boolean {
@@ -476,9 +536,13 @@ export class ChatEditorInput extends EditorInput implements IEditorCloseHandler 
 		this._onDidChangeLabel.fire();
 	}
 
-	/** Release the old provider's model before resolving its replacement. */
+	/** Release the old provider's model before resolving its replacement or hibernating a hidden editor. */
 	releaseModel(): void {
+		if (this.modelRef.value) {
+			this._onWillReleaseModel.fire();
+		}
 		this._modelChangeListener.clear();
+		this._editorModel.clear();
 		this.modelRef.clear();
 	}
 

@@ -4,6 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import electron, { WebContents, WebFrameMain } from 'electron';
+import { raceTimeout } from '../../../base/common/async.js';
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Emitter } from '../../../base/common/event.js';
 import { Disposable } from '../../../base/common/lifecycle.js';
@@ -17,12 +18,37 @@ import { ILifecycleMainService } from '../../lifecycle/electron-main/lifecycleMa
 import { ILogService } from '../../log/common/log.js';
 import { ICodeWindow } from '../../window/electron-main/window.js';
 import { IWindowsMainService } from '../../windows/electron-main/windows.js';
-import { FindInFrameOptions, FoundInFrameResult, IWebviewManagerService, WebviewWebContentsId, WebviewWindowId } from '../common/webviewManagerService.js';
+import { FindInFrameOptions, FoundInFrameResult, IWebviewManagerService, WebviewEvictionSafety, WebviewWebContentsId, WebviewWindowId } from '../common/webviewManagerService.js';
 import { WebviewProtocolProvider } from './webviewProtocolProvider.js';
 
-const LOOPBACK_FRAME_URL_RE = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//;
+const LOOPBACK_FRAME_URL_RE = /^http:\/\/(?:127\.0\.0\.1|\[::1\]|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?\//i;
 const RECENT_INPUT_GUARD_MS = 15_000;
 const DRAFT_PROBE_TIMEOUT_MS = 600;
+
+function isAboutBlankUrl(url: string): boolean {
+	return !url || url === 'about:blank';
+}
+
+function isSrcdocUrl(url: string): boolean {
+	return url === 'about:srcdoc';
+}
+
+function isWebviewOrLoopbackUrl(url: string): boolean {
+	return matchesScheme(url, Schemas.vscodeWebview) || LOOPBACK_FRAME_URL_RE.test(url);
+}
+
+function isProbeableEvictionFrameUrl(url: string): boolean {
+	return isWebviewOrLoopbackUrl(url) || isSrcdocUrl(url);
+}
+
+function isWebviewShellUrl(url: string): boolean {
+	try {
+		const pathname = new URL(url).pathname;
+		return pathname === '/index.html' || pathname.endsWith('/index.html');
+	} catch {
+		return false;
+	}
+}
 
 /**
  * Pure read-only DOM probe executed inside Build webview frames
@@ -108,6 +134,109 @@ const UNSENT_DRAFT_PROBE_JS = `(() => {
 		return false;
 	}
 })()`;
+
+// Unlike the quit guard, eviction requires positive evidence from every frame.
+// Never filter by visibility, inertness or layout: the entire host may be hidden.
+const EVICTION_PROBE_JS = `(() => {
+	if (document.readyState !== 'complete' || !document.body || document.getElementById('pending-frame')) return 'unknown';
+	if (document.querySelector('[data-composing]:not([data-composing="false"]), [data-is-composing="true"], .ime-composing, [data-recording="true"], [data-uploading="true"]')) return 'busy';
+	if (document.querySelector('[data-attachment]:not([role="log"] *, [role="feed"] *), [data-pending-attachment], [data-pending-image]')) return 'busy';
+	for (const file of document.querySelectorAll('input[type="file"]')) {
+		if (file.files?.length) return 'busy';
+	}
+	const isComposerAttachmentImg = img => {
+		const src = (img.getAttribute('src') || '').trim();
+		if (/^(?:blob:|data:image\\/)/i.test(src)) {
+			const w = img.naturalWidth || img.width || 0;
+			const h = img.naturalHeight || img.height || 0;
+			if ((w === 0 && h === 0) || w >= 16 || h >= 16) return true;
+		}
+		let cur = img;
+		for (let d = 0; d < 4 && cur; d++, cur = cur.parentElement) {
+			const cls = typeof cur.className === 'string' ? cur.className : '';
+			const testId = cur.getAttribute?.('data-testid') || '';
+			const aria = cur.getAttribute?.('aria-label') || '';
+			if (/attach|preview|thumb|upload|staged|pending-image|image-chip|media-item/i.test(cls + ' ' + testId + ' ' + aria)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const attachments = '[data-attachment], [data-mention], [data-lexical-decorator], [data-testid*="attachment" i]:not(button), .attachment-chip, .image-preview, img[src^="blob:"], img[src^="data:image/"], audio[src]';
+	const composer = 'form, [data-composer], [data-testid*="composer" i], .composer';
+	for (const box of document.querySelectorAll(composer)) {
+		if (box.querySelector(attachments)) return 'busy';
+		for (const img of box.querySelectorAll('img')) {
+			if (isComposerAttachmentImg(img)) return 'busy';
+		}
+	}
+	for (const ed of document.querySelectorAll('textarea, input[type="text"], [contenteditable]:not([contenteditable="false"]), [role="textbox"]')) {
+		// IME pre-edit may not have committed any text yet.
+		if (ed.isComposing || (document.hasFocus() && ed.matches(':focus-within'))) return 'busy';
+		if ((ed.value ?? ed.textContent ?? '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').trim()) return 'busy';
+		if (ed.querySelector('img, video, ' + attachments)) return 'busy';
+		let box = ed.parentElement;
+		for (let depth = 0; depth < 5 && box && !box.matches('body, main, [role="log"], [role="feed"]'); depth++, box = box.parentElement) {
+			if (box.querySelector(attachments)) return 'busy';
+			for (const img of box.querySelectorAll('img')) {
+				if (isComposerAttachmentImg(img)) return 'busy';
+			}
+			if (box.matches(composer)) break;
+		}
+	}
+	return 'safe';
+})()`;
+
+export async function checkWebContentsEvictionSafety(contents: WebContents, target: WebFrameMain): Promise<WebviewEvictionSafety> {
+	try {
+		const unavailable = () => contents.isDestroyed() || contents.isLoading() || target.isDestroyed() || target.detached;
+		if (unavailable()) { return 'unknown'; }
+		const subtree = target.framesInSubtree;
+		if (!subtree?.length || subtree.some(frame => frame.isDestroyed() || frame.detached)) { return 'unknown'; }
+		const urls = subtree.map(frame => frame.url);
+		// Fail closed if any non-`about:blank` frame in the subtree falls outside our probeable origins.
+		// `about:srcdoc` children ARE included in `frames` and probed with EVICTION_PROBE_JS.
+		if (subtree.some(frame => !isAboutBlankUrl(frame.url) && !isProbeableEvictionFrameUrl(frame.url))) {
+			return 'unknown';
+		}
+		const frames = subtree.filter(frame => isProbeableEvictionFrameUrl(frame.url));
+		if (!frames.length || !frames.some(frame => isWebviewOrLoopbackUrl(frame.url))) {
+			return 'unknown';
+		}
+		// Any webview shell (`.../index.html`, local or remote) writes into its own child frame;
+		// require at least one actually-probed non-`about:blank` child frame before declaring ready.
+		const probedSet = new Set(frames);
+		for (const frame of frames) {
+			if (isWebviewShellUrl(frame.url)) {
+				const children = Array.isArray(frame.frames)
+					? frame.frames
+					: (Array.isArray(frame.framesInSubtree) ? frame.framesInSubtree.filter(child => child !== frame) : []);
+				const hasMountedProbedChild = children.some(child => !isAboutBlankUrl(child.url) && probedSet.has(child));
+				if (!hasMountedProbedChild) {
+					return 'unknown';
+				}
+			}
+		}
+
+		let navigating = false;
+		const onNavigation = () => { navigating = true; };
+		contents.on('did-start-navigation', onNavigation);
+		try {
+			const results = await raceTimeout(Promise.all(frames.map(async frame => frame.executeJavaScript(EVICTION_PROBE_JS, false))), 250);
+			if (!results || navigating || unavailable()) { return 'unknown'; }
+			const current = target.framesInSubtree;
+			if (current?.length !== subtree.length || current.some((frame, i) => frame !== subtree[i] || frame.isDestroyed() || frame.detached || frame.url !== urls[i])) {
+				return 'unknown';
+			}
+			if (results.includes('busy')) { return 'busy'; }
+			return results.every(result => result === 'safe') ? 'safe' : 'unknown';
+		} finally {
+			contents.removeListener('did-start-navigation', onNavigation);
+		}
+	} catch {
+		return 'unknown';
+	}
+}
 
 type WebContentsWithFocusedFrame = WebContents & { readonly focusedFrame?: WebFrameMain | null };
 
@@ -371,6 +500,17 @@ export class WebviewMainService extends Disposable implements IWebviewManagerSer
 			this.logService.trace('[WebviewMainService] Skipping find request for a missing frame', id, frameName);
 		}
 		return frame;
+	}
+
+	public async checkFrameEvictionSafety(windowId: number, frameName: string): Promise<WebviewEvictionSafety> {
+		try {
+			const id = { windowId };
+			const frame = frameName && this.getFrameByName(id, frameName);
+			const contents = this.getWebContents(id);
+			return contents && frame ? checkWebContentsEvictionSafety(contents, frame) : 'unknown';
+		} catch {
+			return 'unknown';
+		}
 	}
 
 	public async hasUnsentDraft(id: WebviewWindowId): Promise<boolean> {

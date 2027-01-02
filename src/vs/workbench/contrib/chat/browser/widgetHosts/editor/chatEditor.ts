@@ -95,8 +95,16 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 
 	private _chatWithUnregisteredProvider: URI | undefined;
 	private readonly _providerReload = this._register(new MutableDisposable<DisposableStore>());
+	private readonly _releasedReload = this._register(new MutableDisposable<DisposableStore>());
+	private readonly _inputReleaseListeners = this._register(new MutableDisposable<DisposableStore>());
 	private readonly _openDiagnostics = this._register(new MutableDisposable<IChatOpen>());
 	private _providerReloadState: {
+		readonly input: ChatEditorInput;
+		readonly viewState: IChatWidgetViewState;
+		readonly inputState: ReturnType<ChatWidget['getInputState']>;
+		readonly intendedModel: IChatModel['inputModel']['intendedModel'];
+	} | undefined;
+	private _releasedModelState: {
 		readonly input: ChatEditorInput;
 		readonly viewState: IChatWidgetViewState;
 		readonly inputState: ReturnType<ChatWidget['getInputState']>;
@@ -265,13 +273,94 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 		this.widget.setVisible(true);
 	}
 
+	private _onInputWillReleaseModel(input: ChatEditorInput): void {
+		if (this.input !== input || !this.widget || this._providerReload.value) {
+			return;
+		}
+		this._releasedModelState = {
+			input,
+			viewState: this.widget.getViewState(),
+			inputState: this.widget.getInputState(),
+			intendedModel: this.widget.viewModel?.model.inputModel.intendedModel,
+		};
+		this.widget.setModel(undefined);
+		if (this._editorContainer) {
+			delete this._editorContainer.dataset.boundChatResource;
+		}
+	}
+
+	private async _reloadReleasedModel(input: ChatEditorInput): Promise<void> {
+		if (this.input !== input || !this.widget || input.isDisposed()) {
+			return;
+		}
+		this._releasedReload.clear();
+		const cts = new CancellationTokenSource();
+		const store = new DisposableStore();
+		this._releasedReload.value = store;
+		store.add(toDisposable(() => cts.dispose(true)));
+		const savedState = this._releasedModelState?.input === input ? this._releasedModelState : undefined;
+		try {
+			this.showLoadingInChatWidget(nls.localize('chatEditor.loadingSession', "Loading..."));
+			store.add(toDisposable(() => this.hideLoadingInChatWidget()));
+			const resolved = await raceCancellationError(input.resolve(cts.token), cts.token);
+			if (!resolved || cts.token.isCancellationRequested || this.input !== input || !this.widget) {
+				return;
+			}
+			const resolvedType = getChatSessionType(resolved.model.sessionResource);
+			if (resolvedType !== localChatSessionType) {
+				await raceCancellationError(this.chatSessionsService.canResolveChatSession(resolvedType), cts.token);
+				if (cts.token.isCancellationRequested || this.input !== input || !this.widget) {
+					return;
+				}
+				const contribution = this.chatSessionsService.getChatSessionContribution(resolvedType);
+				if (contribution) {
+					this.widget.lockToCodingAgent(contribution.name, contribution.displayName, contribution.type, contribution.agentHostProviderId);
+				} else {
+					this.widget.unlockFromCodingAgent();
+				}
+			} else {
+				this.widget.unlockFromCodingAgent();
+			}
+			if (savedState?.intendedModel) {
+				resolved.model.inputModel.setIntendedModel(savedState.intendedModel);
+			}
+			if (savedState?.inputState) {
+				resolved.model.inputModel.setState({ ...savedState.inputState, permissionLevel: resolved.model.inputModel.state.get()?.permissionLevel });
+			}
+			this.updateModel(resolved.model);
+			const viewState = savedState?.viewState ?? this.loadEditorViewState(input, {});
+			if (viewState) {
+				this.widget.restoreViewState(viewState);
+			}
+			if (this._releasedModelState?.input === input) {
+				this._releasedModelState = undefined;
+			}
+		} catch (error) {
+			if (!isCancellationError(error)) {
+				throw error;
+			}
+		} finally {
+			if (this._releasedReload.value === store) {
+				this._releasedReload.clear();
+			}
+		}
+	}
+
 	protected override setEditorVisible(visible: boolean): void {
 		super.setEditorVisible(visible);
 
 		this.widget?.setVisible(visible);
 
-		if (visible && this.widget) {
+		if (!visible) {
+			this._releasedReload.clear();
+			return;
+		}
+
+		if (this.widget) {
 			this.widget.layout(this.dimension.height, this.dimension.width);
+			if (this.input instanceof ChatEditorInput && !this.widget.viewModel && !this._providerReload.value && !this._releasedReload.value) {
+				void this._reloadReleasedModel(this.input).catch(onUnexpectedError);
+			}
 		}
 	}
 
@@ -284,6 +373,9 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 	override clearInput(): void {
 		this._providerReload.clear();
 		this._providerReloadState = undefined;
+		this._releasedReload.clear();
+		this._releasedModelState = undefined;
+		this._inputReleaseListeners.clear();
 		this.hideLoadingInChatWidget();
 		super.clearInput();
 		this.widget.setModel(undefined);
@@ -339,6 +431,10 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 	}
 
 	override async setInput(input: ChatEditorInput, options: IChatEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
+		this._releasedReload.clear();
+		if (this._releasedModelState?.input !== input) {
+			this._releasedModelState = undefined;
+		}
 		const alreadyShown = input.hasResolvedModel;
 		if (!alreadyShown && (!this.input || !input.matches(this.input))) {
 			// EditorPanes normally clears first. Direct rebinds need the same view-state save and draft flush.
@@ -375,6 +471,10 @@ export class ChatEditor extends AbstractEditorWithViewState<IChatEditorViewState
 			if (token.isCancellationRequested) {
 				return;
 			}
+			const releaseListeners = new DisposableStore();
+			releaseListeners.add(input.onWillReleaseModel(() => this._onInputWillReleaseModel(input)));
+			releaseListeners.add(input.registerUnsentInputChecker(() => Boolean(this.widget?.getInput().trim())));
+			this._inputReleaseListeners.value = releaseListeners;
 			open?.mark('selectionHandled');
 			if (!this.widget) {
 				throw new Error('ChatEditor lifecycle issue: no editor widget');

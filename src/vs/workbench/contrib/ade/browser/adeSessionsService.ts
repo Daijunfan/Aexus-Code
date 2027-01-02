@@ -3,10 +3,11 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { RunOnceScheduler } from '../../../../base/common/async.js';
+import { IntervalTimer, RunOnceScheduler } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../base/common/event.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
+import { LRUCache } from '../../../../base/common/map.js';
 import { Schemas } from '../../../../base/common/network.js';
 import { isEqual, joinPath } from '../../../../base/common/resources.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
@@ -507,6 +508,17 @@ function isSupportedContributionType(type: string): boolean {
 	return true;
 }
 
+export function schedulePassiveStreamingPrune(resources: Map<string, number>, ttl: number): IntervalTimer {
+	const timer = new IntervalTimer();
+	timer.cancelAndSet(() => {
+		const cutoff = Date.now() - ttl;
+		for (const [key, timestamp] of resources) {
+			if (timestamp <= cutoff) { resources.delete(key); }
+		}
+	}, 60_000);
+	return timer;
+}
+
 /** Adapts engine-owned sessions to the ADE catalog without owning transcripts or engine configuration. */
 export class AdeSessionsService implements IAdeSessionsService {
 	declare readonly _serviceBrand: undefined;
@@ -520,8 +532,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 	readonly onDidChangeSessionTitles = this.titlesChanged.event;
 	private readonly pendingTitles = new Map<string, { label: string }>();
 	private titleRevision = 0;
-	private readonly titles = new Map<string, string>();
-	private readonly titleIsCustom = new Set<string>();
+	private static readonly MAX_TITLES = 2_000;
+	private readonly titles = new LRUCache<string, string>(AdeSessionsService.MAX_TITLES);
+	private readonly titleIsCustom = new Map<string, string>();
 	private readonly sessionMetaCache = new Map<string, IAdeEngineSession>();
 	private readonly runningResources = new Set<string>();
 	private readonly passiveStreamingResources = new Map<string, number>();
@@ -537,6 +550,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 	private readonly missingInfoRetries = new WeakMap<ChatEditorInput, number>();
 	private readonly refreshTitleInFlight = new Map<string, Promise<string | undefined>>();
 	private _syncingTitles = false;
+	private readonly titleSync = this.disposables.add(new RunOnceScheduler(() => this.syncTitlesNow(), 50));
 	private readonly restoreRetryScheduler = this.disposables.add(new RunOnceScheduler(() => {
 		if (!this.disposed) {
 			this.syncTitles();
@@ -551,6 +565,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 
 	dispose(): void {
 		this.disposed = true;
+		this.titleSync.flush();
 		this.disposables.dispose();
 		this.activity.dispose();
 		this.enabledEnginesChanged.dispose();
@@ -570,6 +585,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		@IInstantiationService private readonly instantiation: IInstantiationService,
 		@IConfigurationService private readonly configuration: IConfigurationService,
 	) {
+		this.disposables.add(schedulePassiveStreamingPrune(this.passiveStreamingResources, AdeSessionsService.PASSIVE_STREAMING_STALE_MS));
 		if (this.configuration?.onDidChangeConfiguration) {
 			this.disposables.add(this.configuration.onDidChangeConfiguration(e => {
 				if (e.affectsConfiguration(ADE_ENABLED_ENGINES_CONFIG_KEY)) {
@@ -617,7 +633,24 @@ export class AdeSessionsService implements IAdeSessionsService {
 
 	getSessionTitle(resource: URI): string | undefined {
 		const key = resource.toString();
-		return this.pendingTitles.get(key)?.label ?? this.titles.get(key);
+		return this.pendingTitles.get(key)?.label ?? this.titleIsCustom.get(key) ?? this.titles.get(key);
+	}
+
+	private cacheTitle(key: string, title: string, custom: boolean): void {
+		if (custom) {
+			this.titles.delete(key);
+			this.titleIsCustom.set(key, title);
+			this.titles.limit = Math.max(0, AdeSessionsService.MAX_TITLES - this.titleIsCustom.size);
+		} else {
+			this.titles.set(key, title);
+		}
+	}
+
+	private deleteTitle(key: string): void {
+		this.titles.delete(key);
+		this.titleIsCustom.delete(key);
+		this.titles.limit = Math.max(0, AdeSessionsService.MAX_TITLES - this.titleIsCustom.size);
+		this.pendingTitles.delete(key);
 	}
 
 	isCustomSessionTitle(resource: URI): boolean {
@@ -666,7 +699,9 @@ export class AdeSessionsService implements IAdeSessionsService {
 			projectUri: URI.revive(session.projectUri),
 			label: sanitizeSessionTitle(session.label),
 			...(session.nativeId ? { nativeId: session.nativeId } : {}),
-			...(session.provisional ? { provisional: true } : {}),
+			...(session.provisional !== undefined ? { provisional: session.provisional } : {}),
+			...(session.unmaterialized !== undefined ? { unmaterialized: session.unmaterialized } : {}),
+			...(session.codexHostQuery !== undefined ? { codexHostQuery: session.codexHostQuery } : {}),
 			...(session.customLabel ? { customLabel: true } : {}),
 			...(session.updated ? { updated: session.updated } : {}),
 		};
@@ -684,7 +719,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if (!trimmed) { return; }
 		const key = resource.toString();
 		if (this.pendingTitles.has(key)) { return; }
-		const prev = this.titles.get(key);
+		const prev = this.getSessionTitle(resource);
 		if (!custom && this.titleIsCustom.has(key) && prev) { return; }
 		if (!custom && isGenericSessionTitle(trimmed) && prev && !isGenericSessionTitle(prev)) { return; }
 		if (prev === trimmed && (!custom || this.titleIsCustom.has(key))) {
@@ -692,10 +727,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			return;
 		}
 		this.titleRevision++;
-		this.titles.set(key, trimmed);
-		if (custom) {
-			this.titleIsCustom.add(key);
-		}
+		this.cacheTitle(key, trimmed, custom);
 		this.syncTitles();
 		this.titlesChanged.fire([resource]);
 		this.titleChanged.fire(resource);
@@ -725,7 +757,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 				this.cacheSessionMeta(info);
 				const trimmed = sanitizeSessionTitle(info.label);
 				if (trimmed) {
-					const prev = this.titles.get(key);
+					const prev = this.getSessionTitle(resource);
 					if (info.customLabel || !isGenericSessionTitle(trimmed) || !prev) {
 						this.applyExternalTitleUpdate(resource, trimmed, Boolean(info.customLabel));
 					}
@@ -753,12 +785,11 @@ export class AdeSessionsService implements IAdeSessionsService {
 			const key = resource.toString();
 			if (this.pendingTitles.has(key)) { continue; }
 			// A scan started before a newer rename/external update must not overwrite it.
-			if (revision !== this.titleRevision && this.titles.has(key)) { continue; }
-			const prev = this.titles.get(key);
+			if (revision !== this.titleRevision && (this.titles.has(key) || this.titleIsCustom.has(key))) { continue; }
+			const prev = this.getSessionTitle(resource);
 			if (session.customLabel) {
-				this.titleIsCustom.add(key);
+				this.cacheTitle(key, trimmed, true);
 				if (prev !== trimmed) {
-					this.titles.set(key, trimmed);
 					changed.push(resource);
 				}
 			} else if (!this.titleIsCustom.has(key)) {
@@ -766,7 +797,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 				const isGeneric = isGenericSessionTitle(trimmed);
 				const prevIsGeneric = isGenericSessionTitle(prev);
 				if ((!prev || (!isGeneric && prev !== trimmed) || (prevIsGeneric && !isGeneric))) {
-					this.titles.set(key, trimmed);
+					this.cacheTitle(key, trimmed, false);
 					if (prev !== trimmed) {
 						changed.push(resource);
 					}
@@ -846,15 +877,18 @@ export class AdeSessionsService implements IAdeSessionsService {
 	}
 
 	syncTitles(): void {
-		if (this._syncingTitles) {
-			return;
+		if (this.disposed || this._syncingTitles) { return; }
+		// Provider registration must still unblock startup restoration immediately.
+		const active = this.editors.activeEditor;
+		if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)) {
+			this.maybeRestoreNativeEditor(active, active.sessionResource);
 		}
+		this.titleSync.schedule();
+	}
+
+	private syncTitlesNow(): void {
 		this._syncingTitles = true;
 		try {
-			const active = this.editors.activeEditor;
-			if (active instanceof ChatEditorInput && active.sessionResource && isStandaloneAgentSessionResource(active.sessionResource)) {
-				this.maybeRestoreNativeEditor(active, active.sessionResource);
-			}
 			for (const editor of this.editors.editors) {
 				if (editor instanceof ChatEditorInput && editor.sessionResource) {
 					const title = this.getSessionTitle(editor.sessionResource);
@@ -1284,7 +1318,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		const key = session.resource.toString();
 		const pending = { label };
 		this.pendingTitles.set(key, pending);
-		this.syncTitles();
+		this.applyTitleOverrideForKey(key, label);
 		this.titlesChanged.fire([session.resource]);
 		this.titleChanged.fire(session.resource);
 		try {
@@ -1293,8 +1327,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 				throw new Error(localize('adeRenameFailed', "The engine did not rename this conversation."));
 			}
 			this.titleRevision++;
-			this.titles.set(key, label);
-			this.titleIsCustom.add(key);
+			this.cacheTitle(key, label, true);
 			if (this.pendingTitles.get(key) === pending) {
 				this.pendingTitles.delete(key);
 			}
@@ -1306,7 +1339,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		} catch (error) {
 			if (this.pendingTitles.get(key) === pending) {
 				this.pendingTitles.delete(key);
-				this.applyTitleOverrideForKey(key, this.titles.get(key));
+				this.applyTitleOverrideForKey(key, this.getSessionTitle(session.resource));
 				this.titlesChanged.fire([session.resource]);
 				this.titleChanged.fire(session.resource);
 			}
@@ -1322,9 +1355,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 		new AdeSessionSelection(storage).remove(session.resource);
 		AdeSessionTree.purgeDeleted(session.resource.toString(), storage);
 		const deletedKey = session.resource.toString();
-		this.titles.delete(deletedKey);
-		this.titleIsCustom.delete(deletedKey);
-		this.pendingTitles.delete(deletedKey);
+		this.deleteTitle(deletedKey);
 		this.sessionMetaCache.delete(deletedKey);
 		this.runningResources.delete(deletedKey);
 		this.passiveStreamingResources.delete(deletedKey);
@@ -1358,9 +1389,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 					const uri = URI.parse(uriStr);
 					selection.remove(uri);
 					AdeSessionTree.purgeDeleted(uriStr, storage);
-					this.titles.delete(uriStr);
-					this.titleIsCustom.delete(uriStr);
-					this.pendingTitles.delete(uriStr);
+					this.deleteTitle(uriStr);
 					this.deleted.fire(uri);
 				} catch {
 					// Ignore malformed URI

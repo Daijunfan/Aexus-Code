@@ -41,12 +41,19 @@ import '../../browser/adeControl.js';
 import { AdePageTab, AdePageTabSerializer } from '../../browser/adePageTab.js';
 import { ADE_MAIN_PAGES_BACKUP_KEY, AdePages } from '../../browser/adePages.js';
 import { AdeExtensionWebviewEditorInput } from '../../browser/adeSessionEditor.js';
+import { IWebviewManagerService, WebviewEvictionSafety } from '../../../../../platform/webview/common/webviewManagerService.js';
+import { TestConfigurationService } from '../../../../../platform/configuration/test/common/testConfigurationService.js';
+import { IBrowserViewWorkbenchService } from '../../../browserView/common/browserView.js';
 import {
 	ACTIVE_PAGE_IDLE_EVICT_MS,
+	ADE_MEMORY_WORKING_SET_BUDGET_CONFIG_KEY,
 	AdeSessionHibernationService,
 	DEFAULT_MAX_RESIDENT_WEBVIEWS,
+	getHibernationStatusSnapshot,
 	HIDDEN_PAGE_IDLE_EVICT_MS,
 	MRU_GRACE_PERIOD_MS,
+	registerRemoteEvictionSafetyChecker,
+	registerWebviewEvictionSafetyChecker,
 } from '../../browser/adeSessionHibernation.js';
 import { IExtensionService } from '../../../../services/extensions/common/extensions.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
@@ -669,6 +676,7 @@ suite('AdePages', () => {
 		assert.strictEqual(HIDDEN_PAGE_IDLE_EVICT_MS, 10 * 60_000);
 
 		const store = suiteStore.add(new DisposableStore());
+		store.add(registerWebviewEvictionSafetyChecker(async () => 'safe'));
 		const inst = workbenchInstantiationService(undefined, store);
 		inst.stub(ICommandService, { executeCommand: async () => undefined });
 		inst.stub(IAdeSessionsService, {
@@ -699,7 +707,7 @@ suite('AdePages', () => {
 				preferredName: sessionId ?? 'Codex',
 				webviewTitle: sessionId ?? 'Codex',
 				iconPath: undefined,
-			}, new class extends mock<IOverlayWebview>() { override dispose() { } }, {}));
+			}, new class extends mock<IOverlayWebview>() { override readonly hasMountedWebview = true; override readonly frameName = `frame-${sessionId ?? path}`; override dispose() { } }, {}));
 			if (sessionId) {
 				input.agentSessionResource = URI.parse(`aexus-codex:/${sessionId}`);
 			}
@@ -725,7 +733,7 @@ suite('AdePages', () => {
 			})),
 		];
 		for (const ag of agTabs) {
-			ag.surface.overlay = new class extends mock<IOverlayWebview>() { override dispose() { } };
+			ag.surface.overlay = new class extends mock<IOverlayWebview>() { override readonly hasMountedWebview = true; override readonly frameName = `frame-${ag.conversation.nativeId}`; override dispose() { } };
 		}
 		const activeTab = store.add(new SessionInput('ActiveTab'));
 
@@ -1266,5 +1274,615 @@ suite('AdePages', () => {
 
 		await verifyBackupRestoreAndReopen(rawBackup, liveDraftId, 'withDerivedNativeId');
 		await verifyBackupRestoreAndReopen(backupWithoutDraftNativeId, undefined, 'withoutNativeId');
+	});
+
+	test('AdeSessionHibernationService enforces real live accounting, leave-timestamp MRU, W_bg budget, 3-state fail-closed draft probes, hidden-Page ChatEditorInput release, and TOCTOU commit guard', async () => {
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		const config = new TestConfigurationService({
+			[ADE_MEMORY_WORKING_SET_BUDGET_CONFIG_KEY]: 3.0,
+		});
+		inst.stub(IConfigurationService, config);
+		inst.stub(ICommandService, { executeCommand: async () => undefined });
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			isSessionRunning: () => false,
+			getSessionMeta: (res: URI) => ({ resource: res, engineId: res.scheme, projectUri, label: res.path.slice(1) }),
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, { getSession: () => undefined });
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		inst.stub(IWebviewWorkbenchService, { shouldPersist: () => false });
+
+		const frameSafety = new Map<string, WebviewEvictionSafety | 'throw'>();
+		inst.stub(IWebviewManagerService, {
+			checkFrameEvictionSafety: async (_windowId: number, frameName: string): Promise<WebviewEvictionSafety> => {
+				const verdict = frameSafety.get(frameName) ?? 'safe';
+				if (verdict === 'throw') {
+					throw new Error('ipc-failed');
+				}
+				return verdict;
+			},
+		});
+		let remoteSafety: WebviewEvictionSafety = 'busy';
+		inst.stub(IBrowserViewWorkbenchService, {
+			checkEvictionSafety: async (): Promise<WebviewEvictionSafety> => remoteSafety,
+		} as unknown as IBrowserViewWorkbenchService);
+
+		store.add(registerTestEditor('adeHibernateBatch2ATest', [
+			new SyncDescriptor(CustomEditorInput),
+			new SyncDescriptor(AdePageTab),
+			new SyncDescriptor(AdeExtensionWebviewEditorInput),
+			new SyncDescriptor(SessionInput),
+			new SyncDescriptor(ChatEditorInput),
+		]));
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+
+		const visibleGroup = part.activeGroup;
+		const hiddenGroup = part.addGroup(visibleGroup, GroupDirection.RIGHT);
+		(hiddenGroup as unknown as { pageHidden: boolean }).pageHidden = true;
+
+		const makeWebviewTab = (opts: {
+			id: string;
+			mounted: boolean;
+			frameName?: string;
+			hostQuery?: string;
+			scheme?: string;
+			viewType?: string;
+			lastInteractionAt?: number;
+		}) => {
+			let lastInteraction = opts.lastInteractionAt;
+			const webview = new class extends mock<IOverlayWebview>() {
+				override readonly hasMountedWebview = opts.mounted;
+				override readonly frameName = opts.frameName;
+				override get lastInteractionAt() { return lastInteraction; }
+				override dispose() { }
+			};
+			const query = opts.hostQuery ? `?${opts.hostQuery}` : '';
+			const input = store.add(inst.createInstance(CustomEditorInput, {
+				resource: URI.parse(`openai-codex://route/local/${opts.id}${query}`),
+				viewType: opts.viewType ?? CODEX_EDITOR_VIEW_TYPE,
+				preferredName: opts.id,
+				webviewTitle: opts.id,
+				iconPath: undefined,
+			}, webview, {}));
+			input.agentSessionResource = URI.parse(`${opts.scheme ?? 'aexus-codex'}:/${opts.id}`);
+			return { input, setLastInteraction: (ts: number) => { lastInteraction = ts; } };
+		};
+
+		// 1. Real live accounting: unmounted webview is NOT counted; 2 shared Antigravity tabs count as 1 surface.
+		const unmountedTab = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000001', mounted: false, frameName: 'frame-unmounted' }).input;
+		const busyTab = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000002', mounted: true, frameName: 'frame-busy' }).input;
+		const unknownTab = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000003', mounted: true, frameName: 'frame-unknown' }).input;
+		const throwTab = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000004', mounted: true, frameName: 'frame-throw' }).input;
+		const scopedSafeTab = makeWebviewTab({
+			id: '01a20000-0000-7000-8000-000000000005',
+			mounted: true,
+			frameName: 'frame-safe-scoped',
+			hostQuery: 'hostId=host-b&threadAccess=ro',
+		}).input;
+		const kiloTab = makeWebviewTab({
+			id: '01a20000-0000-7000-8000-000000000006',
+			mounted: true,
+			frameName: 'frame-kilo',
+			scheme: 'aexus-kilo',
+			viewType: 'mainThreadWebview-kilo-code.new.TabPanel',
+		}).input;
+		const recentInteractionTab = makeWebviewTab({
+			id: '01a20000-0000-7000-8000-000000000007',
+			mounted: true,
+			frameName: 'frame-recent',
+			lastInteractionAt: Date.now(),
+		}).input;
+
+		frameSafety.set('frame-busy', 'busy');
+		frameSafety.set('frame-unknown', 'unknown');
+		frameSafety.set('frame-throw', 'throw');
+		frameSafety.set('frame-safe-scoped', 'safe');
+		frameSafety.set('frame-kilo', 'safe');
+		frameSafety.set('frame-recent', 'safe');
+
+		const sharedAg1 = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+			projectId: projectUri.toString(), session: 'aexus-antigravity:/shared-1', nativeId: 'shared-1', label: 'Shared AG 1',
+		}));
+		const sharedAg2 = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+			projectId: projectUri.toString(), session: 'aexus-antigravity:/shared-2', nativeId: 'shared-2', label: 'Shared AG 2',
+		}));
+		const sharedOverlay = new class extends mock<IOverlayWebview>() { override readonly hasMountedWebview = true; override readonly frameName = 'frame-ag'; override dispose() { } };
+		sharedAg1.surface.overlay = sharedOverlay;
+		sharedAg2.surface.overlay = sharedOverlay;
+		// Force identical surface key to verify dedup when multiple tabs share one NativeSessionSurface.
+		(sharedAg2 as unknown as { getSurfaceKey: () => string }).getSurfaceKey = () => sharedAg1.getSurfaceKey();
+		frameSafety.set('frame-ag', 'busy');
+
+		// Mock RemoteAgentInput with hasLiveView + getConnectedModel() + hibernate()
+		let remoteHibernated = false;
+		const remoteTab = store.add(new SessionInput('RemoteHost', URI.parse('aexus-remote:/r1')));
+		Object.assign(remoteTab, {
+			hasLiveView: true,
+			getConnectedModel: () => ({ id: 'bv-remote-1' }),
+			hibernate: () => { remoteHibernated = true; (remoteTab as unknown as { hasLiveView: boolean }).hasLiveView = false; return true; },
+		});
+
+		// Hidden-page ACTIVE ChatEditorInput (should be releasable via releaseIdleModel!)
+		let chatModelReleased = false;
+		const hiddenChatUri = URI.parse('aexus-chat:/hidden-chat-1');
+		const hiddenChat = Object.create(ChatEditorInput.prototype) as ChatEditorInput;
+		Object.defineProperties(hiddenChat, {
+			resource: { value: hiddenChatUri, configurable: true },
+			sessionResource: { value: hiddenChatUri, configurable: true },
+			typeId: { value: ChatEditorInput.TypeID, configurable: true },
+			capabilities: { value: 0, configurable: true },
+			hasLiveModel: { value: () => !chatModelReleased, configurable: true },
+			canReleaseIdleModel: { value: () => !chatModelReleased, configurable: true },
+			releaseIdleModel: { value: () => { chatModelReleased = true; return true; }, configurable: true },
+			showConfirm: { value: () => false, configurable: true },
+			isDirty: { value: () => false, configurable: true },
+			isDisposed: { value: () => false, configurable: true },
+			getName: { value: () => 'Hidden Chat', configurable: true },
+			getTitle: { value: () => 'Hidden Chat', configurable: true },
+			getDescription: { value: () => undefined, configurable: true },
+			getIcon: { value: () => undefined, configurable: true },
+			resolve: { value: async () => null, configurable: true },
+			matches: { value: (o: unknown) => o === hiddenChat, configurable: true },
+			onWillDispose: { value: Event.None, configurable: true },
+			onDidChangeDirty: { value: Event.None, configurable: true },
+			onDidChangeLabel: { value: Event.None, configurable: true },
+			onDidChangeCapabilities: { value: Event.None, configurable: true },
+			dispose: { value: () => { }, configurable: true },
+		});
+
+		const visibleTabA = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000008', mounted: true, frameName: 'frame-vis-a' }).input;
+		const visibleTabB = makeWebviewTab({ id: '01a20000-0000-7000-8000-000000000009', mounted: true, frameName: 'frame-vis-b' }).input;
+		frameSafety.set('frame-vis-a', 'safe');
+		frameSafety.set('frame-vis-b', 'safe');
+
+		await visibleGroup.openEditor(visibleTabA, { pinned: true });
+		for (const ed of [unmountedTab, busyTab, unknownTab, throwTab, scopedSafeTab, kiloTab, recentInteractionTab, sharedAg1, sharedAg2, remoteTab]) {
+			await hiddenGroup.openEditor(ed, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		}
+		await hiddenGroup.openEditor(hiddenChat, { pinned: true, inactive: false, preserveFocus: true, activation: EditorActivation.PRESERVE });
+
+		const snapshot = getHibernationStatusSnapshot(part, config, 0);
+		assert.strictEqual(snapshot.mountedWebviews, 7, 'unmounted webview must NOT be counted as mounted');
+		assert.strictEqual(snapshot.liveExtensionSurfaces, 1, 'two tabs sharing one surface key must count as 1 extension surface');
+		assert.strictEqual(snapshot.liveRemoteViews, 1);
+		assert.strictEqual(snapshot.liveChatModels, 1);
+		assert.strictEqual(snapshot.workingSetBudget, 3.0);
+		// Background weight: 6 mounted hidden webviews (6.0) + 1 deduped AG surface (1.0) + 1 remote (3.0) + 1 chat (0.5) = 10.5 (visibleTabA is active on current page = 0)
+		assert.strictEqual(snapshot.totalBackgroundWeight, 10.5);
+
+		const hibernation = store.add(inst.createInstance(AdeSessionHibernationService));
+		const timestamps = (hibernation as unknown as { lastVisibleAt: WeakMap<EditorInput, number> }).lastVisibleAt;
+		const now = Date.now();
+
+		// 2. Leave-timestamp MRU: backdate visibleTabA by 30m while STILL visible, then switch to visibleTabB.
+		//    Switching away must stamp visibleTabA with `now` (lastLeftVisibleAt), protecting it from immediate eviction!
+		timestamps.set(visibleTabA, now - 30 * 60_000);
+		await visibleGroup.openEditor(visibleTabB, { pinned: true });
+		assert.ok((timestamps.get(visibleTabA) ?? 0) >= now - 1000, 'leaving visibility must record fresh lastLeftVisibleAt');
+
+		// Age all hidden tabs to 15m idle so W_bg=3.0 triggers eviction candidates.
+		for (const ed of [unmountedTab, busyTab, unknownTab, throwTab, scopedSafeTab, kiloTab, recentInteractionTab, sharedAg1, sharedAg2, remoteTab, hiddenChat]) {
+			timestamps.set(ed, now - 15 * 60_000);
+		}
+
+		const swept = await hibernation.runSweep(false);
+		// Expect: scopedSafeTab (Codex, safe, preserves hostId=host-b&threadAccess=ro) AND hiddenChat (hidden-page active ChatEditorInput!) evicted;
+		// busyTab / unknownTab / throwTab / remoteTab(busy) / kiloTab / recentInteractionTab / visibleTabA / unmountedTab ALL stay intact!
+		assert.strictEqual(swept, 2, 'only safe scoped Codex tab + hidden-page active ChatEditorInput should be evicted');
+		assert.strictEqual(scopedSafeTab.isDisposed(), true, 'safe Codex tab must be hibernated');
+		assert.strictEqual(chatModelReleased, true, 'hidden-page active ChatEditorInput must release its model via releaseIdleModel()');
+		assert.strictEqual(busyTab.isDisposed(), false, 'frame safety=busy must block eviction');
+		assert.strictEqual(unknownTab.isDisposed(), false, 'frame safety=unknown must fail closed and block eviction');
+		assert.strictEqual(throwTab.isDisposed(), false, 'IPC error must fail closed and block eviction');
+		assert.strictEqual(remoteHibernated, false, 'remote safety=busy must block eviction');
+		assert.strictEqual(kiloTab.isDisposed(), false, 'kilo tab must be protected from auto-eviction');
+		assert.strictEqual(recentInteractionTab.isDisposed(), false, 'recent webview interaction (<5s) must block eviction');
+		assert.strictEqual(visibleTabA.isDisposed(), false, 'recently left visible tab must be protected by lastLeftVisibleAt');
+		assert.strictEqual(unmountedTab.isDisposed(), false, 'unmounted tab must never be evicted');
+
+		// Verify metadata fidelity: swapped AdePageTab preserved codexHostQuery!
+		const swappedPlaceholder = hiddenGroup.editors.find(
+			(e): e is AdePageTab => e instanceof AdePageTab && e.session.resource.toString() === 'aexus-codex:/01a20000-0000-7000-8000-000000000005',
+		);
+		assert.ok(swappedPlaceholder, 'hibernated Codex tab must be replaced by AdePageTab');
+		store.add(swappedPlaceholder);
+		assert.strictEqual(swappedPlaceholder.session.codexHostQuery, 'hostId=host-b&threadAccess=ro', 'AdePageTab must preserve exact codexHostQuery');
+
+		// Now flip remote safety to 'safe' -> manual/auto sweep hibernates remoteTab cleanly.
+		remoteSafety = 'safe';
+		const sweptRemote = await hibernation.runSweep(false);
+		assert.strictEqual(sweptRemote, 1, 'remote tab must hibernate once checkEvictionSafety returns safe');
+		assert.strictEqual(remoteHibernated, true);
+
+		// 3. Atomic TOCTOU commit guard: if user interaction advances DURING openEditor(placeholder),
+		//    hibernation must close the temporary placeholder and keep the original live editor intact!
+		const toctou = makeWebviewTab({
+			id: '01a20000-0000-7000-8000-00000000000a',
+			mounted: true,
+			frameName: 'frame-toctou',
+			lastInteractionAt: now - 20 * 60_000,
+		});
+		frameSafety.set('frame-toctou', 'safe');
+		await hiddenGroup.openEditor(toctou.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		timestamps.set(toctou.input, now - 20 * 60_000);
+
+		const origOpenEditor = hiddenGroup.openEditor.bind(hiddenGroup);
+		let simulatedRace = false;
+		(hiddenGroup as unknown as { openEditor: typeof hiddenGroup.openEditor }).openEditor = async (editor, options) => {
+			const res = await origOpenEditor(editor, options);
+			if (!simulatedRace && editor instanceof AdePageTab && editor.session.resource.toString() === 'aexus-codex:/01a20000-0000-7000-8000-00000000000a') {
+				simulatedRace = true;
+				store.add(editor);
+				// Simulate user typing/interacting right after placeholder opened and BEFORE original closes!
+				toctou.setLastInteraction(Date.now() + 10);
+			}
+			return res;
+		};
+
+		const toctouSwept = await hibernation.runSweep(true);
+		assert.strictEqual(simulatedRace, true, 'TOCTOU race hook must have fired');
+		assert.strictEqual(toctou.input.isDisposed(), false, 'TOCTOU commit guard must keep original editor intact when interaction advances');
+		assert.strictEqual(hiddenGroup.editors.includes(toctou.input), true, 'original editor must remain in group');
+		assert.strictEqual(
+			hiddenGroup.editors.some(e => e instanceof AdePageTab && e.session.resource.toString() === 'aexus-codex:/01a20000-0000-7000-8000-00000000000a'),
+			false,
+			'temporary AdePageTab placeholder must be rolled back on TOCTOU abort',
+		);
+		assert.strictEqual(toctouSwept >= 0, true);
+		// 4. Shared extension surface cross-page classification: visit hidden sibling FIRST in groups order
+		//    (newer timestamp) and current-page sibling SECOND (older timestamp) -> shared surface must STILL
+		//    be classified as current-page (`!hiddenPage`) and protected as one of the 3 most recent current-page tabs!
+		const crossHiddenAg = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+			projectId: projectUri.toString(), session: 'aexus-antigravity:/cross-hidden', nativeId: 'cross-hidden', label: 'Cross Hidden AG',
+		}));
+		const crossVisibleAg = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+			projectId: projectUri.toString(), session: 'aexus-antigravity:/cross-visible', nativeId: 'cross-visible', label: 'Cross Visible AG',
+		}));
+		const crossOverlay = new class extends mock<IOverlayWebview>() { override readonly hasMountedWebview = true; override readonly frameName = 'frame-cross-ag'; override dispose() { } };
+		crossHiddenAg.surface.overlay = crossOverlay;
+		crossVisibleAg.surface.overlay = crossOverlay;
+		(crossVisibleAg as unknown as { getSurfaceKey: () => string }).getSurfaceKey = () => crossHiddenAg.getSurfaceKey();
+		frameSafety.set('frame-cross-ag', 'safe');
+		// Flip pageHidden so groups[0] (visibleGroup) is hidden and visited BEFORE groups[1] (hiddenGroup, now current page).
+		(visibleGroup as unknown as { pageHidden: boolean }).pageHidden = true;
+		(hiddenGroup as unknown as { pageHidden: boolean }).pageHidden = false;
+		await visibleGroup.openEditor(crossHiddenAg, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await hiddenGroup.openEditor(crossVisibleAg, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		// Hidden sibling (visited first) is newer (6m idle) than current-page sibling (visited second, 12m idle).
+		timestamps.set(crossHiddenAg, now - 6 * 60_000);
+		timestamps.set(crossVisibleAg, now - 12 * 60_000);
+		// Re-run auto sweep under tight budget W_bg=3.0: cross surface is on current page (top-3 recent) so it MUST stay live!
+		await hibernation.runSweep(false);
+		assert.strictEqual(crossHiddenAg.hasLiveSurface(), true, 'shared surface with a current-page sibling must stay protected as current-page top-3');
+		assert.strictEqual(crossVisibleAg.hasLiveSurface(), true);
+
+		for (const g of [visibleGroup, hiddenGroup]) {
+			for (const ed of g.editors) {
+				if (ed instanceof AdePageTab) {
+					store.add(ed);
+				}
+			}
+		}
+	});
+
+	test('AdeSessionHibernationService #733 invariants: fail-closed without checker, interaction/rebind TOCTOU, post-probe running abort, probe-reject fallback, cross-group move, and no 3m backfill', async () => {
+		const store = suiteStore.add(new DisposableStore());
+		const inst = workbenchInstantiationService(undefined, store);
+		const config = new TestConfigurationService({
+			[ADE_MEMORY_WORKING_SET_BUDGET_CONFIG_KEY]: 1.0,
+		});
+		inst.stub(IConfigurationService, config);
+
+		const backendHibernated: string[] = [];
+		let onInfoCall: ((res: URI) => void) | undefined;
+		inst.stub(ICommandService, {
+			executeCommand: async (cmd: string, arg?: { resource?: string } | URI) => {
+				if (cmd === '_aexus.hibernateSession' && arg && typeof arg === 'object' && !URI.isUri(arg) && arg.resource) {
+					backendHibernated.push(arg.resource);
+					return undefined;
+				}
+				if (cmd === 'aexus.agentEngines.info' && URI.isUri(arg)) {
+					onInfoCall?.(arg);
+					return { resource: arg, engineId: 'aexus-codex', projectUri, label: arg.path.slice(1) };
+				}
+				return undefined;
+			},
+		} as unknown as ICommandService);
+		const runningResources = new Set<string>();
+		let omitCachedMeta = false;
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			isSessionRunning: (res: URI) => runningResources.has(res.toString()),
+			getSessionMeta: (res: URI) => omitCachedMeta ? undefined : ({ resource: res, engineId: res.scheme, projectUri, label: res.path.slice(1) }),
+		});
+		inst.stub(IViewsService, {});
+		inst.stub(IChatService, { getSession: () => undefined });
+		inst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		inst.stub(ICustomEditorService, { getCustomEditorCapabilities: () => undefined });
+		inst.stub(IWebviewWorkbenchService, { shouldPersist: () => false });
+		store.add(registerTestEditor('adeHibernate733Test', [
+			new SyncDescriptor(CustomEditorInput),
+			new SyncDescriptor(AdePageTab),
+			new SyncDescriptor(AdeExtensionWebviewEditorInput),
+			new SyncDescriptor(SessionInput),
+		]));
+
+		const part = await createEditorPart(inst, store);
+		inst.stub(IEditorGroupsService, part);
+		const visGroup = part.activeGroup;
+		const hidGroup = part.addGroup(visGroup, GroupDirection.RIGHT);
+		(hidGroup as unknown as { pageHidden: boolean }).pageHidden = true;
+
+		const makeTab = (id: string, frameName: string) => {
+			let lastInteraction: number | undefined;
+			const webview = new class extends mock<IOverlayWebview>() {
+				override readonly hasMountedWebview = true;
+				override readonly frameName = frameName;
+				override get lastInteractionAt() { return lastInteraction; }
+				override dispose() { }
+			};
+			const input = store.add(inst.createInstance(CustomEditorInput, {
+				resource: URI.parse(`openai-codex://route/local/${id}`),
+				viewType: CODEX_EDITOR_VIEW_TYPE,
+				preferredName: id,
+				webviewTitle: id,
+				iconPath: undefined,
+			}, webview, {}));
+			input.agentSessionResource = URI.parse(`aexus-codex:/${id}`);
+			return { input, setLastInteraction: (ts: number) => { lastInteraction = ts; } };
+		};
+
+		// 1. Fail-closed when NO safety checker/service is registered (both webview and remote must NOT evict!).
+		const noCheckerTab = makeTab('01a73300-0000-7000-8000-000000000001', 'f-no-checker');
+		let remoteNoCheckerHibernated = false;
+		const noCheckerRemote = store.add(new SessionInput('NoCheckerRemote', URI.parse('aexus-remote:/nc1')));
+		Object.assign(noCheckerRemote, {
+			hasLiveView: true,
+			getConnectedModel: () => ({ id: 'bv-nc-1' }),
+			hibernate: () => { remoteNoCheckerHibernated = true; return true; },
+		});
+		await hidGroup.openEditor(noCheckerTab.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await hidGroup.openEditor(noCheckerRemote, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+
+		const hibernation = store.add(inst.createInstance(AdeSessionHibernationService));
+		const timestamps = (hibernation as unknown as { lastVisibleAt: WeakMap<EditorInput, number> }).lastVisibleAt;
+		const now = Date.now();
+
+		// 3a. Newly observed background tab must be stamped with `now` (NOT `now - 3min` artificial backfill!).
+		assert.ok((timestamps.get(noCheckerTab.input) ?? 0) >= now - 1_000, 'newly seen background tab must not receive artificial 3m idle backfill');
+
+		timestamps.set(noCheckerTab.input, now - 20 * 60_000);
+		timestamps.set(noCheckerRemote, now - 20 * 60_000);
+		assert.strictEqual(await hibernation.runSweep(true), 0, 'missing safety checker must fail closed for both webviews and remotes');
+		assert.strictEqual(noCheckerTab.input.isDisposed(), false);
+		assert.strictEqual(remoteNoCheckerHibernated, false);
+
+		// Register controllable webview safety checker for remaining checks.
+		const frameVerdicts = new Map<string, () => Promise<WebviewEvictionSafety>>();
+		store.add(registerWebviewEvictionSafetyChecker(async (_winId, frameName) => {
+			const fn = frameVerdicts.get(frameName);
+			return fn ? fn() : 'busy';
+		}));
+
+		// 2a. Interaction during async `aexus.agentEngines.info` lookup aborts hibernation.
+		const infoRace = makeTab('01a73300-0000-7000-8000-000000000002', 'f-info-race');
+		frameVerdicts.set('f-info-race', async () => 'safe');
+		await hidGroup.openEditor(infoRace.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		timestamps.set(infoRace.input, now - 25 * 60_000);
+		omitCachedMeta = true;
+		onInfoCall = (res: URI) => {
+			if (res.toString() === 'aexus-codex:/01a73300-0000-7000-8000-000000000002') {
+				infoRace.setLastInteraction(Date.now() + 50);
+			}
+		};
+		assert.strictEqual(await hibernation.runSweep(true), 0, 'interaction during async metadata lookup must abort eviction');
+		assert.strictEqual(infoRace.input.isDisposed(), false);
+		frameVerdicts.set('f-info-race', async () => 'busy');
+		onInfoCall = undefined;
+		omitCachedMeta = false;
+
+		// 2b. sessionKey rebind during openEditor(placeholder) rolls back temporary placeholder and keeps editor intact.
+		const rebindRace = makeTab('01a73300-0000-7000-8000-000000000003', 'f-rebind-race');
+		frameVerdicts.set('f-rebind-race', async () => 'safe');
+		await hidGroup.openEditor(rebindRace.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		timestamps.set(rebindRace.input, now - 25 * 60_000);
+		const origHidOpen = hidGroup.openEditor.bind(hidGroup);
+		let rebindFired = false;
+		(hidGroup as unknown as { openEditor: typeof hidGroup.openEditor }).openEditor = async (editor, options) => {
+			const res = await origHidOpen(editor, options);
+			if (!rebindFired && editor instanceof AdePageTab && editor.session.resource.toString() === 'aexus-codex:/01a73300-0000-7000-8000-000000000003') {
+				rebindFired = true;
+				store.add(editor);
+				rebindRace.input.agentSessionResource = URI.parse('aexus-codex:/01a73300-0000-7000-8000-999999999999');
+			}
+			return res;
+		};
+		assert.strictEqual(await hibernation.runSweep(true), 0, 'sessionKey rebind during commit must roll back placeholder');
+		assert.strictEqual(rebindFired, true);
+		assert.strictEqual(rebindRace.input.isDisposed(), false);
+		assert.strictEqual(
+			hidGroup.editors.some(e => e instanceof AdePageTab && e.session.resource.toString() === 'aexus-codex:/01a73300-0000-7000-8000-000000000003'),
+			false,
+			'rebind rollback must close temporary AdePageTab',
+		);
+		(hidGroup as unknown as { openEditor: typeof hidGroup.openEditor }).openEditor = origHidOpen;
+
+		// 3b. AdeExtensionWebviewEditorInput starting to run DURING async safety probe must abort before editor.hibernate().
+		const agRunning = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'aexus.antigravity', 'aexus-antigravity', {
+			projectId: projectUri.toString(), session: 'aexus-antigravity:/ag-probe-run', nativeId: 'ag-probe-run', label: 'AG Probe Run',
+		}));
+		agRunning.surface.overlay = new class extends mock<IOverlayWebview>() { override readonly hasMountedWebview = true; override readonly frameName = 'f-ag-run'; override dispose() { } };
+		frameVerdicts.set('f-ag-run', async () => {
+			runningResources.add('aexus-antigravity:/ag-probe-run');
+			return 'safe';
+		});
+		await hidGroup.openEditor(agRunning, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		timestamps.set(agRunning, now - 25 * 60_000);
+		await hibernation.runSweep(true);
+		assert.strictEqual(agRunning.hasLiveSurface(), true, 'extension starting to run during safety probe must abort hibernation');
+		runningResources.delete('aexus-antigravity:/ag-probe-run');
+
+		// 4. Probe rejection ('busy') must NOT deduct weight and MUST continue to the NEXT eligible candidate in the same sweep!
+		const busyFirst = makeTab('01a73300-0000-7000-8000-000000000004', 'f-busy-first');
+		const safeNext = makeTab('01a73300-0000-7000-8000-000000000005', 'f-safe-next');
+		frameVerdicts.set('f-busy-first', async () => 'busy');
+		frameVerdicts.set('f-safe-next', async () => 'safe');
+		await hidGroup.openEditor(busyFirst.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		await hidGroup.openEditor(safeNext.input, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		// Set busyFirst older than safeNext so busyFirst is tried first; safeNext must still be evicted in the same auto sweep under W_bg=1.0!
+		timestamps.set(busyFirst.input, now - 9 * 60_000);
+		timestamps.set(safeNext.input, now - 8 * 60_000);
+		// Keep earlier tabs protected by making their verdicts busy so only busyFirst & safeNext compete for budget.
+		frameVerdicts.set('f-info-race', async () => 'busy');
+		frameVerdicts.set('f-rebind-race', async () => 'busy');
+		frameVerdicts.set('f-ag-run', async () => 'busy');
+		const fallbackSwept = await hibernation.runSweep(false);
+		assert.strictEqual(fallbackSwept, 1, 'probe reject on older candidate must fall through and evict next eligible candidate in same sweep');
+		assert.strictEqual(busyFirst.input.isDisposed(), false);
+		assert.strictEqual(safeNext.input.isDisposed(), true);
+
+		// 5. Cross-group moveEditor must NOT fire _aexus.hibernateSession (same EditorInput instance now lives in destination group).
+		const movable = makeTab('01a73300-0000-7000-8000-000000000006', 'f-movable').input;
+		await hidGroup.openEditor(movable, { pinned: true, inactive: true, preserveFocus: true, activation: EditorActivation.PRESERVE });
+		backendHibernated.length = 0;
+		hidGroup.moveEditor(movable, visGroup, { pinned: true });
+		await timeout(10);
+		assert.strictEqual(
+			backendHibernated.includes('aexus-codex:/01a73300-0000-7000-8000-000000000006'),
+			false,
+			'cross-group moveEditor must NOT trigger backend session hibernation',
+		);
+		// Closing the last reference DOES trigger backend hibernation.
+		await visGroup.closeEditor(movable, { preserveFocus: true });
+		await timeout(10);
+		assert.strictEqual(
+			backendHibernated.includes('aexus-codex:/01a73300-0000-7000-8000-000000000006'),
+			true,
+			'closing the last live reference must trigger backend session hibernation',
+		);
+
+		// 5b (#4): getInactiveViewSafetyChecker delegates webview & remote targets to registered 3-state checkers
+		//          and fails closed ('unknown') when unregistered or frame/model ID is missing.
+		const inactiveChecker = hibernation.getInactiveViewSafetyChecker();
+		frameVerdicts.set('f-inactive-safe', async () => 'safe');
+		frameVerdicts.set('f-inactive-busy', async () => 'busy');
+		assert.strictEqual(await inactiveChecker({ kind: 'webview', editor: movable, frameName: 'f-inactive-safe' }), 'safe');
+		assert.strictEqual(await inactiveChecker({ kind: 'webview', editor: movable, frameName: 'f-inactive-busy' }), 'busy');
+		assert.strictEqual(await inactiveChecker({ kind: 'webview', editor: noCheckerRemote, frameName: undefined }), 'unknown');
+		assert.strictEqual(await inactiveChecker({ kind: 'remote', editor: noCheckerRemote, remoteModelId: 'bv-nc-1' }), 'unknown');
+		const remoteVerdictReg = store.add(registerRemoteEvictionSafetyChecker(async id => id === 'bv-nc-1' ? 'safe' : 'busy'));
+		assert.strictEqual(await inactiveChecker({ kind: 'remote', editor: noCheckerRemote, remoteModelId: 'bv-nc-1' }), 'safe');
+		assert.strictEqual(await inactiveChecker({ kind: 'remote', editor: noCheckerRemote, remoteModelId: 'bv-other' }), 'busy');
+		remoteVerdictReg.dispose();
+
+		// 6 (#12). Profile backup recovery restores hidden pages with 2 tabs -> 0 panes hydrated while hidden,
+		//          preserves saved Tab #2 selection, and materializes Tab #2 on first Page switch!
+		const backupStore = suiteStore.add(new DisposableStore());
+		const backupInst = workbenchInstantiationService(undefined, backupStore);
+		const backupStorage = backupInst.get(IStorageService);
+		const primaryWs = URI.file('/appdata/Projects/default/projects.code-workspace');
+		backupStorage.store(ADE_PRIMARY_PROJECTS_WORKSPACE_URI_KEY, primaryWs.toString(), StorageScope.PROFILE, StorageTarget.MACHINE);
+		backupStorage.store(ADE_MAIN_PAGES_BACKUP_KEY, {
+			version: 2,
+			updatedAt: Date.now(),
+			activePageIndex: 1,
+			pages: [
+				{
+					name: 'HiddenPage',
+					tabs: [
+						{ kind: 'session', uri: 'aexus-codex:/01a73300-0000-7000-8000-000000000011', label: 'Hidden S1', engineId: 'aexus-codex', projectUri: projectUri.toString(), sticky: false, active: false },
+						{ kind: 'session', uri: 'aexus-codex:/01a73300-0000-7000-8000-000000000012', label: 'Hidden S2', engineId: 'aexus-codex', projectUri: projectUri.toString(), sticky: false, active: true },
+					],
+				},
+				{
+					name: 'ActivePage',
+					tabs: [
+						{ kind: 'session', uri: 'aexus-codex:/01a73300-0000-7000-8000-000000000022', label: 'Active S2', engineId: 'aexus-codex', projectUri: projectUri.toString(), sticky: false, active: true },
+					],
+				},
+			],
+		}, StorageScope.PROFILE, StorageTarget.MACHINE);
+		backupInst.stub(IWorkspaceContextService, new TestContextService(new Workspace('primary', [], primaryWs)));
+		const openedDuringBackupRestore: string[] = [];
+		backupInst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			getEngineName: () => 'Codex',
+			getIcon: () => undefined,
+			catalog: async () => [],
+			openNativeEditor: async (_eng: string, _proj?: URI, target?: { resource: URI }) => {
+				if (target) {
+					openedDuringBackupRestore.push(target.resource.toString());
+				}
+				return true;
+			},
+		});
+		backupInst.stub(IViewsService, {});
+		backupInst.stub(IChatService, {});
+		backupInst.stub(IChatSessionsService, { getChatSessionContribution: () => undefined, getAllChatSessionContributions: () => [] });
+		backupStore.add(registerTestEditor('adeBackupNoHiddenHydrate', [new SyncDescriptor(AdePageTab)]));
+		const backupPart = await createEditorPart(backupInst, backupStore);
+		backupInst.stub(IEditorGroupsService, backupPart);
+		const backupPages = backupStore.add(backupInst.createInstance(AdePages));
+		await backupPart.whenRestored;
+		await backupPages.waitForRestoredForTest();
+		await timeout(40);
+		for (const g of backupPart.groups) {
+			for (const ed of g.editors) {
+				backupStore.add(ed);
+			}
+		}
+		const hiddenBackupGroup = backupPart.groups.find(g => g.pageHidden)!;
+		assert.ok(hiddenBackupGroup, 'HiddenPage group must remain pageHidden after backup recovery');
+		assert.strictEqual(hiddenBackupGroup.editors.length, 2, 'HiddenPage must restore both tabs');
+		assert.strictEqual(hiddenBackupGroup.activeEditorPane, undefined, 'HiddenPage must open ZERO panes while hidden');
+		assert.strictEqual(
+			(hiddenBackupGroup.activeEditor as AdePageTab | undefined)?.session.resource.toString(),
+			'aexus-codex:/01a73300-0000-7000-8000-000000000012',
+			'HiddenPage must preserve saved Tab #2 as its active editor',
+		);
+		assert.strictEqual(
+			openedDuringBackupRestore.includes('aexus-codex:/01a73300-0000-7000-8000-000000000011'),
+			false,
+			'profile backup recovery must NEVER hydrate hidden-page Tab #1',
+		);
+		assert.strictEqual(
+			openedDuringBackupRestore.includes('aexus-codex:/01a73300-0000-7000-8000-000000000012'),
+			false,
+			'profile backup recovery must NEVER hydrate hidden-page Tab #2 while hidden',
+		);
+
+		// Switching to HiddenPage now reveals and materializes saved Tab #2 cleanly!
+		await backupInst.invokeFunction(CommandsRegistry.getCommand('aexus.pages')!.handler, 'switch', 'HiddenPage', undefined, undefined, ['HiddenPage']);
+		await timeout(40);
+		assert.strictEqual(hiddenBackupGroup.pageHidden, false, 'HiddenPage must become visible on switch');
+		assert.ok(hiddenBackupGroup.activeEditorPane, 'HiddenPage must materialize its pane on first reveal');
+		assert.strictEqual(
+			openedDuringBackupRestore.includes('aexus-codex:/01a73300-0000-7000-8000-000000000012'),
+			true,
+			'switching to HiddenPage must wake saved Tab #2',
+		);
+		assert.strictEqual(
+			openedDuringBackupRestore.includes('aexus-codex:/01a73300-0000-7000-8000-000000000011'),
+			false,
+			'switching to HiddenPage must NOT wake unselected Tab #1',
+		);
+
+		for (const g of [visGroup, hidGroup]) {
+			for (const ed of g.editors) {
+				if (ed instanceof AdePageTab) {
+					store.add(ed);
+				}
+			}
+		}
 	});
 });

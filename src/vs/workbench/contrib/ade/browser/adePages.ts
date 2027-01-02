@@ -168,6 +168,7 @@ function transferTab(source: IEditorGroup, editor: EditorInput, target: IEditorG
 export class AdePages extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'aexus.mainPages';
 	private readonly part: MainEditorPart;
+	private partDisposing = false;
 	private readonly menus: ContextMenuService;
 	private readonly button = $('button.ade-page-switch', { type: 'button', 'aria-haspopup': 'menu' },
 		$('span.codicon.codicon-more'));
@@ -243,8 +244,9 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			this.watch(group);
 			if (!this.creating) { this.current.groups.push(group.id); this.save(); }
 		}));
+		this._register(part.onWillDispose(() => { this.partDisposing = true; }));
 		this._register(part.onDidChangeActiveGroup(group => {
-			if (this.closingPage) { return; }
+			if (this.closingPage || this.partDisposing) { return; }
 			const page = this.owner(group.id);
 			if (!page) { return; }
 			const changed = this.current !== page;
@@ -255,6 +257,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 			this.scheduleLoadTab();
 		}));
 		this._register(part.onDidRemoveGroup(group => {
+			if (this.partDisposing) { return; }
 			const page = this.owner(group.id);
 			if (!page) { return; }
 			if (this.backupReady && !this.restoringFromBackup) {
@@ -288,7 +291,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 		}
 		this.registerTabContextMenus();
 		this.updateGroups();
-		if (this.pages.length > 1) { this.show(); }
+		if (this.pages.length > 1 || this.part.groups.some(g => g.pageHidden)) { this.show(); }
 		this.render();
 		this.backupRestorePromise = part.whenRestored.then(async () => {
 			await this.restoreFromProfileBackupIfEmpty();
@@ -303,6 +306,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	}
 
 	private scheduleLoadTab(): void {
+		if (this.restoringFromBackup) { return; }
 		const inCloseBurst = (Date.now() - this.lastEditorCloseAt) < 300;
 		this.loadSoon.schedule(inCloseBurst ? 120 : 0);
 	}
@@ -499,7 +503,12 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 
 		this.restoringFromBackup = true;
 		try {
+			const rawIdx = typeof backup.activePageIndex === 'number' ? backup.activePageIndex : 0;
+			const activeIdx = Math.max(0, Math.min(rawIdx, backup.pages.length - 1));
 			const restoredPages: Page[] = [];
+
+			// Create all pages first and apply page visibility BEFORE opening tabs so non-active pages
+			// already have `pageHidden === true` and never eagerly hydrate panes during backup recovery.
 			for (let pageIdx = 0; pageIdx < backup.pages.length; pageIdx++) {
 				const savedPage = backup.pages[pageIdx];
 				const desiredName = (typeof savedPage?.name === 'string' && savedPage.name.trim()) ? savedPage.name.trim() : adeBi('Page', '页面');
@@ -511,8 +520,19 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					page = this.create(desiredName, true);
 				}
 				restoredPages.push(page);
+			}
 
-				const targetGroup = this.group(page);
+			if (restoredPages.length > 0) {
+				this.current = restoredPages[activeIdx];
+				const activeGroup = this.group(this.current);
+				this.part.activateGroup(activeGroup, true);
+				this.show();
+			}
+
+			for (let pageIdx = 0; pageIdx < backup.pages.length; pageIdx++) {
+				const savedPage = backup.pages[pageIdx];
+				const isActivePage = pageIdx === activeIdx;
+				const targetGroup = this.group(restoredPages[pageIdx]);
 				const savedTabs = Array.isArray(savedPage?.tabs) ? savedPage.tabs : [];
 				let desiredActiveInput: EditorInput | undefined;
 				let desiredActiveSticky = false;
@@ -545,7 +565,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 							index: targetGroup.count,
 							pinned: true,
 							sticky,
-							inactive: targetGroup.count > 0,
+							inactive: !isActivePage || targetGroup.count > 0,
 							preserveFocus: true,
 							activation: EditorActivation.PRESERVE,
 						});
@@ -565,7 +585,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 									index: targetGroup.count,
 									pinned: true,
 									sticky,
-									inactive: targetGroup.count > 0,
+									inactive: !isActivePage || targetGroup.count > 0,
 									preserveFocus: true,
 									activation: EditorActivation.PRESERVE,
 								},
@@ -584,6 +604,8 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 					}
 				}
 				if (desiredActiveInput && targetGroup.activeEditor !== desiredActiveInput) {
+					// On hidden groups (`pageHidden === true`), EditorGroupView defers pane hydration while
+					// still updating `model.activeEditor` + tab-strip selection so saved tab #2+ reveals cleanly!
 					await targetGroup.openEditor(desiredActiveInput, {
 						pinned: true,
 						sticky: desiredActiveSticky,
@@ -593,14 +615,6 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 				}
 			}
 
-			if (restoredPages.length > 0) {
-				const rawIdx = typeof backup.activePageIndex === 'number' ? backup.activePageIndex : 0;
-				const activeIdx = Math.max(0, Math.min(rawIdx, restoredPages.length - 1));
-				this.current = restoredPages[activeIdx];
-				const activeGroup = this.group(this.current);
-				this.part.activateGroup(activeGroup, true);
-				this.show();
-			}
 			this.save();
 		} finally {
 			this.restoringFromBackup = false;
@@ -1153,6 +1167,7 @@ export class AdePages extends Disposable implements IWorkbenchContribution {
 	}
 
 	private async loadTab(): Promise<void> {
+		if (this.restoringFromBackup) { return; }
 		const group = this.part.activeGroup;
 		const tab = group.activeEditor;
 		if (!(tab instanceof AdePageTab) || this.opening.has(tab)) { return; }

@@ -22,7 +22,10 @@ import { IProjectNavigationService } from '../../files/browser/projectNavigation
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
 import { openPiEditor } from './adePiEditor.js';
 import { adeBi } from '../common/adeLocalization.js';
-import { normalizeAdeShortEngineId } from '../common/ade.js';
+import { isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
+import type { IAdeEngineSession } from './adeSessionsService.js';
+import type { AdeExtensionWebviewEditorInput } from './adeSessionEditor.js';
+import type { AdePageTab } from './adePageTab.js';
 
 // Plugin panels have their own URIs. Remember the actual editor, without
 // persisting a second copy of its transcript or taking ownership of its turn.
@@ -90,7 +93,7 @@ interface ICodexTrackedWebview {
 const provisionalDraftBindings = new WeakMap<EditorInput, { readonly resource: URI; readonly codexHostQuery: string }>();
 
 export function markProvisionalDraftEditor(editor: EditorInput, resource: URI, codexHostQuery?: string): void {
-	provisionalDraftBindings.set(editor, { resource, codexHostQuery: normalizeCodexHostQuery(codexHostQuery) });
+	provisionalDraftBindings.set(editor, { resource, codexHostQuery: normalizeCodexHostQuery(codexHostQuery ?? extractCodexHostQuery(editor)) });
 }
 
 export function clearProvisionalDraftEditor(editor: EditorInput): void {
@@ -125,6 +128,42 @@ export function editorCodexHostQuery(editor: EditorInput | undefined): string {
 		return draftEntry.codexHostQuery;
 	}
 	return extractCodexHostQuery(editor) ?? '';
+}
+
+// WebviewInput only persists a resource. Keep the opening identity while that
+// exact session is bound, without retaining the editor or any transcript.
+const openedSessions = new WeakMap<EditorInput, NativeTarget>();
+
+export function extractSessionRecoveryMetadata(editor: EditorInput, cached?: IAdeEngineSession): (NativeTarget & { engineId: string; label: string; customLabel?: boolean }) | undefined {
+	const page = editor.resource?.scheme === 'aexus-page-tab' ? (editor as AdePageTab).session : undefined;
+	const extension = editor.typeId === 'workbench.input.adeExtensionWebview' ? editor as AdeExtensionWebviewEditorInput : undefined;
+	const remote = editor.typeId === 'workbench.input.adeRemote' ? (editor as EditorInput & { effectiveRequest?: URI }).effectiveRequest : undefined;
+	const resource = page?.resource ?? nativeSessionResource(editor) ?? (editor as EditorInput & { sessionResource?: URI }).sessionResource;
+	if (!resource || !isStandaloneAgentSessionResource(resource)) { return undefined; }
+
+	const opened = openedSessions.get(editor);
+	const binding = opened?.resource.toString() === resource.toString() ? opened : undefined;
+	const session = page ?? (cached?.resource.toString() === resource.toString() ? cached : undefined);
+	const provisional = isProvisionalDraftEditor(editor) || (session?.provisional ?? binding?.provisional);
+	const unmaterialized = session?.unmaterialized ?? binding?.unmaterialized;
+	const codexHostQuery = editorCodexHostQuery(editor) || binding?.codexHostQuery || session?.codexHostQuery;
+	const projectId = extension?.conversation.projectId;
+	const projectUri = projectId ? URI.parse(projectId) : remote
+		? URI.from({ scheme: AEXUS_SSH_SCHEME, authority: remote.authority.replace(/^aexus\+/, ''), path: remote.path })
+		: binding?.projectUri ?? session?.projectUri;
+	const nativeId = extension?.conversation.nativeId ?? (remote?.fragment || binding?.nativeId || session?.nativeId
+		|| (!provisional && !unmaterialized ? sanitizeCodexConversationId(resource) : undefined));
+	return {
+		resource,
+		engineId: extension?.engineId || session?.engineId || resource.scheme,
+		label: editor.getName() || session?.label || binding?.label || '',
+		...(nativeId ? { nativeId } : {}),
+		...(projectUri ? { projectUri } : {}),
+		...(codexHostQuery ? { codexHostQuery } : {}),
+		...(provisional !== undefined ? { provisional } : {}),
+		...(unmaterialized !== undefined ? { unmaterialized } : {}),
+		...(session?.customLabel ? { customLabel: true } : {}),
+	};
 }
 
 function isCodexWebviewExplicitReadyMessage(raw: unknown): boolean {
@@ -605,6 +644,15 @@ async function doOpenNativeEditor(
 	// Stay on the current page: only reuse an editor already open in a visible current-page group.
 	const reveal = { pinned: true, preserveFocus: !!isCurrent };
 	const targetCodexHostQuery = engine === 'codex' ? normalizeCodexHostQuery(target?.codexHostQuery ?? info?.codexHostQuery) : '';
+	const rememberSession = (editor: EditorInput) => {
+		if (target) {
+			openedSessions.set(editor, {
+				resource: target.resource, projectUri: folder, nativeId: info?.nativeId ?? target.nativeId,
+				provisional: info?.provisional ?? target.provisional, unmaterialized: info?.unmaterialized ?? target.unmaterialized,
+				codexHostQuery: targetCodexHostQuery, label: target.label ?? info?.label,
+			});
+		}
+	};
 	const currentPageGroups = groups.groups.filter(g => !(g as { readonly pageHidden?: boolean }).pageHidden);
 	const matchesTarget = (editor: EditorInput) => !editor.isDisposed()
 		&& nativeSessionResource(editor)?.toString() === target?.resource.toString()
@@ -614,6 +662,7 @@ async function doOpenNativeEditor(
 	if (previous && previousGroup && !(engine === 'pi' && previous.typeId === 'workbench.input.adeExtensionWebview')) {
 		await previousGroup.openEditor(previous, reveal);
 		if (!previous.isDisposed()) {
+			rememberSession(previous);
 			if (engine === 'codex' && id && !isDraft) {
 				navigateCodexEditorToConversation(previous, id);
 			}
@@ -633,6 +682,7 @@ async function doOpenNativeEditor(
 					projectUri: folder,
 				});
 				if (borrowed && !hiddenEditor.isDisposed()) {
+					rememberSession(hiddenEditor);
 					if (engine === 'codex' && id && !isDraft) {
 						navigateCodexEditorToConversation(hiddenEditor, id);
 					}
@@ -647,7 +697,10 @@ async function doOpenNativeEditor(
 		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 		if (id && !file) { throw new Error(adeBi('Pi session file not found.', '找不到该 Pi 会话的历史文件。')); }
 		const panel = await openPiEditor(instantiation, file, isCurrent);
-		if (target) { bindSession(panel, target.resource); }
+		if (target) {
+			bindSession(panel, target.resource);
+			rememberSession(panel);
+		}
 		return { result: true, cancelled: false, opened: panel };
 	}
 
@@ -665,6 +718,7 @@ async function doOpenNativeEditor(
 			return { result: false, cancelled: false };
 		}
 		if (target) {
+			rememberSession(opened);
 			if (isDraft) {
 				// Never bind a provisional/unmaterialized placeholder UUID onto agentSessionResource:
 				// CustomEditorInputSerializer would otherwise persist it and restore `/local/<placeholder>`.
@@ -700,6 +754,7 @@ async function doOpenNativeEditor(
 			projectId: folder?.toString(), session: target?.resource.toString(), nativeId: id,
 			label: target?.label || info?.label, draft: target ? undefined : generateUuid(),
 		});
+		rememberSession(input);
 		await editors.openEditor(input, reveal);
 		if (id && engine !== 'antigravity') {
 			notifications.status(localize('nativePickHistory', "Select this conversation from {0} history.", input.getName()));
@@ -721,6 +776,7 @@ async function doOpenNativeEditor(
 		&& KNOWN_NATIVE_CONVERSATION_VIEW_TYPES.has(active.viewType)
 	) {
 		active.agentSessionResource = target?.resource;
+		rememberSession(active);
 	}
 	return { result: true, cancelled: false, opened: active };
 }

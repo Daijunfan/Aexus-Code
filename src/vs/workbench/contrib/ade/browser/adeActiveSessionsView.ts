@@ -585,6 +585,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	private chatHeader!: HTMLElement;
 	private chatLoad = 0;
 	private activeResource?: URI;
+	private releasedSecretaryResource?: URI;
+	private pendingSecretaryOpen?: Promise<IAdeEngineSession | undefined>;
 	private catalog: IAdeEngineSession[] = [];
 	private secretaryLoad = 0;
 	private readonly openingSecretary = new Sequencer();
@@ -651,7 +653,15 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		// round of local/remote session discovery or subscribe to editor events.
 		if (this.sidebar) {
 			this.categories = new AdeSessionCategories(undefined);
-			this._register(this.onDidChangeBodyVisibility(visible => this.chat?.setVisible(visible && !!this.activeResource)));
+			this._register(this.onDidChangeBodyVisibility(visible => {
+				if (!visible) {
+					this.cancelPendingSecretaryLoad();
+				} else if ((!this.activeResource || !this.model.value) && this.releasedSecretaryResource) {
+					const resume = this.releasedSecretaryResource.toString();
+					void this.openSecretary(undefined, false, resume, false);
+				}
+				this.chat?.setVisible(visible && !!this.activeResource);
+			}));
 			return;
 		}
 		this.adeProjects = tryGetService(instantiationService, IAdeProjectsService);
@@ -776,6 +786,12 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 		this._register(onDidUpdateAdeSessionUsage(() => this.scheduleRebuild()));
 		this._register(this.onDidChangeBodyVisibility(visible => {
+			if (!visible) {
+				this.cancelPendingSecretaryLoad();
+			} else if (this.currentTab === 'secretary' && (!this.activeResource || !this.model.value) && this.releasedSecretaryResource) {
+				const resume = this.releasedSecretaryResource.toString();
+				void this.openSecretary(undefined, false, resume, false);
+			}
 			this.chat?.setVisible(visible && !!this.activeResource);
 			this.projectPane?.setVisible(visible && this.currentTab === 'project');
 			if (visible && this.currentTab === 'project') {
@@ -2415,6 +2431,56 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	get currentSession(): URI | undefined { return this.activeResource; }
 
+	protected get hasLiveSecretaryModel(): boolean {
+		return Boolean(this.model.value);
+	}
+
+	protected get pendingSecretaryOpenPromise(): Promise<IAdeEngineSession | undefined> | undefined {
+		return this.pendingSecretaryOpen;
+	}
+
+	protected get pendingResumeResource(): URI | undefined {
+		return this.releasedSecretaryResource;
+	}
+
+	private cancelPendingSecretaryLoad(): void {
+		this.rememberSecretaryDraft();
+		this.secretaryLoad++;
+		this.chatLoad++;
+		this.pendingSecretaryOpen = undefined;
+		if (this.activeResource && !this.model.value) {
+			this.releasedSecretaryResource ??= this.activeResource;
+			this.activeResource = undefined;
+		}
+	}
+
+	/**
+	 * Safely releases the active Secretary `ChatModel` reference while hidden and idle
+	 * (preserving the mounted container & `secretaryDrafts`), transparently re-binding on next visibility.
+	 */
+	releaseIdleChatModel(): boolean {
+		if (this._store.isDisposed || this.isBodyVisible() || !this.model.value) {
+			return false;
+		}
+		const chatModel = this.model.value.object;
+		if (chatModel.requestInProgress.get() || chatModel.getPendingRequests().length > 0) {
+			return false;
+		}
+		const inputState = chatModel.inputModel.state.get();
+		if (this.chat?.getInput().trim() || Boolean(inputState?.inputText?.trim()) || (inputState?.attachments.length ?? 0) > 0) {
+			return false;
+		}
+		this.rememberSecretaryDraft();
+		this.releasedSecretaryResource = this.activeResource;
+		this.secretaryLoad++;
+		this.chatLoad++;
+		this.activeResource = undefined;
+		this.chat?.setModel(undefined);
+		this.chat?.setVisible(false);
+		this.model.clear();
+		return true;
+	}
+
 	setPinned(key: string, pinned: boolean): void {
 		if (pinned) { this.pinnedKeys.add(key); }
 		else { this.pinnedKeys.delete(key); }
@@ -2439,7 +2505,14 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 
 	showSessions(filter?: AdeSessionFilterTab): void {
 		if (this.sidebar) {
+			this.rememberSecretaryDraft();
+			this.releasedSecretaryResource = undefined;
+			this.secretaryLoad++;
+			this.chatLoad++;
 			this.activeResource = undefined;
+			this.chat?.setModel(undefined);
+			this.chat?.setVisible(false);
+			this.model.clear();
 			if (this.isBodyVisible()) { this.sidebar.close(); }
 			return;
 		}
@@ -2483,38 +2556,68 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 	}
 
 	openSecretary(engine?: string, fresh = false, resume?: string, focus = true): Promise<IAdeEngineSession | undefined> {
-		return this.openingSecretary.queue(() => this.loadSecretary(engine, fresh, resume, focus));
+		if (fresh || (resume && this.releasedSecretaryResource && resume !== this.releasedSecretaryResource.toString())) {
+			this.releasedSecretaryResource = undefined;
+		}
+		const load = this.secretaryLoad;
+		const promise = this.openingSecretary.queue(() => {
+			if (load !== this.secretaryLoad || this._store.isDisposed) {
+				return Promise.resolve(undefined);
+			}
+			return this.loadSecretary(engine, fresh, resume, focus, load);
+		});
+		this.pendingSecretaryOpen = promise;
+		void promise.finally(() => {
+			if (this.pendingSecretaryOpen === promise) {
+				this.pendingSecretaryOpen = undefined;
+			}
+		});
+		return promise;
 	}
 
-	private async loadSecretary(engine: string | undefined, fresh: boolean, resume: string | undefined, focus: boolean): Promise<IAdeEngineSession | undefined> {
-		if (!this.adeSessions || this._store.isDisposed) { return; }
+	private async loadSecretary(
+		engine: string | undefined,
+		fresh: boolean,
+		resume: string | undefined,
+		focus: boolean,
+		load: number,
+	): Promise<IAdeEngineSession | undefined> {
+		if (!this.adeSessions || this._store.isDisposed || load !== this.secretaryLoad) { return; }
 		if (!this.activeResource) {
 			this.activateSecretary();
 			append(this.chatHeader, $('span.codicon.codicon-loading.codicon-modifier-spin', { 'aria-hidden': 'true' }));
 		}
 		this.secretaryButton?.setAttribute('aria-busy', 'true');
 		const preferred = engine || this.storageService?.get(this.secretaryEngineKey, StorageScope.PROFILE);
-		const load = ++this.secretaryLoad;
 		try {
 			const engines = preferred ? [] : await this.adeSessions.getEngines();
+			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
 			const id = preferred ?? engines.find(e => e.id === 'aexus-codex')?.id ?? engines.find(e => e.id.startsWith('aexus-'))?.id;
 			if (!id) { throw new Error('Install an agent engine to use Secretary.'); }
 			const session = await this.adeSessions.secretary(id, fresh, resume, this.sidebar?.view);
 			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
-			await this.showSecretary(session, focus);
+			await this.showSecretary(session, focus, load);
+			if (load !== this.secretaryLoad || this._store.isDisposed) { return; }
+			if (this.activeResource && this.model.value) {
+				this.releasedSecretaryResource = undefined;
+			}
 			return session;
 		} catch (error) {
-			this.notificationService.error(String(error));
+			if (load === this.secretaryLoad && !this._store.isDisposed) {
+				this.notificationService.error(String(error));
+			}
 			return undefined;
 		} finally {
-			if (!this._store.isDisposed && !this.activeResource && this.currentTab === 'secretary') { this.showSessions(); }
-			this.secretaryButton?.removeAttribute('aria-busy');
+			if (load === this.secretaryLoad && !this._store.isDisposed) {
+				if (!this.activeResource && this.currentTab === 'secretary') { this.showSessions(); }
+				this.secretaryButton?.removeAttribute('aria-busy');
+			}
 		}
 	}
 
 	async askSecretaryAbout(session?: IAdeEngineSession): Promise<void> {
-		if (!this.activeResource) {
-			if (!await this.openSecretary()) { return; }
+		if (!this.activeResource || !this.model.value) {
+			if (!await this.openSecretary(undefined, false, this.releasedSecretaryResource?.toString(), false)) { return; }
 		}
 		if (!this.chat) { return; }
 		if (session) {
@@ -2586,9 +2689,8 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		await openAgentSessionInEditor(this.instantiationService, this.editorService, target, this.adeSessions);
 	}
 
-	private async showSecretary(entry: IAdeEngineSession, focus: boolean): Promise<void> {
+	private async showSecretary(entry: IAdeEngineSession, focus: boolean, load: number): Promise<void> {
 		if (!this.chatService) { throw new Error('Chat unavailable'); }
-		this.secretaryLoad++;
 		this.rememberSecretaryDraft();
 		const generation = ++this.chatLoad;
 		this.chat?.setModel(undefined);
@@ -2634,12 +2736,30 @@ export class AdeActiveSessionsViewPane extends ViewPane {
 		}
 		this.chat.setVisible(this.isBodyVisible());
 		this.layoutChat();
-		const ref = await this.chatService.acquireOrLoadSession(entry.resource, ChatAgentLocation.Chat, CancellationToken.None, 'ADE sidebar').catch(error => {
-			if (generation === this.chatLoad && !this._store.isDisposed) { this.showSessions(); this.notificationService.error(String(error)); }
-			return undefined;
-		});
-		if (generation !== this.chatLoad || this._store.isDisposed) { ref?.dispose(); return; }
-		if (!ref) { this.showSessions(); throw new Error('Session unavailable'); }
+		let ref: IChatModelReference | undefined;
+		try {
+			ref = await this.chatService.acquireOrLoadSession(entry.resource, ChatAgentLocation.Chat, CancellationToken.None, 'ADE sidebar');
+		} catch (error) {
+			if (generation !== this.chatLoad || load !== this.secretaryLoad || this._store.isDisposed) {
+				if (this.activeResource === entry.resource && !this.model.value) {
+					this.activeResource = undefined;
+				}
+				return;
+			}
+			this.activeResource = undefined;
+			throw error;
+		}
+		if (generation !== this.chatLoad || load !== this.secretaryLoad || this._store.isDisposed) {
+			ref?.dispose();
+			if (this.activeResource === entry.resource && !this.model.value) {
+				this.activeResource = undefined;
+			}
+			return;
+		}
+		if (!ref) {
+			this.activeResource = undefined;
+			throw new Error('Session unavailable');
+		}
 		this.model.value = ref;
 		this.chat.setModel(ref.object);
 		const draft = this.secretaryDrafts.get(entry.resource.toString());

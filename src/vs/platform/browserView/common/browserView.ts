@@ -11,6 +11,7 @@ import { URI, UriComponents } from '../../../base/common/uri.js';
 import { localize } from '../../../nls.js';
 import { ISandboxNetworkRestrictions } from '../../sandbox/common/sandboxSettingsResolutionHelper.js';
 import { ITunnelProxyInfo } from '../../tunnel/common/tunnelProxy.js';
+import type { WebviewEvictionSafety } from '../../webview/common/webviewManagerService.js';
 import { IPermissionCategoryState, ISerializedBrowserPermissionsSnapshot, IBrowserDeviceCandidate, BrowserDeviceType, PermissionCategory } from './browserPermissions.js';
 import type { IntegratedBrowserOpenSource } from './browserViewTelemetry.js';
 
@@ -629,6 +630,8 @@ export function reviveBrowserViewInfo(info: IBrowserViewSerializedInfo, lastScre
 }
 
 export interface IBrowserViewService {
+	checkEvictionSafety(id: string): Promise<WebviewEvictionSafety>;
+
 	setSessionNetworkRestrictions(sessionId: string, restrictions: ISandboxNetworkRestrictions): Promise<void>;
 	/** Read-only accessibility snapshot that does not grant agent access. */
 	getAccessibilitySnapshot(id: string, expectedHostWindowId: number): Promise<IBrowserViewAccessibilitySnapshot>;

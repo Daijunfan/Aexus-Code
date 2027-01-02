@@ -326,6 +326,12 @@ export interface IEditorGroupViewOptions {
 	 * do not open in it.
 	 */
 	readonly hideLockActions?: boolean;
+
+	/**
+	 * Marks a restored group as initially hidden behind an inactive Page so its
+	 * active editor pane is not hydrated until the page is first revealed.
+	 */
+	readonly initialPageHidden?: boolean;
 }
 
 export interface IEditorGroupMenuIds {

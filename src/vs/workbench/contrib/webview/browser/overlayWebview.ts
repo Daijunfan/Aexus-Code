@@ -84,6 +84,18 @@ export class OverlayWebview extends Disposable implements IOverlayWebview {
 		(this as unknown as Record<symbol, unknown>)[Symbol.for('aexus.codexStripPendingNav')] = () => this._stripPendingNavigateToRouteMessages();
 	}
 
+	public get hasMountedWebview(): boolean {
+		return Boolean(this._webview.value);
+	}
+
+	public get frameName(): string | undefined {
+		return this._webview.value?.id;
+	}
+
+	public get lastInteractionAt(): number | undefined {
+		return this._webview.value?.lastInteractionAt;
+	}
+
 	public get isFocused() {
 		return !!this._webview.value?.isFocused;
 	}

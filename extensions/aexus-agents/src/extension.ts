@@ -3,6 +3,7 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { createHash } from 'node:crypto';
 import { watch as watchFs, type FSWatcher } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -113,6 +114,30 @@ import { type EngineTurnTokenUsage } from './usageTracker';
 
 let flushPendingExtensionSaves: (() => Promise<void>) | undefined;
 
+// Match the workbench's display limit without retaining a slice of a multi-MB prompt.
+const MAX_SESSION_TITLE_LENGTH = 240;
+function compactAutoTitle(title: string): string {
+	const collapsed = title.replace(/\s+/g, ' ').trim();
+	if (collapsed.length <= MAX_SESSION_TITLE_LENGTH) { return collapsed; }
+	const prefix = collapsed.slice(0, MAX_SESSION_TITLE_LENGTH - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+	return Buffer.from(prefix).toString() + '…';
+}
+
+function sessionIndexRecord(record: RecordEntry): RecordEntry {
+	if (record.engine !== 'codex' || record.cloudProjectUri || record.secretary || record.archivedSecretary
+		|| record.provisional || record.unmaterialized || record.customLabel || record.pendingTitle || record.supersededLabels?.length) {
+		return record;
+	}
+	const longLabel = record.label?.length > MAX_SESSION_TITLE_LENGTH;
+	const initialTitle = record.initialTitle;
+	const longInitial = initialTitle && initialTitle.length > MAX_SESSION_TITLE_LENGTH;
+	if ((!longLabel && !longInitial) || isLegacyCloudBridgeCwd(record.cwd)) { return record; }
+	const result = { ...record };
+	if (longLabel) { result.label = compactAutoTitle(record.label); }
+	if (longInitial) { result.initialTitle = initialTitle === record.label ? result.label : compactAutoTitle(initialTitle); }
+	return result;
+}
+
 export async function deactivate(): Promise<void> {
 	await flushPendingExtensionSaves?.();
 }
@@ -187,7 +212,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 	let rawStoredRecords: Record<string, RecordEntry> = {};
 	let loadedFromFile = false;
-	let needsLegacyMigration = false;
+	let needsIndexMigration = false;
 	const legacyStored = context.globalState.get<Record<string, RecordEntry> | undefined>('nativeSessions');
 	let hasLegacyGlobalState = legacyStored !== undefined;
 	if (sessionsStorageFile) {
@@ -208,7 +233,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if (legacyStored && typeof legacyStored === 'object' && !Array.isArray(legacyStored)) {
 			rawStoredRecords = legacyStored;
 			if (sessionsStorageFile && Object.keys(legacyStored).length > 0) {
-				needsLegacyMigration = true;
+				needsIndexMigration = true;
 			}
 		}
 	} else if (hasLegacyGlobalState) {
@@ -237,7 +262,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		if ((record.engine === 'codex' || record.engine === 'cline') && record.provisional === undefined && record.initialTitle && record.label === record.initialTitle) {
 			record.provisional = true;
 		}
-		records.set(storedKey, record);
+		const indexed = sessionIndexRecord(record);
+		needsIndexMigration ||= indexed !== record;
+		records.set(storedKey, indexed);
 	}
 
 	const runtimes = new Map<string, EngineRuntime>();
@@ -512,14 +539,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	let saveWaiters: Array<() => void> = [];
 	let stateWriteRunning = false;
 	let stateWriteDirty = false;
-	let lastSavedStateJson: string | undefined;
+	let lastSavedStateHash: string | undefined;
 	let inFlightStateWrite: Promise<void> = Promise.resolve();
 	let capsSaveTimer: ReturnType<typeof setTimeout> | undefined;
 	let inFlightCapsWrite: Promise<void> = Promise.resolve();
 
 	const writeStateNow = async (): Promise<void> => {
 		const serialized: Record<string, RecordEntry> = {};
-		for (const [k, rec] of records.entries()) {
+		for (const [k, record] of records.entries()) {
+			const rec = sessionIndexRecord(record);
 			if (rec.preparingOrSending !== undefined) {
 				const { preparingOrSending: _transient, ...rest } = rec;
 				serialized[k] = rest;
@@ -528,7 +556,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			}
 		}
 		const snapshotJson = JSON.stringify(serialized);
-		if (snapshotJson === lastSavedStateJson) {
+		const snapshotHash = createHash('sha256').update(snapshotJson).digest('hex');
+		if (snapshotHash === lastSavedStateHash) {
 			return;
 		}
 		if (sessionsStorageFile) {
@@ -543,7 +572,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		} else {
 			await context.globalState.update('nativeSessions', serialized);
 		}
-		lastSavedStateJson = snapshotJson;
+		lastSavedStateHash = snapshotHash;
 	};
 
 	const pumpStateWrite = (): Promise<void> => {
@@ -655,7 +684,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		}
 		await Promise.allSettled([inFlightStateWrite, inFlightCapsWrite]);
 	};
-	if (needsLegacyMigration) {
+	if (needsIndexMigration) {
 		await pumpStateWrite();
 	}
 	flushPendingExtensionSaves = flushAllPendingSaves;

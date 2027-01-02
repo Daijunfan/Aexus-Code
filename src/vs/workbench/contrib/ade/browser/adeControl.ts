@@ -12,6 +12,7 @@ import { getAdeDailyBilling, getAdeSessionBilling } from '../../../../platform/a
 import { IAdeCloudHostBackendService } from '../../../../platform/ade/common/adeCloudHosts.js';
 import { normalizeAdeEngineId } from '../../../../platform/ade/common/adeModels.js';
 import { CommandsRegistry, ICommandService } from '../../../../platform/commands/common/commands.js';
+import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
 import { IStorageService, StorageScope } from '../../../../platform/storage/common/storage.js';
 import { IUriIdentityService } from '../../../../platform/uriIdentity/common/uriIdentity.js';
@@ -34,8 +35,7 @@ import { AdeSessionSelection, AdeSessionTree, type SessionNode, type SessionPlac
 import { AdeSessionCategories, type AdeSessionTier, filterName, tierDisplayTitle } from './adeSessionCategories.js';
 import type { AdeActiveSessionsViewPane, AdeSessionFilterTab } from './adeActiveSessionsView.js';
 import { IAdeInterruptedSessionsService } from './adeInterruptedSessions.js';
-import { AdePageTab } from './adePageTab.js';
-import { ADE_HIBERNATE_INACTIVE_TABS_COMMAND_ID } from './adeSessionHibernation.js';
+import { ADE_HIBERNATE_INACTIVE_TABS_COMMAND_ID, getHibernationStatusSnapshot } from './adeSessionHibernation.js';
 import { IAdeEngineSession, IAdeSessionsService, isGroupOnCurrentPage, openAgentSessionInEditor, sessionKey } from './adeSessionsService.js';
 
 async function sessionInventory(sessions: IAdeSessionsService, active?: readonly IAdeEngineSession[]) {
@@ -156,27 +156,14 @@ CommandsRegistry.registerCommand('aexus.ade.control', async (accessor, args: str
 	const groupsService = (() => {
 		try { return accessor.get(IEditorGroupsService); } catch { return undefined; }
 	})();
+	const configurationService = (() => {
+		try { return accessor.get(IConfigurationService); } catch { return undefined; }
+	})();
 	const describeSession = (s: IAdeEngineSession) => describe(s, interrupted);
 	const describePos = (node: SessionNode, depth?: number) => describePosition(node, depth, interrupted);
 	const runHibernate = async (action?: string) => {
 		if (action === 'status') {
-			const allGroups = groupsService?.groups ?? [];
-			let totalTabs = 0;
-			let hibernatedTabs = 0;
-			for (const g of allGroups) {
-				for (const ed of g.editors) {
-					totalTabs++;
-					if (ed instanceof AdePageTab || ed.typeId === 'workbench.input.adePageTab') {
-						hibernatedTabs++;
-					}
-				}
-			}
-			return {
-				totalTabs,
-				hibernatedTabs,
-				liveTabs: totalTabs - hibernatedTabs,
-				interruptedCount: interrupted?.getInterruptedSessions().length ?? 0,
-			};
+			return getHibernationStatusSnapshot(groupsService, configurationService, interrupted?.getInterruptedSessions().length ?? 0);
 		}
 		if (action && action !== 'run') {
 			throw new Error('Expected hibernate [run|status]');
