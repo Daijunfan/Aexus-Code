@@ -5,9 +5,9 @@
 
 import { $, addDisposableListener, append, Dimension, EventType, findParentWithClass, getWindow } from '../../../../base/browser/dom.js';
 import { RunOnceScheduler } from '../../../../base/common/async.js';
-import { CancellationToken } from '../../../../base/common/cancellation.js';
+import { CancellationToken, CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { Emitter } from '../../../../base/common/event.js';
-import { Disposable, DisposableStore, ReferenceCollection } from '../../../../base/common/lifecycle.js';
+import { Disposable, DisposableStore, IDisposable, MutableDisposable, ReferenceCollection, toDisposable } from '../../../../base/common/lifecycle.js';
 import { ThemeIcon } from '../../../../base/common/themables.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
@@ -31,12 +31,41 @@ import { IWebviewViewService, WebviewView } from '../../webviewView/browser/webv
 import { ADE_SESSION_SCHEME } from '../common/ade.js';
 import { IAdeSessionsService } from './adeSessionsService.js';
 
-interface NativeConversation {
+export type AntigravityAppDataDir = 'antigravity' | 'antigravity-cli';
+export type AntigravityHubEnsurer = (appDataDir: AntigravityAppDataDir) => Promise<string | undefined>;
+
+let antigravityHubEnsurer: AntigravityHubEnsurer | undefined;
+
+export function registerAntigravityHubEnsurer(ensurer: AntigravityHubEnsurer): IDisposable {
+	antigravityHubEnsurer = ensurer;
+	return {
+		dispose: () => {
+			if (antigravityHubEnsurer === ensurer) {
+				antigravityHubEnsurer = undefined;
+			}
+		}
+	};
+}
+
+export async function ensureAntigravityHubRunning(appDataDir: AntigravityAppDataDir): Promise<string | undefined> {
+	if (!antigravityHubEnsurer) {
+		return undefined;
+	}
+	try {
+		return await antigravityHubEnsurer(appDataDir);
+	} catch {
+		return undefined;
+	}
+}
+
+export interface IAdeNativeConversation {
 	readonly projectId?: string;
 	readonly session?: string;
 	readonly nativeId?: string;
 	readonly label?: string;
+	readonly preserveLabel?: boolean;
 	readonly draft?: string;
+	readonly appDataDir?: AntigravityAppDataDir;
 }
 
 // Keep each conversation's native composer mounted while its tab is open,
@@ -50,6 +79,7 @@ class NativeSessionSurface extends Disposable {
 	readonly released = this._register(new Emitter<void>());
 	overlay?: IOverlayWebview;
 	state?: string;
+	serverUrl?: string;
 	private owner?: object;
 
 	get hasOwner(): boolean {
@@ -80,6 +110,7 @@ class NativeSessionSurface extends Disposable {
 		if (!this.overlay) { return; }
 		this.state = this.overlay.state;
 		this.overlay = undefined;
+		this.serverUrl = undefined;
 		this.owner = undefined;
 		this.released.fire();
 		this.viewDisposables.clear();
@@ -109,7 +140,7 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 		readonly viewId: string,
 		readonly extensionId: string,
 		readonly engineId: string,
-		public conversation: NativeConversation,
+		public conversation: IAdeNativeConversation,
 		@IAdeSessionsService private readonly sessions: IAdeSessionsService,
 		@IStorageService storage: IStorageService,
 	) {
@@ -211,7 +242,11 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 	}
 
 	override getName(): string {
-		return (this.sessionResource && this.sessions.getSessionTitle?.(this.sessionResource)) || this.conversation.label
+		const sessionTitle = this.sessionResource ? this.sessions.getSessionTitle?.(this.sessionResource) : undefined;
+		if (this.conversation.preserveLabel && this.conversation.label && (!this.sessionResource || !this.sessions.isCustomSessionTitle?.(this.sessionResource))) {
+			return this.conversation.label;
+		}
+		return sessionTitle || this.conversation.label
 			|| (this.conversation.nativeId ? `${this.sessions.getEngineName(this.engineId)} · ${this.conversation.nativeId.slice(0, 8)}` : this.sessions.getEngineName(this.engineId));
 	}
 
@@ -227,7 +262,7 @@ export class AdeExtensionWebviewEditorInput extends EditorInput {
 	}
 }
 
-interface ISerializedExtensionWebview extends NativeConversation {
+interface ISerializedExtensionWebview extends IAdeNativeConversation {
 	readonly agentId: string;
 	readonly viewId: string;
 	readonly extensionId: string;
@@ -281,6 +316,7 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 	private rootContainer: HTMLElement | undefined;
 	private current: AdeExtensionWebviewEditorInput | undefined;
 	private hasArea = false;
+	private readonly showSurfaceCts = this._register(new MutableDisposable<CancellationTokenSource>());
 
 	constructor(
 		group: IEditorGroup,
@@ -297,6 +333,7 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 		@INotificationService private readonly notifications: INotificationService,
 	) {
 		super(AdeExtensionWebviewEditorPane.ID, group, telemetryService, themeService, storageService);
+		this._register(toDisposable(() => this.showSurfaceCts.value?.cancel()));
 		// Closing a split can return ownership of the single Antigravity panel
 		// to an already visible editor without changing its dimensions.
 		this._register(groups.onDidChangeActiveGroup(active => {
@@ -315,12 +352,55 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 		}));
 	}
 
+	private cancelShowSurface(): void {
+		this.showSurfaceCts.value?.cancel();
+		this.showSurfaceCts.clear();
+	}
+
 	override async setInput(input: AdeExtensionWebviewEditorInput, options: IEditorOptions | undefined, context: IEditorOpenContext, token: CancellationToken): Promise<void> {
+		this.cancelShowSurface();
 		await super.setInput(input, options, context, token);
 		if (token.isCancellationRequested) { return; }
 		if (this.current !== input) { this.detach(); }
 		this.current = input;
 		if (this.hasArea && this.isVisible()) { await this.showSurface(input, token); }
+	}
+
+	private async downgradeToBuiltInChat(input: AdeExtensionWebviewEditorInput, token: CancellationToken, fallbackLabel?: string): Promise<void> {
+		if (!input.sessionResource) { return; }
+		const [{ ChatEditorInput }, { markExplicitBuiltInChatFallback }] = await Promise.all([
+			import('../../chat/browser/widgetHosts/editor/chatEditorInput.js'),
+			import('./adeNativeEditor.js'),
+		]);
+		if (token.isCancellationRequested) { return; }
+		const sessionKeyStr = input.sessionResource.toString();
+		const existingChat = this.group.editors.find(
+			(editor): editor is InstanceType<typeof ChatEditorInput> => editor instanceof ChatEditorInput && editor.sessionResource?.toString() === sessionKeyStr
+		);
+		if (existingChat) {
+			markExplicitBuiltInChatFallback(existingChat);
+			const existingPinned = typeof this.group.isPinned === 'function' ? this.group.isPinned(existingChat) : undefined;
+			const existingSticky = typeof this.group.isSticky === 'function' ? this.group.isSticky(existingChat) : undefined;
+			await this.group.openEditor(existingChat, {
+				...(existingPinned !== undefined ? { pinned: existingPinned } : {}),
+				...(existingSticky !== undefined ? { sticky: existingSticky } : {}),
+			});
+			await this.group.closeEditor(input, { preserveFocus: true });
+			return;
+		}
+		const index = typeof this.group.getIndexOfEditor === 'function' ? this.group.getIndexOfEditor(input) : -1;
+		const sticky = Boolean(this.group.isSticky?.(input));
+		const pinned = typeof this.group.isPinned === 'function' ? this.group.isPinned(input) : true;
+		const replacement = this.instantiation.createInstance(ChatEditorInput, input.sessionResource, { title: { preferred: fallbackLabel || input.getName() } });
+		markExplicitBuiltInChatFallback(replacement);
+		const openedPane = await this.group.openEditor(replacement, { pinned, sticky, index: index >= 0 ? index : undefined });
+		if (openedPane?.input) {
+			markExplicitBuiltInChatFallback(openedPane.input);
+		}
+		if (this.group.activeEditor instanceof ChatEditorInput && this.group.activeEditor.sessionResource?.toString() === sessionKeyStr) {
+			markExplicitBuiltInChatFallback(this.group.activeEditor);
+		}
+		await this.group.closeEditor(input, { preserveFocus: true });
 	}
 
 	private async showSurface(input: AdeExtensionWebviewEditorInput, token: CancellationToken): Promise<void> {
@@ -335,18 +415,29 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 			}
 			return;
 		}
-		// Upgrade a restored native Antigravity tab that belongs to antigravity-cli
-		// (~/.gemini/antigravity-cli), which google.google-antigravity's hub cannot open.
+		let effectiveAppDataDir: AntigravityAppDataDir | undefined = input.conversation.appDataDir;
+		let fallbackLabel: string | undefined;
 		if (input.agentId === 'antigravity' && input.sessionResource && nativeId) {
-			const info = await this.commands.executeCommand<{ readonly nativeUnsupported?: boolean; readonly label?: string } | undefined>('aexus.agentEngines.info', input.sessionResource).catch(() => undefined);
+			const info = await this.commands.executeCommand<{ readonly nativeUnsupported?: boolean; readonly label?: string; readonly appDataDir?: AntigravityAppDataDir } | undefined>('aexus.agentEngines.info', input.sessionResource).catch(() => undefined);
 			if (token.isCancellationRequested) { return; }
+			if (info?.appDataDir) {
+				effectiveAppDataDir = info.appDataDir;
+				if (input.conversation.appDataDir !== info.appDataDir) {
+					input.conversation = { ...input.conversation, appDataDir: info.appDataDir };
+				}
+			}
+			fallbackLabel = info?.label;
 			if (info?.nativeUnsupported) {
-				const { ChatEditorInput } = await import('../../chat/browser/widgetHosts/editor/chatEditorInput.js');
-				if (token.isCancellationRequested) { return; }
-				const index = this.group.getIndexOfEditor(input);
-				const replacement = this.instantiation.createInstance(ChatEditorInput, input.sessionResource, { title: { preferred: info.label || input.getName() } });
-				await this.group.openEditor(replacement, { pinned: true, index: index >= 0 ? index : undefined });
-				await this.group.closeEditor(input, { preserveFocus: true });
+				await this.downgradeToBuiltInChat(input, token, fallbackLabel);
+				return;
+			}
+		}
+		let cliHubUrl: string | undefined;
+		if (input.agentId === 'antigravity' && effectiveAppDataDir === 'antigravity-cli') {
+			cliHubUrl = await ensureAntigravityHubRunning('antigravity-cli');
+			if (token.isCancellationRequested) { return; }
+			if (!cliHubUrl) {
+				await this.downgradeToBuiltInChat(input, token, fallbackLabel);
 				return;
 			}
 		}
@@ -355,6 +446,9 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 			surface.claimAntigravity(this.extensionService.extensions.some(supportsAntigravityTabs));
 		}
 		if (projectId) { this.navigation.bindCodingAgentProject(input.extensionId, URI.parse(projectId)); }
+		if (surface.overlay && surface.serverUrl !== cliHubUrl) {
+			surface.releaseView();
+		}
 		if (surface.overlay) {
 			surface.claimOwner(this);
 			surface.overlay.claim(this, getWindow(this.container), undefined);
@@ -375,12 +469,13 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 		});
 		if (input.agentId === 'antigravity' && !nativeId) {
 			const aexusDraft = input.conversation.draft ?? input.conversation.session ?? input.resource.toString();
-			overlay.state = JSON.stringify({ aexusDraft });
+			overlay.state = JSON.stringify(cliHubUrl ? { aexusDraft, aexusServerUrl: cliHubUrl } : { aexusDraft });
 		} else if (input.agentId === 'antigravity' && nativeId) {
-			overlay.state = JSON.stringify({ aexusConversationId: nativeId });
+			overlay.state = JSON.stringify(cliHubUrl ? { aexusConversationId: nativeId, aexusServerUrl: cliHubUrl } : { aexusConversationId: nativeId });
 		} else {
 			overlay.state = surface.state;
 		}
+		surface.serverUrl = cliHubUrl;
 		surface.overlay = surface.viewDisposables.add(overlay);
 		surface.viewDisposables.add(new WebviewWindowDragMonitor(getWindow(this.container), () => surface.overlay));
 		surface.claimOwner(this);
@@ -439,10 +534,13 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 
 	private updateSurface(visible: boolean): void {
 		const input = this.current;
+		this.cancelShowSurface();
 		if (!input) { return; }
 		if (visible) {
 			// Another Antigravity tab may have released the shared panel while hidden.
-			void this.showSurface(input, CancellationToken.None).catch(error => this.notifications.error(error));
+			const cts = new CancellationTokenSource();
+			this.showSurfaceCts.value = cts;
+			void this.showSurface(input, cts.token).catch(error => this.notifications.error(error));
 		} else if (input.surface.releaseOwner(this)) {
 			input.surface.visibility.fire(false);
 			input.surface.overlay?.release(this);
@@ -450,6 +548,7 @@ export class AdeExtensionWebviewEditorPane extends EditorPane {
 	}
 
 	private detach(): void {
+		this.cancelShowSurface();
 		const input = this.current;
 		this.current = undefined;
 		if (input?.surface.releaseOwner(this)) {

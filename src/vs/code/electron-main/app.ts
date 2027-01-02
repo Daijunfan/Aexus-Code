@@ -157,7 +157,7 @@ import { McpGatewayChannel } from '../../platform/mcp/node/mcpGatewayChannel.js'
 import { ADE_CLOUD_HOST_BACKEND_CHANNEL_NAME } from '../../platform/ade/common/adeCloudHosts.js';
 import { AdeCloudHostBackendChannel } from '../../platform/ade/common/adeCloudHostsIpc.js';
 import { AdeCloudHostNodeService } from '../../platform/ade/node/adeCloudHostService.js';
-import { AntigravityHubDaemonService, AntigravitySidecarTokenStore, extractLoopbackOrigin, IAntigravityHubDaemonService, matchesWebRequestUrlPattern } from '../../platform/ade/node/antigravityHubDaemon.js';
+import { AntigravityAppDataDir, AntigravityHubDaemonService, AntigravitySidecarTokenStore, extractLoopbackOrigin, IAntigravityHubDaemonService, matchesWebRequestUrlPattern } from '../../platform/ade/node/antigravityHubDaemon.js';
 import { IWebContentExtractorService } from '../../platform/webContentExtractor/common/webContentExtractor.js';
 import { NativeWebContentExtractorService } from '../../platform/webContentExtractor/electron-main/webContentExtractorService.js';
 import { AgentNetworkFilterService, IAgentNetworkFilterService } from '../../platform/networkFilter/common/networkFilterService.js';
@@ -438,37 +438,37 @@ export class CodeApplication extends Disposable {
 		const sidecarTokens = new AntigravitySidecarTokenStore();
 		const watchedSidecarWebContents = new Set<number>();
 
-		const isAuthorizedSidecarFrame = (
+		const findAuthorizedSidecarHubUrl = (
 			requestFrame: WebFrameMain | null | undefined,
 			sidecarOrigin: string,
 			resourceType: string,
-		): boolean => {
+		): string | undefined => {
 			if (!requestFrame || requestFrame.isDestroyed() || !this.antigravityHubDaemonService) {
-				return false;
+				return undefined;
 			}
 			if (resourceType === 'subFrame') {
 				const parent = requestFrame.parent;
 				if (!parent || parent.isDestroyed()) {
-					return false;
+					return undefined;
 				}
 				if (this.antigravityHubDaemonService.isHubUrl(parent.url)) {
-					return true;
+					return parent.url;
 				}
 				if (extractLoopbackOrigin(parent.url) !== sidecarOrigin) {
-					return false;
+					return undefined;
 				}
 			} else if (extractLoopbackOrigin(requestFrame.url) !== sidecarOrigin) {
-				return false;
+				return undefined;
 			}
 			for (let ancestor: WebFrameMain | null | undefined = requestFrame.parent; ancestor; ancestor = ancestor.parent) {
 				if (ancestor.isDestroyed()) {
-					return false;
+					return undefined;
 				}
 				if (this.antigravityHubDaemonService.isHubUrl(ancestor.url)) {
-					return true;
+					return ancestor.url;
 				}
 			}
-			return false;
+			return undefined;
 		};
 
 		session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
@@ -553,7 +553,7 @@ export class CodeApplication extends Disposable {
 
 		session.defaultSession.webRequest.onErrorOccurred(details => {
 			if (details.error === 'net::ERR_CONNECTION_REFUSED' && this.antigravityHubDaemonService?.isHubUrl(details.url)) {
-				void this.antigravityHubDaemonService.ensureRunning();
+				void this.antigravityHubDaemonService.ensureRunningForUrl(details.url);
 			}
 		});
 
@@ -571,8 +571,14 @@ export class CodeApplication extends Disposable {
 				this.antigravityHubDaemonService &&
 				(details.url.startsWith('http://localhost:') || details.url.startsWith('http://127.0.0.1:'))
 			) {
-				const match = sidecarTokens.getToken(details.webContentsId, details.url, this.antigravityHubDaemonService);
-				if (match && isAuthorizedSidecarFrame(details.frame, match.origin, details.resourceType)) {
+				const sidecarOrigin = extractLoopbackOrigin(details.url);
+				const parentHubUrl = sidecarOrigin
+					? findAuthorizedSidecarHubUrl(details.frame, sidecarOrigin, details.resourceType)
+					: undefined;
+				const match = parentHubUrl
+					? sidecarTokens.getToken(details.webContentsId, details.url, this.antigravityHubDaemonService, parentHubUrl)
+					: undefined;
+				if (match) {
 					const hasSidecarHeader = Object.keys(details.requestHeaders).some(k => k.toLowerCase() === 'x-sidecar-token');
 					if (!hasSidecarHeader) {
 						return callback({
@@ -1721,6 +1727,7 @@ export class CodeApplication extends Disposable {
 		const antigravityHubDaemon = accessor.get(IAntigravityHubDaemonService);
 		const antigravityHubChannel = ProxyChannel.fromService({
 			isActive: () => antigravityHubDaemon.isActive(),
+			ensureRunningForAppDataDir: (appDataDir: AntigravityAppDataDir) => antigravityHubDaemon.ensureRunningForAppDataDir(appDataDir),
 		}, disposables);
 		mainProcessElectronServer.registerChannel('antigravityHub', antigravityHubChannel);
 

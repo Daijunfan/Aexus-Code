@@ -5,8 +5,9 @@
 
 import { CancellationToken } from '../../../base/common/cancellation.js';
 import { Emitter } from '../../../base/common/event.js';
+import { env } from '../../../base/common/process.js';
 import { supportsAntigravityTabs } from '../../services/extensions/common/codingAgentExtensions.js';
-import { Disposable, MutableDisposable } from '../../../base/common/lifecycle.js';
+import { Disposable, IDisposable, MutableDisposable } from '../../../base/common/lifecycle.js';
 import { IExtensionDescription } from '../../../platform/extensions/common/extensions.js';
 import { ExtHostWebview, ExtHostWebviews, toExtensionData, shouldSerializeBuffersForPostMessage } from './extHostWebview.js';
 import type { ExtHostConfiguration } from './extHostConfiguration.js';
@@ -15,6 +16,170 @@ import { ViewBadge } from './extHostTypeConverters.js';
 import type * as vscode from 'vscode';
 import * as extHostProtocol from './extHost.protocol.js';
 import * as extHostTypes from './extHostTypes.js';
+
+const LOOPBACK_HTTP_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i;
+const JETSKI_IFRAME_SRC_RE = /<iframe\b[^>]*?(?:\sid=["']jetski-frame["'][^>]*?\ssrc=["']([^"']+)["']|\ssrc=["']([^"']+)["'][^>]*?\sid=["']jetski-frame["'])/i;
+const IFRAME_URL_LITERAL_RE = /\bIFRAME_URL\s*=\s*["']([^"']+)["']/;
+
+function normalizeLoopbackHttpOrigin(raw: unknown): string | undefined {
+	if (typeof raw !== 'string') {
+		return undefined;
+	}
+	const trimmed = raw.trim().replace(/\/+$/, '');
+	if (!LOOPBACK_HTTP_ORIGIN_RE.test(trimmed)) {
+		return undefined;
+	}
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== 'http:') {
+			return undefined;
+		}
+		const host = parsed.hostname.toLowerCase();
+		if (host !== '127.0.0.1' && host !== 'localhost') {
+			return undefined;
+		}
+		if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+			return undefined;
+		}
+		return parsed.origin;
+	} catch {
+		return undefined;
+	}
+}
+
+function extractLoopbackOriginFromUrl(raw: string | undefined): string | undefined {
+	if (!raw) {
+		return undefined;
+	}
+	try {
+		const decoded = raw.includes('&amp;') ? raw.replace(/&amp;/g, '&') : raw;
+		const parsed = new URL(decoded);
+		if (parsed.protocol !== 'http:') {
+			return undefined;
+		}
+		const host = parsed.hostname.toLowerCase();
+		if (host !== '127.0.0.1' && host !== 'localhost') {
+			return undefined;
+		}
+		return parsed.origin;
+	} catch {
+		return undefined;
+	}
+}
+
+function resolveMainAntigravityHubPort(html: string, defaultServerUrl?: string): { readonly port: string } | undefined {
+	const defaultOrigin = normalizeLoopbackHttpOrigin(defaultServerUrl);
+	if (defaultOrigin) {
+		return { port: new URL(defaultOrigin).port };
+	}
+	const iframeMatch = html.match(JETSKI_IFRAME_SRC_RE);
+	const iframeOrigin = extractLoopbackOriginFromUrl(iframeMatch?.[1] ?? iframeMatch?.[2]);
+	if (iframeOrigin) {
+		return { port: new URL(iframeOrigin).port };
+	}
+	const scriptMatch = html.match(IFRAME_URL_LITERAL_RE);
+	const scriptOrigin = extractLoopbackOriginFromUrl(scriptMatch?.[1]);
+	if (scriptOrigin) {
+		return { port: new URL(scriptOrigin).port };
+	}
+	return undefined;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeRewrittenAntigravityUrl(rawMatch: string, targetOrigin: string, mainHubPort: string): string {
+	let trailing = '';
+	let candidate = rawMatch;
+	while (candidate.endsWith(';') && !candidate.endsWith('&amp;')) {
+		trailing = ';' + trailing;
+		candidate = candidate.slice(0, -1);
+	}
+	const hasHtmlAmp = candidate.includes('&amp;');
+	const decoded = hasHtmlAmp ? candidate.replace(/&amp;/g, '&') : candidate;
+	let parsed: URL;
+	try {
+		parsed = new URL(decoded);
+	} catch {
+		return rawMatch;
+	}
+	// Bare origin (e.g. `frame-src http://127.0.0.1:49247 https: http:`): keep bare origin without adding trailing slash.
+	const hadSlashAfterOrigin = decoded.length > parsed.origin.length && decoded[parsed.origin.length] === '/';
+	if (!hadSlashAfterOrigin && !parsed.search && !parsed.hash) {
+		return targetOrigin + trailing;
+	}
+
+	let rewritten: URL;
+	if (parsed.pathname === '/auth/bootstrap' || parsed.pathname.endsWith('/auth/bootstrap')) {
+		const redirect = parsed.searchParams.get('redirect') ?? parsed.searchParams.get('next');
+		if (redirect) {
+			try {
+				if (redirect.startsWith('/') && !redirect.startsWith('//')) {
+					const candidateRedirect = new URL(redirect, targetOrigin);
+					rewritten = new URL(candidateRedirect.pathname + candidateRedirect.search + candidateRedirect.hash, targetOrigin);
+				} else {
+					const absRedirect = new URL(redirect);
+					const redirectHost = absRedirect.hostname.toLowerCase();
+					if (
+						absRedirect.protocol === 'http:'
+						&& (redirectHost === '127.0.0.1' || redirectHost === 'localhost')
+						&& absRedirect.port === mainHubPort
+					) {
+						rewritten = new URL(absRedirect.pathname + absRedirect.search + absRedirect.hash, targetOrigin);
+					} else {
+						rewritten = new URL(parsed.pathname + parsed.search + parsed.hash, targetOrigin);
+					}
+				}
+			} catch {
+				rewritten = new URL(parsed.pathname + parsed.search + parsed.hash, targetOrigin);
+			}
+		} else {
+			rewritten = new URL(parsed.pathname + parsed.search + parsed.hash, targetOrigin);
+		}
+	} else {
+		rewritten = new URL(parsed.pathname + parsed.search + parsed.hash, targetOrigin);
+	}
+
+	rewritten.searchParams.delete('token');
+	rewritten.searchParams.delete('bootstrap_token');
+	rewritten.searchParams.delete('_aexusBoot');
+	rewritten.searchParams.delete('__aexus_boot');
+	if (rewritten.hash.length > 1) {
+		const hashParams = new URLSearchParams(rewritten.hash.slice(1));
+		if (hashParams.has('t') || hashParams.has('token') || hashParams.has('bootstrap_token')) {
+			hashParams.delete('t');
+			hashParams.delete('token');
+			hashParams.delete('bootstrap_token');
+			const nextHash = hashParams.toString();
+			rewritten.hash = nextHash ? `#${nextHash}` : '';
+		}
+	}
+	const result = rewritten.toString();
+	return (hasHtmlAmp ? result.replace(/&/g, '&amp;') : result) + trailing;
+}
+
+/**
+ * Rewrites Antigravity webview HTML for a single tab so its CSP, Jetski iframe,
+ * and inline health-check script target a dedicated loopback hub origin (such as
+ * the lazy `antigravity-cli` hub) while stripping any main-hub bootstrap wrapper
+ * or auth token parameters so Electron main mints fresh auth against the target hub.
+ */
+export function rewriteAntigravityWebviewHtml(html: string, targetServerUrl: string, defaultServerUrl?: string): string {
+	const targetOrigin = normalizeLoopbackHttpOrigin(targetServerUrl);
+	if (!targetOrigin) {
+		return html;
+	}
+	const mainHub = resolveMainAntigravityHubPort(html, defaultServerUrl);
+	if (!mainHub) {
+		return html;
+	}
+	const hostAndPort = mainHub.port
+		? `http:\\/\\/(?:127\\.0\\.0\\.1|localhost):${escapeRegExp(mainHub.port)}`
+		: `http:\\/\\/(?:127\\.0\\.0\\.1|localhost)(?![:\\d*])`;
+	const scopedHubUrlRe = new RegExp(`${hostAndPort}(?=[/?#"'\`\\s;<>)]|$)(?:[/?#][^\\s"'<>\\\\\`)]*)?`, 'gi');
+	return html.replace(scopedHubUrlRe, match => sanitizeRewrittenAntigravityUrl(match, targetOrigin, mainHub.port));
+}
 
 class ExtHostWebviewView extends Disposable implements vscode.WebviewView {
 
@@ -98,6 +263,10 @@ class ExtHostWebviewView extends Disposable implements vscode.WebviewView {
 	public get webview(): vscode.Webview { return this.#webview; }
 
 	public get viewType(): string { return this.#viewType; }
+
+	/* internal */ _track<T extends IDisposable>(disposable: T): T {
+		return this._register(disposable);
+	}
 
 	/* internal */ _setVisible(visible: boolean) {
 		if (visible === this.#isVisible || this.#isDisposed) {
@@ -482,17 +651,38 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 		let pinnedConvId: string | undefined;
 		let isEditorOwnedAntigravity = false;
 		if (viewType === 'antigravity.panel' && extension.identifier.value.toLowerCase() === 'google.google-antigravity') {
+			const targetServerUrl = normalizeLoopbackHttpOrigin(state?.aexusServerUrl);
+			if (targetServerUrl) {
+				const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(webview), 'html');
+				if (protoDesc?.get && protoDesc?.set) {
+					const origGet = protoDesc.get;
+					const origSet = protoDesc.set;
+					const defaultServerUrl = env.ANTIGRAVITY_SERVER_URL;
+					Object.defineProperty(webview, 'html', {
+						configurable: true,
+						enumerable: protoDesc.enumerable ?? false,
+						get() {
+							return origGet.call(this);
+						},
+						set(value: string) {
+							const rewritten = typeof value === 'string'
+								? rewriteAntigravityWebviewHtml(value, targetServerUrl, defaultServerUrl)
+								: value;
+							origSet.call(this, rewritten);
+						},
+					});
+				}
+			}
 			if (typeof state?.aexusDraft === 'string') {
 				isEditorOwnedAntigravity = true;
 				this._antigravityEditorViews.add(revivedView);
 				const key = `aexus.draft.${state.aexusDraft}`;
-				const binding = new MutableDisposable();
+				const binding = revivedView._track(new MutableDisposable());
 				const bind = () => binding.value = this._storage.bindViewKey(extension.identifier.value, 'lastConversationId', key);
 				bind();
-				revivedView.onDidChangeVisibility(() => {
+				revivedView._track(revivedView.onDidChangeVisibility(() => {
 					if (revivedView.visible) { bind(); } else { binding.clear(); }
-				});
-				revivedView.onDidDispose(() => binding.dispose());
+				}));
 				state = undefined;
 			} else if (typeof state?.aexusConversationId === 'string' && state.aexusConversationId) {
 				isEditorOwnedAntigravity = true;
@@ -502,14 +692,16 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 				this._antigravityPinnedConversation.set(revivedView, convId);
 				this._antigravityViewConversation.set(revivedView, convId);
 				const key = `aexus.conv.${convId}`;
-				const binding = new MutableDisposable();
+				const binding = revivedView._track(new MutableDisposable());
 				const bind = () => binding.value = this._storage.bindViewKey(extension.identifier.value, 'lastConversationId', key);
 				bind();
-				revivedView.onDidChangeVisibility(() => {
+				revivedView._track(revivedView.onDidChangeVisibility(() => {
 					if (revivedView.visible) { bind(); } else { binding.clear(); }
-				});
-				revivedView.onDidDispose(() => binding.dispose());
+				}));
 				state = undefined;
+			} else if (state && typeof state === 'object' && Object.prototype.hasOwnProperty.call(state, 'aexusServerUrl')) {
+				const { aexusServerUrl: _stripped, ...rest } = state as Record<string, unknown>;
+				state = Object.keys(rest).length > 0 ? rest : undefined;
 			}
 		}
 		if (viewType === 'antigravity.panel' && supportsAntigravityTabs(extension)) {
@@ -586,7 +778,7 @@ export class ExtHostWebviewViews implements extHostProtocol.ExtHostWebviewViewsS
 				}
 			};
 			activate();
-			revivedView.onDidChangeVisibility(activate);
+			revivedView._track(revivedView.onDidChangeVisibility(activate));
 			if (pinnedConvId) {
 				panel.startupConversationId = pinnedConvId;
 			} else if (isEditorOwnedAntigravity) {

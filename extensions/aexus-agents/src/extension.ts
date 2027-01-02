@@ -3053,8 +3053,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const token = new vscode.CancellationTokenSource();
 			try {
 				const record = await getRecord(uri, token.token);
-				const nativeUnsupported = record.engine === 'antigravity' && !record.cloudProjectUri
-					&& (record.appDataDir === 'antigravity-cli' || (!record.appDataDir && isLocalCliSession(record.id)));
+				const appDataDir = record.engine === 'antigravity' && !record.cloudProjectUri
+					? (record.appDataDir ?? (isLocalCliSession(record.id) ? 'antigravity-cli' : 'antigravity'))
+					: undefined;
+				const nativeUnsupported = false;
 				return {
 					projectUri: recordProjectUri(record),
 					label: record.label,
@@ -3062,6 +3064,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 					provisional: Boolean(record.provisional),
 					unmaterialized: Boolean(record.unmaterialized),
 					engine: record.engine,
+					...(appDataDir ? { appDataDir } : {}),
 					sessionConfig: getSessionConfig(record),
 					secretary: !!record.secretary,
 					nativeUnsupported,

@@ -14,6 +14,12 @@ import { createDecorator } from '../../instantiation/common/instantiation.js';
 import { ILogService } from '../../log/common/log.js';
 
 export type AntigravityHubBackend = 'language_server' | 'agy';
+export type AntigravityAppDataDir = 'antigravity' | 'antigravity-cli';
+
+export interface IAntigravityHubGeneration {
+	readonly hubKey: AntigravityAppDataDir;
+	readonly generation: string;
+}
 
 export interface IAntigravityHubState {
 	readonly pid: number;
@@ -35,7 +41,11 @@ export const IAntigravityHubDaemonService = createDecorator<IAntigravityHubDaemo
 export interface IAntigravityHubDaemonService {
 	readonly _serviceBrand: undefined;
 	ensureRunning(baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState | undefined>;
-	getCurrentState(): IAntigravityHubState | undefined;
+	ensureRunningForAppDataDir(appDataDir: AntigravityAppDataDir, baseEnv?: NodeJS.ProcessEnv): Promise<string | undefined>;
+	ensureRunningForUrl(rawUrl: string): Promise<void>;
+	getCurrentState(appDataDir?: AntigravityAppDataDir): IAntigravityHubState | undefined;
+	getHubGenerationForUrl?(rawUrl: string): IAntigravityHubGeneration | undefined;
+	getHubGenerationByKey?(hubKey: string): string | undefined;
 	isActive(): Promise<boolean>;
 	isHubUrl(rawUrl: string): boolean;
 	needsBootstrapRedirect(rawUrl: string, resourceType: string): boolean;
@@ -119,8 +129,9 @@ export async function probeLoopbackHttp(port: number, timeoutMs = HEALTH_TIMEOUT
 	});
 }
 
-async function readHubCsrfToken(port: number, timeoutMs: number): Promise<string | undefined> {
-	const daemonJsonPath = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon', `hub_${port}.json`);
+async function readHubCsrfToken(port: number, timeoutMs: number, daemonDir?: string): Promise<string | undefined> {
+	const resolvedDaemonDir = daemonDir || path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+	const daemonJsonPath = path.join(resolvedDaemonDir, `hub_${port}.json`);
 	try {
 		const raw = await fs.readFile(daemonJsonPath, 'utf8');
 		const parsed = JSON.parse(raw) as { csrfToken?: unknown; csrf_token?: unknown };
@@ -241,11 +252,11 @@ async function postHubRpc(
  * detached hub that missed a fresh sign-in in the official Antigravity app), or
  * `undefined` if inconclusive (timeout/network error).
  */
-export async function probeHubHasValidAuth(port: number, timeoutMs = 2500, csrfToken?: string): Promise<boolean | undefined> {
+export async function probeHubHasValidAuth(port: number, timeoutMs = 2500, csrfToken?: string, daemonDir?: string): Promise<boolean | undefined> {
 	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 		return undefined;
 	}
-	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs);
+	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs, daemonDir);
 	if (!csrf) {
 		return undefined;
 	}
@@ -272,11 +283,11 @@ export async function probeHubHasValidAuth(port: number, timeoutMs = 2500, csrfT
  * Probes a running Antigravity hub's GetServerConfiguration RPC to check whether
  * sidecars are enabled (`config.sidecars.enabled === true`).
  */
-export async function probeHubServerConfiguration(port: number, csrfToken?: string, timeoutMs = 2000): Promise<{ sidecarsEnabled: boolean } | undefined> {
+export async function probeHubServerConfiguration(port: number, csrfToken?: string, timeoutMs = 2000, daemonDir?: string): Promise<{ sidecarsEnabled: boolean } | undefined> {
 	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 		return undefined;
 	}
-	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs);
+	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs, daemonDir);
 	if (!csrf) {
 		return undefined;
 	}
@@ -298,11 +309,11 @@ export async function probeHubServerConfiguration(port: number, csrfToken?: stri
  * Returns `true` if any trajectory is running/busy, `false` if confirmed zero running,
  * or `undefined` if inconclusive (caller must treat `undefined` as unsafe to kill).
  */
-export async function probeHubHasRunningConversations(port: number, csrfToken?: string, timeoutMs = 2500): Promise<boolean | undefined> {
+export async function probeHubHasRunningConversations(port: number, csrfToken?: string, timeoutMs = 2500, daemonDir?: string): Promise<boolean | undefined> {
 	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 		return undefined;
 	}
-	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs);
+	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs, daemonDir);
 	if (!csrf) {
 		return undefined;
 	}
@@ -337,11 +348,11 @@ export async function probeHubHasRunningConversations(port: number, csrfToken?: 
  * Mints a fresh single-use UI bootstrap token via `POST /auth/mint` using the hub's
  * CSRF token (no Origin header).
  */
-export async function mintHubBootstrapToken(port: number, allowedOrigin: string, csrfToken?: string, timeoutMs = 2500): Promise<string | undefined> {
+export async function mintHubBootstrapToken(port: number, allowedOrigin: string, csrfToken?: string, timeoutMs = 2500, daemonDir?: string): Promise<string | undefined> {
 	if (!Number.isInteger(port) || port <= 0 || port > 65535) {
 		return undefined;
 	}
-	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs);
+	const csrf = csrfToken || await readHubCsrfToken(port, timeoutMs, daemonDir);
 	if (!csrf) {
 		return undefined;
 	}
@@ -579,21 +590,37 @@ export function matchesWebRequestUrlPattern(pattern: string, url: string): boole
 
 const MAX_SIDECAR_ORIGINS_PER_WEBCONTENTS = 32;
 
+interface ISidecarTokenEntry {
+	readonly token: string;
+	readonly hubKey: string;
+	readonly generation: string | undefined;
+	readonly seq: number;
+}
+
+export type SidecarTokenHubService =
+	Pick<IAntigravityHubDaemonService, 'isHubUrl' | 'getCurrentState'>
+	& Partial<Pick<IAntigravityHubDaemonService, 'getHubGenerationForUrl' | 'getHubGenerationByKey'>>;
+
 /**
  * Tracks per-WebContents loopback sidecar gateway auth tokens observed from
  * hub-parented `subFrame` navigations (`?token=<tok>`), so Electron main can
  * inject `X-Sidecar-Token` on same-origin subresource/API requests inside
  * cross-site nested iframes where Chromium blocks `SameSite=Lax` cookies.
+ *
+ * Storage is keyed by `(webContentsId, hubKey)` -> `Map<sidecarOrigin, entry>`
+ * so IDE (`antigravity`) and CLI (`antigravity-cli`) hubs have independent
+ * origin maps and independent capacity caps; starting, restarting, or filling
+ * one hub's sidecar origins can never overwrite or evict the other hub's tokens.
  */
 export class AntigravitySidecarTokenStore {
-	private readonly _tokens = new Map<number, Map<string, string>>();
-	private _hubGenerationKey: string | undefined;
+	private readonly _tokens = new Map<number, Map<string, Map<string, ISidecarTokenEntry>>>();
+	private _seq = 0;
 
 	recordFromSubFrameRequest(
 		webContentsId: number,
 		rawUrl: string,
 		parentUrl: string | undefined,
-		hubService: Pick<IAntigravityHubDaemonService, 'isHubUrl' | 'getCurrentState'>,
+		hubService: SidecarTokenHubService,
 	): boolean {
 		if (!parentUrl || !hubService.isHubUrl(parentUrl) || hubService.isHubUrl(rawUrl)) {
 			return false;
@@ -611,28 +638,42 @@ export class AntigravitySidecarTokenStore {
 		if (!token) {
 			return false;
 		}
-		this._syncHubGeneration(hubService);
+		const hubGen = this._resolveHubGenerationForUrl(parentUrl, hubService);
+		if (!hubGen) {
+			return false;
+		}
+		this._evictStaleTokensForHub(hubGen.hubKey, hubGen.generation);
 		let perWc = this._tokens.get(webContentsId);
 		const isNewWebContents = !perWc;
 		if (!perWc) {
-			perWc = new Map<string, string>();
+			perWc = new Map<string, Map<string, ISidecarTokenEntry>>();
 			this._tokens.set(webContentsId, perWc);
-		} else if (!perWc.has(origin) && perWc.size >= MAX_SIDECAR_ORIGINS_PER_WEBCONTENTS) {
-			const oldest = perWc.keys().next().value;
+		}
+		let perHub = perWc.get(hubGen.hubKey);
+		if (!perHub) {
+			perHub = new Map<string, ISidecarTokenEntry>();
+			perWc.set(hubGen.hubKey, perHub);
+		} else if (!perHub.has(origin) && perHub.size >= MAX_SIDECAR_ORIGINS_PER_WEBCONTENTS) {
+			const oldest = perHub.keys().next().value;
 			if (oldest !== undefined) {
-				perWc.delete(oldest);
+				perHub.delete(oldest);
 			}
 		}
-		perWc.set(origin, token);
+		perHub.set(origin, {
+			token,
+			hubKey: hubGen.hubKey,
+			generation: hubGen.generation,
+			seq: ++this._seq,
+		});
 		return isNewWebContents;
 	}
 
 	getToken(
 		webContentsId: number,
 		rawUrl: string,
-		hubService: Pick<IAntigravityHubDaemonService, 'isHubUrl' | 'getCurrentState'>,
+		hubService: SidecarTokenHubService,
+		parentHubUrl?: string,
 	): { origin: string; token: string } | undefined {
-		this._syncHubGeneration(hubService);
 		const perWc = this._tokens.get(webContentsId);
 		if (!perWc || perWc.size === 0) {
 			return undefined;
@@ -641,8 +682,41 @@ export class AntigravitySidecarTokenStore {
 		if (!origin) {
 			return undefined;
 		}
-		const token = perWc.get(origin);
-		return token ? { origin, token } : undefined;
+		if (parentHubUrl) {
+			const hubGen = this._resolveHubGenerationForUrl(parentHubUrl, hubService);
+			if (!hubGen) {
+				return undefined;
+			}
+			const entry = perWc.get(hubGen.hubKey)?.get(origin);
+			if (!entry) {
+				return undefined;
+			}
+			if (hubGen.generation !== entry.generation) {
+				this._evictStaleTokensForHub(entry.hubKey, hubGen.generation);
+				return undefined;
+			}
+			return { origin, token: entry.token };
+		}
+		let bestEntry: ISidecarTokenEntry | undefined;
+		const staleHubs: Array<{ hubKey: string; currentGeneration: string | undefined }> = [];
+		for (const [hubKey, perHub] of perWc) {
+			const entry = perHub.get(origin);
+			if (!entry) {
+				continue;
+			}
+			const currentGeneration = this._resolveCurrentGeneration(hubKey, hubService);
+			if (currentGeneration !== entry.generation) {
+				staleHubs.push({ hubKey, currentGeneration });
+				continue;
+			}
+			if (!bestEntry || entry.seq > bestEntry.seq) {
+				bestEntry = entry;
+			}
+		}
+		for (const stale of staleHubs) {
+			this._evictStaleTokensForHub(stale.hubKey, stale.currentGeneration);
+		}
+		return bestEntry ? { origin, token: bestEntry.token } : undefined;
 	}
 
 	deleteWebContents(webContentsId: number): void {
@@ -653,13 +727,86 @@ export class AntigravitySidecarTokenStore {
 		this._tokens.clear();
 	}
 
-	private _syncHubGeneration(hubService: Pick<IAntigravityHubDaemonService, 'getCurrentState'>): void {
-		const state = hubService.getCurrentState();
-		const key = state ? `${state.pid}:${state.port}` : undefined;
-		if (key !== this._hubGenerationKey) {
-			this._tokens.clear();
-			this._hubGenerationKey = key;
+	private _resolveHubGenerationForUrl(
+		parentUrl: string,
+		hubService: SidecarTokenHubService,
+	): { hubKey: string; generation: string | undefined } | undefined {
+		if (hubService.getHubGenerationForUrl) {
+			return hubService.getHubGenerationForUrl(parentUrl);
 		}
+		const state = hubService.getCurrentState();
+		return {
+			hubKey: 'antigravity',
+			generation: state ? `${state.pid}:${state.port}` : undefined,
+		};
+	}
+
+	private _resolveCurrentGeneration(
+		hubKey: string,
+		hubService: SidecarTokenHubService,
+	): string | undefined {
+		if (hubService.getHubGenerationByKey) {
+			return hubService.getHubGenerationByKey(hubKey);
+		}
+		const state = hubService.getCurrentState();
+		return state ? `${state.pid}:${state.port}` : undefined;
+	}
+
+	private _evictStaleTokensForHub(hubKey: string, currentGeneration: string | undefined): void {
+		for (const [wcId, perWc] of this._tokens) {
+			const perHub = perWc.get(hubKey);
+			if (!perHub) {
+				continue;
+			}
+			for (const [origin, entry] of perHub) {
+				if (entry.generation !== currentGeneration) {
+					perHub.delete(origin);
+				}
+			}
+			if (perHub.size === 0) {
+				perWc.delete(hubKey);
+			}
+			if (perWc.size === 0) {
+				this._tokens.delete(wcId);
+			}
+		}
+	}
+}
+
+export function needsHubBootstrapRedirect(
+	state: IAntigravityHubState | undefined,
+	rawUrl: string,
+	resourceType: string,
+	retiredPorts?: ReadonlySet<number>,
+): boolean {
+	if (!state) {
+		return false;
+	}
+	if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
+		return false;
+	}
+	if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
+		return false;
+	}
+	try {
+		const parsed = new URL(rawUrl);
+		const reqPort = Number(parsed.port);
+		const matchesCanonicalOrigin = parsed.origin === state.serverUrl;
+		const matchesCurrentPort = reqPort > 0 && reqPort === state.port;
+		const matchesRetired = !matchesCurrentPort && Boolean(retiredPorts && reqPort > 0 && retiredPorts.has(reqPort));
+		if (!matchesCurrentPort && !matchesRetired) {
+			return false;
+		}
+		if (!state.bootstrapToken) {
+			return true;
+		}
+		const tokenTag = state.bootstrapToken.slice(0, 8);
+		if (matchesCanonicalOrigin && parsed.searchParams.get(BOOT_QUERY_PARAM) === tokenTag) {
+			return false;
+		}
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -670,33 +817,21 @@ export function buildHubBootstrapRedirect(
 	retiredPorts?: ReadonlySet<number>,
 	overrideToken?: string,
 ): string | undefined {
-	if (!state || !state.bootstrapToken) {
+	const effectiveToken = overrideToken || state?.bootstrapToken;
+	if (!state || !effectiveToken) {
 		return undefined;
 	}
-	if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
-		return undefined;
-	}
-	if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
+	if (!needsHubBootstrapRedirect(state, rawUrl, resourceType, retiredPorts)) {
 		return undefined;
 	}
 	try {
 		const parsed = new URL(rawUrl);
-		const reqPort = Number(parsed.port);
-		const matchesCurrent = parsed.origin === state.serverUrl;
-		const matchesRetired = !matchesCurrent && Boolean(retiredPorts && reqPort > 0 && retiredPorts.has(reqPort));
-		if (!matchesCurrent && !matchesRetired) {
-			return undefined;
-		}
-		const tokenTag = state.bootstrapToken.slice(0, 8);
-		if (matchesCurrent && parsed.searchParams.get(BOOT_QUERY_PARAM) === tokenTag) {
-			return undefined;
-		}
-		const hashToken = overrideToken || state.bootstrapToken;
+		const tokenTag = (state.bootstrapToken || effectiveToken).slice(0, 8);
 		const target = new URL(state.serverUrl);
 		target.pathname = parsed.pathname;
 		target.search = parsed.search;
 		target.searchParams.set(BOOT_QUERY_PARAM, tokenTag);
-		target.hash = `t=${encodeURIComponent(hashToken)}`;
+		target.hash = `t=${encodeURIComponent(effectiveToken)}`;
 		return target.toString();
 	} catch {
 		return undefined;
@@ -715,11 +850,14 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 	private _lastBaseEnv: NodeJS.ProcessEnv | undefined;
 	private _watchdog: ReturnType<typeof setInterval> | undefined;
 	private _lastAutoRestartAt = 0;
+	private _cliHub: AntigravityHubDaemonService | undefined;
 
 	constructor(
 		@ILogService private readonly _logService: ILogService,
 		private readonly _stateDirOverride?: string,
 		private readonly _daemonDiscoveryDirOverride?: string,
+		private readonly _appDataDir: AntigravityAppDataDir = 'antigravity',
+		private readonly _cliDaemonDiscoveryDirOverride?: string,
 	) { }
 
 	dispose(): void {
@@ -727,17 +865,40 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			clearInterval(this._watchdog);
 			this._watchdog = undefined;
 		}
+		this._cliHub?.dispose();
+		this._cliHub = undefined;
 	}
 
-	getCurrentState(): IAntigravityHubState | undefined {
+	private _getOrCreateCliHub(): AntigravityHubDaemonService {
+		if (this._appDataDir === 'antigravity-cli') {
+			return this;
+		}
+		if (!this._cliHub) {
+			this._cliHub = new AntigravityHubDaemonService(
+				this._logService,
+				this._stateDirOverride,
+				this._cliDaemonDiscoveryDirOverride,
+				'antigravity-cli',
+			);
+		}
+		return this._cliHub;
+	}
+
+	getCurrentState(appDataDir?: AntigravityAppDataDir): IAntigravityHubState | undefined {
+		if (appDataDir === 'antigravity-cli' && this._appDataDir !== 'antigravity-cli') {
+			return this._cliHub?.getCurrentState();
+		}
 		return this._current;
 	}
 
 	async isActive(): Promise<boolean> {
-		return Boolean(this._current && isProcessAlive(this._current.pid));
+		if (this._current && isProcessAlive(this._current.pid)) {
+			return true;
+		}
+		return Boolean(await this._cliHub?.isActive());
 	}
 
-	isHubUrl(rawUrl: string): boolean {
+	private _isOwnHubUrl(rawUrl: string): boolean {
 		if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
 			return false;
 		}
@@ -748,11 +909,59 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		return port === this._current?.port || port === this._preferredPort || this._retiredPorts.has(port);
 	}
 
-	private _isHubRequestNeedingRecovery(rawUrl: string, resourceType: string): boolean {
+	private _resolveTargetHubForUrl(rawUrl: string): AntigravityHubDaemonService | undefined {
+		if (!rawUrl.startsWith('http://127.0.0.1:') && !rawUrl.startsWith('http://localhost:')) {
+			return undefined;
+		}
+		const port = this._extractLoopbackPort(rawUrl);
+		if (!port) {
+			return undefined;
+		}
+		if (port === this._current?.port) {
+			return this;
+		}
+		if (this._cliHub && port === this._cliHub._current?.port) {
+			return this._cliHub;
+		}
+		if (this._isOwnHubUrl(rawUrl)) {
+			return this;
+		}
+		if (this._cliHub?._isOwnHubUrl(rawUrl)) {
+			return this._cliHub;
+		}
+		return undefined;
+	}
+
+	isHubUrl(rawUrl: string): boolean {
+		return Boolean(this._resolveTargetHubForUrl(rawUrl));
+	}
+
+	getHubGenerationForUrl(rawUrl: string): IAntigravityHubGeneration | undefined {
+		const target = this._resolveTargetHubForUrl(rawUrl);
+		if (!target || !target._current) {
+			return undefined;
+		}
+		return {
+			hubKey: target._appDataDir,
+			generation: `${target._current.pid}:${target._current.port}`,
+		};
+	}
+
+	getHubGenerationByKey(hubKey: string): string | undefined {
+		if (hubKey === this._appDataDir) {
+			return this._current ? `${this._current.pid}:${this._current.port}` : undefined;
+		}
+		if (hubKey === 'antigravity-cli' && this._cliHub) {
+			return this._cliHub._current ? `${this._cliHub._current.pid}:${this._cliHub._current.port}` : undefined;
+		}
+		return undefined;
+	}
+
+	private _isOwnHubRequestNeedingRecovery(rawUrl: string, resourceType: string): boolean {
 		if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
 			return false;
 		}
-		if (!this.isHubUrl(rawUrl)) {
+		if (!this._isOwnHubUrl(rawUrl)) {
 			return false;
 		}
 		if (this._inFlight) {
@@ -765,23 +974,31 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
 			return false;
 		}
-		if (!this.isHubUrl(rawUrl)) {
+		const target = this._resolveTargetHubForUrl(rawUrl);
+		if (!target) {
 			return false;
 		}
-		if (this._isHubRequestNeedingRecovery(rawUrl, resourceType)) {
+		if (target !== this) {
+			return target.needsBootstrapRedirect(rawUrl, resourceType);
+		}
+		if (this._isOwnHubRequestNeedingRecovery(rawUrl, resourceType)) {
 			return true;
 		}
-		return buildHubBootstrapRedirect(this._current, rawUrl, resourceType, this._retiredPorts) !== undefined;
+		return needsHubBootstrapRedirect(this._current, rawUrl, resourceType, this._retiredPorts);
 	}
 
 	async mintBootstrapRedirect(rawUrl: string, resourceType: string): Promise<string | undefined> {
 		if (resourceType !== 'subFrame' && resourceType !== 'mainFrame') {
 			return undefined;
 		}
-		if (!this.isHubUrl(rawUrl)) {
+		const target = this._resolveTargetHubForUrl(rawUrl);
+		if (!target) {
 			return undefined;
 		}
-		if (this._isHubRequestNeedingRecovery(rawUrl, resourceType)) {
+		if (target !== this) {
+			return target.mintBootstrapRedirect(rawUrl, resourceType);
+		}
+		if (this._isOwnHubRequestNeedingRecovery(rawUrl, resourceType)) {
 			await this.ensureRunning(this._lastBaseEnv);
 		}
 		const state = this._current;
@@ -789,7 +1006,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			return undefined;
 		}
 		// Avoid calling /auth/mint if the frame is already bootstrapped for the current hub.
-		if (!buildHubBootstrapRedirect(state, rawUrl, resourceType, this._retiredPorts)) {
+		if (!needsHubBootstrapRedirect(state, rawUrl, resourceType, this._retiredPorts)) {
 			return undefined;
 		}
 		const mintedToken = await this._mintFreshBootstrapToken(state);
@@ -801,25 +1018,32 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			// Legacy agy --hub fallback: reuse static startup bootstrap token.
 			return buildHubBootstrapRedirect(state, rawUrl, resourceType, this._retiredPorts);
 		}
-		return buildHubBootstrapRedirect(state, rawUrl, resourceType, this._retiredPorts, mintedToken);
+		let activeState = state;
+		if (!state.bootstrapToken && this._current?.pid === state.pid && this._current?.port === state.port) {
+			activeState = { ...state, bootstrapToken: mintedToken };
+			this._current = activeState;
+			void this._persistState({ ...activeState, csrfToken: this._csrfToken }).catch(() => { /* best effort */ });
+		}
+		return buildHubBootstrapRedirect(activeState, rawUrl, resourceType, this._retiredPorts, mintedToken);
 	}
 
 	private async _mintFreshBootstrapToken(state: IAntigravityHubState): Promise<string | undefined> {
+		const daemonDir = this._getDaemonDiscoveryDir();
 		const cachedCsrf = this._csrfToken;
-		const csrf = cachedCsrf || await readHubCsrfToken(state.port, HEALTH_TIMEOUT_MS);
+		const csrf = cachedCsrf || await readHubCsrfToken(state.port, HEALTH_TIMEOUT_MS, daemonDir);
 		if (csrf) {
 			this._csrfToken = csrf;
-			const token = await mintHubBootstrapToken(state.port, state.serverUrl, csrf, 2500);
+			const token = await mintHubBootstrapToken(state.port, state.serverUrl, csrf, 2500, daemonDir);
 			if (token) {
 				return token;
 			}
 		}
 		// If cached CSRF token was stale, re-read from daemon discovery JSON and retry once.
 		if (cachedCsrf) {
-			const freshCsrf = await readHubCsrfToken(state.port, HEALTH_TIMEOUT_MS);
+			const freshCsrf = await readHubCsrfToken(state.port, HEALTH_TIMEOUT_MS, daemonDir);
 			if (freshCsrf && freshCsrf !== cachedCsrf) {
 				this._csrfToken = freshCsrf;
-				return mintHubBootstrapToken(state.port, state.serverUrl, freshCsrf, 2500);
+				return mintHubBootstrapToken(state.port, state.serverUrl, freshCsrf, 2500, daemonDir);
 			}
 		}
 		return undefined;
@@ -856,10 +1080,13 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		(this._watchdog as unknown as { unref?(): void } | undefined)?.unref?.();
 	}
 
-	private _recordActiveState(state: IAntigravityHubState, csrfToken?: string): void {
-		const prevPort = this._current?.port ?? this._preferredPort;
+	private _recordActiveState(state: IAntigravityHubState, csrfToken?: string, previousPort?: number): void {
+		const prevPort = previousPort ?? this._current?.port ?? this._preferredPort;
 		if (prevPort && prevPort !== state.port) {
 			this._retiredPorts.add(prevPort);
+		}
+		if (this._preferredPort && this._preferredPort !== state.port) {
+			this._retiredPorts.add(this._preferredPort);
 		}
 		this._retiredPorts.delete(state.port);
 		if (!this._preferredPort) {
@@ -881,22 +1108,30 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (this._daemonDiscoveryDirOverride) {
 			return this._daemonDiscoveryDirOverride;
 		}
-		const envDir = process.env['AEXUS_ANTIGRAVITY_DAEMON_DIR']?.trim();
+		const envDir = this._appDataDir === 'antigravity-cli'
+			? process.env['AEXUS_ANTIGRAVITY_CLI_DAEMON_DIR']?.trim()
+			: process.env['AEXUS_ANTIGRAVITY_DAEMON_DIR']?.trim();
 		if (envDir) {
 			return envDir;
 		}
 		if (this._stateDirOverride) {
-			return path.join(this._stateDirOverride, 'daemon');
+			return path.join(this._stateDirOverride, this._appDataDir === 'antigravity-cli' ? 'daemon-cli' : 'daemon');
 		}
-		return path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+		return path.join(os.homedir(), '.gemini', this._appDataDir, 'daemon');
 	}
 
 	private _getStateFilePath(): string {
-		return path.join(this._getStateDir(), 'antigravity-hub.json');
+		return path.join(
+			this._getStateDir(),
+			this._appDataDir === 'antigravity-cli' ? 'antigravity-cli-hub.json' : 'antigravity-hub.json',
+		);
 	}
 
 	private _getLogFilePath(): string {
-		return path.join(this._getStateDir(), 'antigravity-hub.log');
+		return path.join(
+			this._getStateDir(),
+			this._appDataDir === 'antigravity-cli' ? 'antigravity-cli-hub.log' : 'antigravity-hub.log',
+		);
 	}
 
 	async ensureRunning(baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState | undefined> {
@@ -916,6 +1151,27 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		});
 		this._inFlight = run;
 		return run;
+	}
+
+	async ensureRunningForAppDataDir(appDataDir: AntigravityAppDataDir, baseEnv?: NodeJS.ProcessEnv): Promise<string | undefined> {
+		if (appDataDir !== 'antigravity' && appDataDir !== 'antigravity-cli') {
+			return undefined;
+		}
+		if (appDataDir === 'antigravity-cli') {
+			const cliHub = this._getOrCreateCliHub();
+			const state = await cliHub.ensureRunning(baseEnv ?? this._lastBaseEnv);
+			return state?.serverUrl;
+		}
+		const state = await this.ensureRunning(baseEnv);
+		return state?.serverUrl;
+	}
+
+	async ensureRunningForUrl(rawUrl: string): Promise<void> {
+		const target = this._resolveTargetHubForUrl(rawUrl);
+		if (!target) {
+			return;
+		}
+		await target.ensureRunning(target._lastBaseEnv ?? this._lastBaseEnv);
 	}
 
 	private _toPublicState(persisted: IPersistedAntigravityHubState): IAntigravityHubState {
@@ -944,20 +1200,21 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 
 	private async _ensureRunningInternal(baseEnv?: NodeJS.ProcessEnv): Promise<IAntigravityHubState | undefined> {
 		const lsBinaryPath = await findAntigravityLanguageServerBinary(baseEnv);
+		const daemonDir = this._getDaemonDiscoveryDir();
 		let fallbackHealthyHub: { state: IAntigravityHubState; csrfToken?: string } | undefined;
 		let avoidReclaimingPort: number | undefined;
 		let reclaimCandidatePort: number | undefined;
 
 		// 1. Fast-path: cached daemon still alive, responding, authenticated, and sidecar-capable when language_server is installed.
 		if (this._current && isProcessAlive(this._current.pid) && await probeLoopbackHttp(this._current.port, 800)) {
-			const authOk = await probeHubHasValidAuth(this._current.port, 2000, this._csrfToken);
+			const authOk = await probeHubHasValidAuth(this._current.port, 2000, this._csrfToken, daemonDir);
 			if (authOk === false) {
-				const hasRunning = await probeHubHasRunningConversations(this._current.port, this._csrfToken);
+				const hasRunning = await probeHubHasRunningConversations(this._current.port, this._csrfToken, 2500, daemonDir);
 				if (hasRunning === false) {
-					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) is unauthenticated and idle; restarting to reload credentials.`);
+					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}, app_data_dir=${this._appDataDir}) is unauthenticated and idle; restarting to reload credentials.`);
 					await this._terminateStaleHub(this._current.pid);
 				} else {
-					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
+					this._logService.warn(`[AntigravityHubDaemon] Cached hub at ${this._current.serverUrl} (pid ${this._current.pid}, app_data_dir=${this._appDataDir}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
 					this._ensureWatchdog();
 					return this._current;
 				}
@@ -965,7 +1222,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 				let sidecarsEnabled = this._current.sidecarsEnabled;
 				const isLegacyBackend = this._current.backend !== 'language_server';
 				if (lsBinaryPath && isLegacyBackend && sidecarsEnabled !== true) {
-					const cfg = await probeHubServerConfiguration(this._current.port, this._csrfToken);
+					const cfg = await probeHubServerConfiguration(this._current.port, this._csrfToken, 2000, daemonDir);
 					if (cfg) {
 						sidecarsEnabled = cfg.sidecarsEnabled;
 						if (sidecarsEnabled) {
@@ -980,20 +1237,21 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 					return this._current;
 				}
 				// Upgrade legacy sidecar-less hub to language_server --enable_sidecars safely.
-				const hasRunning = await probeHubHasRunningConversations(this._current.port, this._csrfToken);
+				const hasRunning = await probeHubHasRunningConversations(this._current.port, this._csrfToken, 2500, daemonDir);
 				if (hasRunning === false) {
-					this._logService.info(`[AntigravityHubDaemon] Upgrading idle legacy hub at ${this._current.serverUrl} (pid ${this._current.pid}) to language_server --enable_sidecars.`);
+					this._logService.info(`[AntigravityHubDaemon] Upgrading idle legacy hub at ${this._current.serverUrl} (pid ${this._current.pid}, app_data_dir=${this._appDataDir}) to language_server --enable_sidecars.`);
 					await this._terminateStaleHub(this._current.pid);
 					await this._waitForPortFree(this._current.port);
 				} else {
-					this._logService.info(`[AntigravityHubDaemon] Legacy hub at ${this._current.serverUrl} (pid ${this._current.pid}) has active/unknown conversations; leaving it running and starting language_server --enable_sidecars on a fresh port.`);
+					this._logService.info(`[AntigravityHubDaemon] Legacy hub at ${this._current.serverUrl} (pid ${this._current.pid}, app_data_dir=${this._appDataDir}) has active/unknown conversations; leaving it running and starting language_server --enable_sidecars on a fresh port.`);
 					this._retiredPorts.add(this._current.port);
 					avoidReclaimingPort = this._current.port;
 					fallbackHealthyHub = { state: this._current, csrfToken: this._csrfToken };
 				}
 			}
 		}
-		const preferredPort = this._current?.port ?? this._preferredPort;
+		const previousPort = this._current?.port;
+		const preferredPort = previousPort ?? this._preferredPort;
 		if (preferredPort && !this._preferredPort) {
 			this._preferredPort = preferredPort;
 		}
@@ -1004,23 +1262,23 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (!fallbackHealthyHub) {
 			const persisted = await this._readHealthyPersistedState();
 			if (persisted) {
-				const authOk = await probeHubHasValidAuth(persisted.port, 2500, persisted.csrfToken);
+				const authOk = await probeHubHasValidAuth(persisted.port, 2500, persisted.csrfToken, daemonDir);
 				if (authOk === false) {
-					const hasRunning = await probeHubHasRunningConversations(persisted.port, persisted.csrfToken);
+					const hasRunning = await probeHubHasRunningConversations(persisted.port, persisted.csrfToken, 2500, daemonDir);
 					if (hasRunning === false) {
-						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) is unauthenticated and idle; restarting fresh hub to pick up current login.`);
+						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}, app_data_dir=${this._appDataDir}) is unauthenticated and idle; restarting fresh hub to pick up current login.`);
 						await this._terminateStaleHub(persisted.pid);
 					} else {
-						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
+						this._logService.warn(`[AntigravityHubDaemon] Persisted hub at ${persisted.serverUrl} (pid ${persisted.pid}, app_data_dir=${this._appDataDir}) failed auth probe but has active/indeterminate conversations; keeping it alive.`);
 						const publicState = this._toPublicState(persisted);
-						this._recordActiveState(publicState, persisted.csrfToken);
+						this._recordActiveState(publicState, persisted.csrfToken, previousPort);
 						return publicState;
 					}
 				} else {
 					let sidecarsEnabled = persisted.sidecarsEnabled;
 					const isLegacyBackend = persisted.backend !== 'language_server';
 					if (lsBinaryPath && isLegacyBackend && sidecarsEnabled !== true) {
-						const cfg = await probeHubServerConfiguration(persisted.port, persisted.csrfToken);
+						const cfg = await probeHubServerConfiguration(persisted.port, persisted.csrfToken, 2000, daemonDir);
 						if (cfg) {
 							sidecarsEnabled = cfg.sidecarsEnabled;
 						}
@@ -1032,12 +1290,12 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 					// Only migrate when a legacy non-language_server hub is confirmed to lack sidecars.
 					// Never churn an already-running language_server hub or an inconclusive RPC timeout.
 					if (!lsBinaryPath || !isLegacyBackend || sidecarsEnabled !== false) {
-						this._recordActiveState(publicState, persisted.csrfToken);
-						this._logService.info(`[AntigravityHubDaemon] Reattached to persistent hub at ${publicState.serverUrl} (pid ${publicState.pid}, backend=${publicState.backend ?? 'agy'}, sidecars=${String(publicState.sidecarsEnabled ?? false)}).`);
+						this._recordActiveState(publicState, persisted.csrfToken, previousPort);
+						this._logService.info(`[AntigravityHubDaemon] Reattached to persistent hub at ${publicState.serverUrl} (pid ${publicState.pid}, app_data_dir=${this._appDataDir}, backend=${publicState.backend ?? 'agy'}, sidecars=${String(publicState.sidecarsEnabled ?? false)}).`);
 						return publicState;
 					}
 					// Persisted hub is a legacy sidecar-less agy --hub while language_server is installed.
-					const hasRunning = await probeHubHasRunningConversations(persisted.port, persisted.csrfToken);
+					const hasRunning = await probeHubHasRunningConversations(persisted.port, persisted.csrfToken, 2500, daemonDir);
 					if (hasRunning === false) {
 						this._logService.info(`[AntigravityHubDaemon] Persisted legacy hub at ${persisted.serverUrl} (pid ${persisted.pid}) has zero running conversations; stopping and upgrading to language_server --enable_sidecars.`);
 						await this._terminateStaleHub(persisted.pid);
@@ -1056,7 +1314,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		// 2.5. Discover and adopt an already-running compatible peer Antigravity hub before spawning a duplicate daemon.
 		const adoptedPeer = await this._discoverAdoptablePeerHub(Boolean(lsBinaryPath), lsBinaryPath, avoidReclaimingPort);
 		if (adoptedPeer) {
-			this._recordActiveState(adoptedPeer.state, adoptedPeer.csrfToken);
+			this._recordActiveState(adoptedPeer.state, adoptedPeer.csrfToken, previousPort);
 			return adoptedPeer.state;
 		}
 
@@ -1069,7 +1327,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		if (lsBinaryPath) {
 			try {
 				const { state, csrfToken } = await this._spawnLanguageServerHub(lsBinaryPath, baseEnv, canReclaimPort);
-				this._recordActiveState(state, csrfToken);
+				this._recordActiveState(state, csrfToken, previousPort);
 				return state;
 			} catch (err) {
 				this._logService.warn(`[AntigravityHubDaemon] Failed to start language_server hub, falling back: ${err instanceof Error ? err.message : String(err)}`);
@@ -1077,7 +1335,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		}
 
 		if (fallbackHealthyHub) {
-			this._recordActiveState(fallbackHealthyHub.state, fallbackHealthyHub.csrfToken);
+			this._recordActiveState(fallbackHealthyHub.state, fallbackHealthyHub.csrfToken, previousPort);
 			return fallbackHealthyHub.state;
 		}
 
@@ -1088,7 +1346,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 
 		try {
 			const { state, csrfToken } = await this._spawnAgyHub(agyBinaryPath, baseEnv, canReclaimPort);
-			this._recordActiveState(state, csrfToken);
+			this._recordActiveState(state, csrfToken, previousPort);
 			return state;
 		} catch (err) {
 			this._logService.warn(`[AntigravityHubDaemon] Failed to start persistent hub, falling back to extension-managed hub: ${err instanceof Error ? err.message : String(err)}`);
@@ -1191,7 +1449,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			'--override_user_agent_name', 'antigravity',
 			'--https_server_port', '0',
 			'--http_server_port', String(port),
-			'--app_data_dir', 'antigravity',
+			'--app_data_dir', this._appDataDir,
 			'--api_server_url', LS_API_SERVER_URL,
 			'--cloud_code_endpoint', LS_CLOUD_CODE_ENDPOINT,
 			'--enable_sidecars',
@@ -1243,12 +1501,13 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			throw new Error(`language_server hub on port ${port} did not become healthy before timeout`);
 		}
 
+		const daemonDir = this._getDaemonDiscoveryDir();
 		let bootstrapToken: string | undefined;
 		while (Date.now() < deadline) {
 			if (childExited) {
 				throw new Error(`language_server --enable_sidecars exited before /auth/mint ready (code=${exitCode ?? 'null'})`);
 			}
-			bootstrapToken = await mintHubBootstrapToken(port, serverUrl, csrfToken, 1500);
+			bootstrapToken = await mintHubBootstrapToken(port, serverUrl, csrfToken, 1500, daemonDir);
 			if (bootstrapToken) {
 				break;
 			}
@@ -1259,7 +1518,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			throw new Error(`Timed out waiting for language_server /auth/mint readiness on port ${port}`);
 		}
 
-		const cfg = await probeHubServerConfiguration(port, csrfToken, 2000);
+		const cfg = await probeHubServerConfiguration(port, csrfToken, 2000, daemonDir);
 		const sidecarsEnabled = cfg?.sidecarsEnabled ?? true;
 
 		const state: IAntigravityHubState = {
@@ -1310,7 +1569,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 		let exitCode: number | null = null;
 		let child: ReturnType<typeof spawn>;
 		try {
-			child = spawn(binaryPath, ['--hub', `--hub-port=${port}`, '--app_data_dir=antigravity'], {
+			child = spawn(binaryPath, ['--hub', `--hub-port=${port}`, `--app_data_dir=${this._appDataDir}`], {
 				cwd: os.homedir(),
 				env: childEnv,
 				detached: true,
@@ -1369,8 +1628,9 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			throw new Error(`agy --hub on port ${port} did not become healthy before timeout`);
 		}
 
-		const csrfToken = await readHubCsrfToken(port, HEALTH_TIMEOUT_MS);
-		const cfg = await probeHubServerConfiguration(port, csrfToken, 2000);
+		const daemonDir = this._getDaemonDiscoveryDir();
+		const csrfToken = await readHubCsrfToken(port, HEALTH_TIMEOUT_MS, daemonDir);
+		const cfg = await probeHubServerConfiguration(port, csrfToken, 2000, daemonDir);
 		const state: IAntigravityHubState = {
 			pid,
 			port,
@@ -1458,14 +1718,14 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 				: typeof parsed.csrf_token === 'string'
 					? parsed.csrf_token
 					: undefined;
-			const csrfToken = rawCsrf || await readHubCsrfToken(port, HEALTH_TIMEOUT_MS);
-			const authOk = await probeHubHasValidAuth(port, 2000, csrfToken);
+			const csrfToken = rawCsrf || await readHubCsrfToken(port, HEALTH_TIMEOUT_MS, daemonDir);
+			const authOk = await probeHubHasValidAuth(port, 2000, csrfToken, daemonDir);
 			if (authOk === false) {
 				this._logService.info(`[AntigravityHubDaemon] Skipping unauthenticated peer hub at http://127.0.0.1:${port} (pid ${pid}); leaving peer untouched.`);
 				continue;
 			}
 
-			const cfg = await probeHubServerConfiguration(port, csrfToken, 2000);
+			const cfg = await probeHubServerConfiguration(port, csrfToken, 2000, daemonDir);
 			const sidecarsEnabled = cfg?.sidecarsEnabled;
 			if (requireSidecars && sidecarsEnabled !== true) {
 				this._logService.info(`[AntigravityHubDaemon] Skipping legacy sidecar-less peer hub at http://127.0.0.1:${port} (pid ${pid}, sidecars=${String(sidecarsEnabled ?? 'unknown')}); leaving standalone peer untouched.`);
@@ -1473,7 +1733,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 			}
 
 			const serverUrl = `http://127.0.0.1:${port}`;
-			const mintedToken = await mintHubBootstrapToken(port, serverUrl, csrfToken, 2000);
+			const mintedToken = await mintHubBootstrapToken(port, serverUrl, csrfToken, 2000, daemonDir);
 			const backend: AntigravityHubBackend = sidecarsEnabled === true ? 'language_server' : 'agy';
 			const state: IAntigravityHubState = {
 				pid,
@@ -1518,7 +1778,7 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 				} catch { /* ignore unreadable peer file */ }
 			}
 			if (livePeers.length > 0) {
-				this._logService.info(`[AntigravityHubDaemon] Detected peer Antigravity hub instance(s) sharing app_data_dir=antigravity: ${livePeers.join(', ')}.`);
+				this._logService.info(`[AntigravityHubDaemon] Detected peer Antigravity hub instance(s) sharing app_data_dir=${this._appDataDir}: ${livePeers.join(', ')}.`);
 			}
 		} catch { /* ignore */ }
 	}
@@ -1528,8 +1788,9 @@ export class AntigravityHubDaemonService implements IAntigravityHubDaemonService
 	 * so the first Antigravity tab does not block ~3-5s on cold auth startup.
 	 */
 	private _warmAuthInBackground(port: number, csrfToken?: string): void {
+		const daemonDir = this._getDaemonDiscoveryDir();
 		void (async () => {
-			const csrf = csrfToken || await readHubCsrfToken(port, 4000);
+			const csrf = csrfToken || await readHubCsrfToken(port, 4000, daemonDir);
 			if (!csrf) {
 				return;
 			}

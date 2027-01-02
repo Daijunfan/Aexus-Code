@@ -4,33 +4,40 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
+import { CancellationToken } from '../../../../../base/common/cancellation.js';
 import { Emitter, Event } from '../../../../../base/common/event.js';
+import { observableValue } from '../../../../../base/common/observable.js';
 import { URI } from '../../../../../base/common/uri.js';
+import { mock } from '../../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../base/test/common/utils.js';
+import { ExtensionIdentifier } from '../../../../../platform/extensions/common/extensions.js';
 import { IAgentHostEnablementService } from '../../../../../platform/agentHost/common/agentHostEnablementService.js';
 import { IWorkspaceContextService, toWorkspaceFolder } from '../../../../../platform/workspace/common/workspace.js';
 import { ADE_REGISTERED_ENGINES } from '../../../../../platform/ade/common/adeModels.js';
 import { ICommandService } from '../../../../../platform/commands/common/commands.js';
 import { INotificationService } from '../../../../../platform/notification/common/notification.js';
-import { IExtensionService } from '../../../../services/extensions/common/extensions.js';
+import { IExtensionService, nullExtensionDescription } from '../../../../services/extensions/common/extensions.js';
 import { INotebookDocumentService } from '../../../../services/notebook/common/notebookDocumentService.js';
 import { IWorkspaceEditingService } from '../../../../services/workspaces/common/workspaceEditing.js';
 import { workbenchInstantiationService } from '../../../../test/browser/workbenchTestServices.js';
 import { tryHandleExistingCodexOpen, tryHandleExistingCodexOpenWith } from '../../../../browser/parts/editor/editorCommands.js';
+import { IChatWidget, IChatWidgetService } from '../../../chat/browser/chat.js';
 import { ChatEditorInput } from '../../../chat/browser/widgetHosts/editor/chatEditorInput.js';
 import { IChatService } from '../../../chat/common/chatService/chatService.js';
 import { IChatSessionItemsDelta, IChatSessionsService } from '../../../chat/common/chatSessionsService.js';
+import { IChatModel, IChatModelInputState } from '../../../chat/common/model/chatModel.js';
 import { CustomEditorInput } from '../../../customEditor/browser/customEditorInput.js';
 import { ICustomEditorService } from '../../../customEditor/common/customEditor.js';
-import { IOverlayWebview } from '../../../webview/browser/webview.js';
+import { IOverlayWebview, IWebviewService } from '../../../webview/browser/webview.js';
 import { OverlayWebview } from '../../../webview/browser/overlayWebview.js';
+import { IWebviewViewService } from '../../../webviewView/browser/webviewViewService.js';
 import { isModeSpecificEditor } from '../../../workbenchMode/browser/workbenchMode.contribution.js';
 import { IProjectNavigationService } from '../../../files/browser/projectNavigationService.js';
-import { clearRemoteNativeUnsupportedForTest, codexEditorResource, isRemoteNativeUnsupported, markCodexWebviewReady, markExplicitBuiltInChatFallback, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, navigateCodexEditorToConversation, openNativeEditor, openRemoteConversation, resetCodexWebviewReady, sanitizeCodexConversationId } from '../../browser/adeNativeEditor.js';
+import { clearRemoteNativeUnsupportedForTest, codexEditorResource, isExplicitBuiltInChatFallback, isRemoteNativeUnsupported, markCodexWebviewReady, markExplicitBuiltInChatFallback, markRemoteNativeUnsupported, nativeRemoteRequest, nativeSessionResource, navigateCodexEditorToConversation, openNativeEditor, openRemoteConversation, resetCodexWebviewReady, sanitizeCodexConversationId } from '../../browser/adeNativeEditor.js';
 import { buildOmniJumpItems } from '../../browser/adeOmniJump.js';
 import { piSessionMatches } from '../../browser/adePiEditor.js';
 import { switchAgentProject } from '../../browser/adeProjectManagement.js';
-import { AdeExtensionWebviewEditorInput, AdeExtensionWebviewEditorSerializer } from '../../browser/adeSessionEditor.js';
+import { AdeExtensionWebviewEditorInput, AdeExtensionWebviewEditorPane, AdeExtensionWebviewEditorSerializer, registerAntigravityHubEnsurer } from '../../browser/adeSessionEditor.js';
 import { AdeSessionsService, IAdeSessionsService, openAgentSessionInEditor, sessionKey } from '../../browser/adeSessionsService.js';
 import { AdePageTab } from '../../browser/adePageTab.js';
 import { EditorInput } from '../../../../common/editor/editorInput.js';
@@ -170,17 +177,634 @@ suite('Native session tabs', () => {
 		assert.deepStrictEqual(calls, ['warn', 'workbench.extensions.search']);
 	});
 
-	test('local antigravity-cli sessions fall back to built-in ChatEditorInput instead of native hub webview', async () => {
+	test('Antigravity nativeUnsupported falls back to ChatEditorInput while antigravity-cli opens native Jetski with aexusServerUrl', async () => {
 		const inst = workbenchInstantiationService(undefined, store);
 		const folder = URI.file('/Users/djf/Library/Application Support/OldGames/PVZ-Agents');
-		const resource = URI.from({ scheme: 'aexus-antigravity', path: '/54c36810-e243-499b-ac15-fd1bee5c99e8' });
-		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string) => {
+		const unsupportedResource = URI.from({ scheme: 'aexus-antigravity', path: '/54c36810-e243-499b-ac15-fd1bee5c99e8' });
+		const cliId = '90d5aee5-4c4b-4615-8824-fd7023c1f0dd';
+		const cliResource = URI.from({ scheme: 'aexus-antigravity', path: '/' + cliId });
+
+		const openedInputs: EditorInput[] = [];
+		inst.stub(IEditorService, {
+			openEditor: (async (input: EditorInput) => {
+				openedInputs.push(input);
+				return undefined;
+			}) as unknown as IEditorService['openEditor'],
+		});
+		inst.stub(IEditorGroupsService, { groups: [], activeGroup: undefined as unknown as IEditorGroup, onDidChangeActiveGroup: Event.None });
+		inst.stub(IAdeSessionsService, { onDidChangeEngines: Event.None, getEngineName: () => 'Google Antigravity' });
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => undefined });
+		inst.stub(IExtensionService, {
+			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }],
+			getExtension: async (id: string) => id === 'google.google-antigravity'
+				? { ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }
+				: undefined,
+			activateById: async () => undefined,
+			activateByEvent: async () => undefined,
+		});
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string, resource?: URI) => {
 			if (command === 'aexus.agentEngines.info') {
-				return { resource, nativeId: '54c36810-e243-499b-ac15-fd1bee5c99e8', projectUri: folder, nativeUnsupported: true } as T;
+				if (resource?.toString() === unsupportedResource.toString()) {
+					return { resource, nativeId: '54c36810-e243-499b-ac15-fd1bee5c99e8', projectUri: folder, nativeUnsupported: true } as T;
+				}
+				if (resource?.toString() === cliResource.toString()) {
+					return { resource, nativeId: cliId, projectUri: folder, label: 'Nexus-PM', nativeUnsupported: false, appDataDir: 'antigravity-cli' } as T;
+				}
 			}
 			return undefined as T;
 		});
-		assert.strictEqual(await openNativeEditor(inst, 'aexus-antigravity', folder, { resource, nativeId: '54c36810-e243-499b-ac15-fd1bee5c99e8' }), false);
+
+		// 1. nativeUnsupported: true still falls back cleanly to built-in ChatEditorInput.
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-antigravity', folder, { resource: unsupportedResource, nativeId: '54c36810-e243-499b-ac15-fd1bee5c99e8' }), false);
+
+		// 2. antigravity-cli with CLI hub startup failure falls back gracefully to ChatEditorInput.
+		const failReg = registerAntigravityHubEnsurer(async () => undefined);
+		try {
+			assert.strictEqual(await openNativeEditor(inst, 'aexus-antigravity', folder, { resource: cliResource, nativeId: cliId, label: 'Nexus-PM' }), false);
+			assert.strictEqual(openedInputs.length, 0);
+		} finally {
+			failReg.dispose();
+		}
+
+		// 3. antigravity-cli with healthy CLI hub opens AdeExtensionWebviewEditorInput preserving appDataDir across serialization.
+		const ensuredDirs: string[] = [];
+		const okReg = store.add(registerAntigravityHubEnsurer(async dir => {
+			ensuredDirs.push(dir);
+			return 'http://127.0.0.1:55111';
+		}));
+		assert.strictEqual(await openNativeEditor(inst, 'aexus-antigravity', folder, { resource: cliResource, nativeId: cliId, label: 'Nexus-PM' }), true);
+		assert.deepStrictEqual(ensuredDirs, ['antigravity-cli']);
+		assert.strictEqual(openedInputs.length, 1);
+		const nativeInput = store.add(openedInputs[0] as AdeExtensionWebviewEditorInput);
+		assert.ok(nativeInput instanceof AdeExtensionWebviewEditorInput);
+		assert.strictEqual(nativeInput.conversation.appDataDir, 'antigravity-cli');
+		const codec = new AdeExtensionWebviewEditorSerializer();
+		const revived = store.add(codec.deserialize(inst, codec.serialize(nativeInput)!) as AdeExtensionWebviewEditorInput);
+		assert.strictEqual(revived.conversation.appDataDir, 'antigravity-cli');
+
+		// 4. AdeExtensionWebviewEditorPane.showSurface passes aexusServerUrl in overlay.state for antigravity-cli.
+		let createdOverlayState: string | undefined;
+		inst.stub(IWebviewService, {
+			createWebviewOverlay: () => {
+				const fakeOverlay = new class extends mock<IOverlayWebview>() {
+					private _state: string | undefined;
+					override get state() { return this._state; }
+					override set state(val: string | undefined) { this._state = val; createdOverlayState = val; }
+					override claim() { }
+					override release() { }
+					override setAnchorElement() { }
+					override focus() { }
+					override dispose() { }
+				}();
+				return fakeOverlay;
+			},
+		});
+		inst.stub(IWebviewViewService, {
+			resolve: async () => undefined,
+		});
+		const fakeGroup = {
+			id: 1,
+			editors: [nativeInput] as EditorInput[],
+			getIndexOfEditor: (e: EditorInput) => e === nativeInput ? 0 : -1,
+			isSticky: () => false,
+			openEditor: async () => undefined,
+			closeEditor: async () => true,
+		} as unknown as IEditorGroup;
+		const pane = store.add(inst.createInstance(AdeExtensionWebviewEditorPane, fakeGroup));
+		const hostEl = document.createElement('div');
+		(pane as unknown as { createEditor(el: HTMLElement): void; container: HTMLElement; hasArea: boolean; current: AdeExtensionWebviewEditorInput }).createEditor(hostEl);
+		(pane as unknown as { hasArea: boolean; current: AdeExtensionWebviewEditorInput }).hasArea = true;
+		(pane as unknown as { current: AdeExtensionWebviewEditorInput }).current = nativeInput;
+		await (pane as unknown as { showSurface(input: AdeExtensionWebviewEditorInput, token: CancellationToken): Promise<void> }).showSurface(nativeInput, CancellationToken.None);
+		assert.deepStrictEqual(JSON.parse(createdOverlayState!), { aexusConversationId: cliId, aexusServerUrl: 'http://127.0.0.1:55111' });
+
+		// 4b. If a surface was previously mounted on the IDE hub (serverUrl === undefined), showSurface must release & recreate it for the CLI hub.
+		const previousOverlay = nativeInput.surface.overlay;
+		nativeInput.surface.serverUrl = undefined;
+		createdOverlayState = undefined;
+		await (pane as unknown as { showSurface(input: AdeExtensionWebviewEditorInput, token: CancellationToken): Promise<void> }).showSurface(nativeInput, CancellationToken.None);
+		assert.notStrictEqual(nativeInput.surface.overlay, previousOverlay, 'stale IDE-hub overlay (serverUrl=undefined) must be replaced when CLI hub URL resolves');
+		assert.strictEqual(nativeInput.surface.serverUrl, 'http://127.0.0.1:55111');
+		assert.deepStrictEqual(JSON.parse(createdOverlayState!), { aexusConversationId: cliId, aexusServerUrl: 'http://127.0.0.1:55111' });
+
+		// 5. Restored antigravity-cli native tab whose CLI hub fails downgrades to ChatEditorInput marked explicit fallback (no ping-pong).
+		okReg.dispose();
+		const downgradeReg = store.add(registerAntigravityHubEnsurer(async () => undefined));
+		const downgradedOpened: EditorInput[] = [];
+		let closedNative = false;
+		const downgradeGroup = {
+			id: 2,
+			editors: [revived] as EditorInput[],
+			getIndexOfEditor: (e: EditorInput) => e === revived ? 0 : -1,
+			isSticky: () => true,
+			openEditor: async (e: EditorInput) => { downgradedOpened.push(e); return undefined; },
+			closeEditor: async (e: EditorInput) => { if (e === revived) { closedNative = true; } return true; },
+		} as unknown as IEditorGroup;
+		const pane2 = store.add(inst.createInstance(AdeExtensionWebviewEditorPane, downgradeGroup));
+		await (pane2 as unknown as { showSurface(input: AdeExtensionWebviewEditorInput, token: CancellationToken): Promise<void> }).showSurface(revived, CancellationToken.None);
+		assert.strictEqual(downgradedOpened.length, 1);
+		assert.ok(downgradedOpened[0] instanceof ChatEditorInput);
+		assert.strictEqual(isExplicitBuiltInChatFallback(downgradedOpened[0]), true);
+		assert.strictEqual(closedNative, true);
+		store.add(downgradedOpened[0]);
+		downgradeReg.dispose();
+	});
+
+	test('AdeSessionsService auto-upgrades idle restored antigravity-cli ChatEditorInput in place without interrupting drafts/streaming or retrying failed hub', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = URI.file('/qa/Nexus');
+		const cliId = '90d5aee5-4c4b-4615-8824-fd7023c1f0dd';
+		const cliResource = URI.from({ scheme: 'aexus-antigravity', path: '/' + cliId });
+
+		const otherTab = store.add(new class extends EditorInput {
+			readonly resource = URI.file('/qa/Nexus/README.md');
+			override get typeId() { return 'test.other'; }
+			override getName() { return 'README.md'; }
+		}());
+		const restoredChat = store.add(inst.createInstance(ChatEditorInput, cliResource, { title: { preferred: 'Nexus-PM' } }));
+
+		const editorsList: EditorInput[] = [otherTab, restoredChat];
+		let activeEditor: EditorInput | undefined = restoredChat;
+		const stickyEditors = new Set<EditorInput>([restoredChat]);
+		const closedEditors: EditorInput[] = [];
+		const activeEditorChanged = store.add(new Emitter<void>());
+
+		const group: Partial<IEditorGroup> & { pageHidden: boolean } = {
+			id: 1,
+			pageHidden: false,
+			get editors() { return editorsList; },
+			get activeEditor() { return activeEditor; },
+			getIndexOfEditor: (e: EditorInput) => editorsList.indexOf(e),
+			isSticky: (e: EditorInput) => stickyEditors.has(e),
+			stickEditor: (e: EditorInput) => { stickyEditors.add(e); },
+			moveEditor: (e: EditorInput, _target: IEditorGroup, opts?: { index?: number }) => {
+				const from = editorsList.indexOf(e);
+				if (from >= 0 && opts?.index !== undefined) {
+					editorsList.splice(from, 1);
+					editorsList.splice(opts.index, 0, e);
+				}
+				return true;
+			},
+			openEditor: async (e: EditorInput) => {
+				if (!editorsList.includes(e)) { editorsList.push(e); }
+				activeEditor = e;
+				return undefined;
+			},
+			closeEditor: async (e: EditorInput) => {
+				const idx = editorsList.indexOf(e);
+				if (idx >= 0) { editorsList.splice(idx, 1); }
+				closedEditors.push(e);
+				return true;
+			},
+		};
+
+		inst.stub(IEditorGroupsService, {
+			groups: [group as IEditorGroup],
+			activeGroup: group as IEditorGroup,
+			getGroup: (id: number) => id === 1 ? group as IEditorGroup : undefined,
+		});
+		inst.stub(IEditorService, {
+			get activeEditor() { return activeEditor; },
+			get activeEditorPane() { return { group: group as IEditorGroup } as never; },
+			get editors() { return editorsList; },
+			onDidActiveEditorChange: activeEditorChanged.event,
+			onDidVisibleEditorsChange: Event.None,
+			onDidEditorsChange: Event.None,
+			openEditor: (async (e: EditorInput) => {
+				if (!editorsList.includes(e)) { editorsList.push(e); }
+				activeEditor = e;
+				store.add(e);
+				return undefined;
+			}) as unknown as IEditorService['openEditor'],
+			closeEditor: async ({ editor }: { editor: EditorInput }) => {
+				await group.closeEditor!(editor);
+			},
+		});
+		inst.stub(IChatSessionsService, {
+			onDidChangeSessionItems: Event.None,
+			onDidChangeItemsProviders: Event.None,
+		});
+		inst.stub(IExtensionService, {
+			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }],
+			getExtension: async (id: string) => id === 'google.google-antigravity'
+				? { ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }
+				: undefined,
+			activateById: async () => undefined,
+			onDidChangeExtensions: Event.None,
+			whenInstalledExtensionsRegistered: async () => true,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => undefined });
+
+		let infoCalls = 0;
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string) => {
+			if (command === 'aexus.agentEngines.info') {
+				infoCalls++;
+				return {
+					resource: cliResource,
+					nativeId: cliId,
+					projectUri: folder,
+					label: 'Nexus-PM',
+					nativeUnsupported: false,
+					appDataDir: 'antigravity-cli',
+				} as T;
+			}
+			return undefined as T;
+		});
+
+		const requestInProgress = observableValue('requestInProgress', false);
+		const inputState = observableValue<IChatModelInputState | undefined>('inputState', {
+			inputText: 'unsent draft',
+			attachments: [],
+			mode: { id: 'agent', kind: undefined },
+		} as unknown as IChatModelInputState);
+		let composerDraft = 'unsent draft';
+		inst.stub(IChatWidgetService, {
+			getWidgetBySessionResource: () => ({
+				getInput: () => composerDraft,
+				viewModel: {
+					model: {
+						requestInProgress,
+						inputModel: { state: inputState },
+						getPendingRequests: () => [],
+					},
+				},
+			}) as unknown as IChatWidget,
+		});
+
+		const hubReg = store.add(registerAntigravityHubEnsurer(async () => 'http://127.0.0.1:55111'));
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidRenameSession: Event.None,
+			onDidChangeSessionTitle: Event.None,
+			getEngineName: () => 'Google Antigravity',
+			getSessionTitle: (r: URI) => service.getSessionTitle(r),
+			getIcon: () => undefined,
+		});
+
+		// 1. Busy (unsent draft) -> MUST NOT upgrade ChatEditorInput.
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(activeEditor, restoredChat, 'must not interrupt ChatEditorInput with unsent draft');
+		assert.strictEqual(closedEditors.length, 0);
+
+		// 2. Streaming -> STILL must not upgrade.
+		composerDraft = '';
+		inputState.set({ inputText: '', attachments: [], mode: { id: 'agent', kind: undefined } } as unknown as IChatModelInputState, undefined);
+		requestInProgress.set(true, undefined);
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(activeEditor, restoredChat, 'must not interrupt ChatEditorInput while streaming');
+
+		// 3. Idle -> upgrades in-place to AdeExtensionWebviewEditorInput preserving index=1, sticky=true, title='Nexus-PM', appDataDir='antigravity-cli'.
+		requestInProgress.set(false, undefined);
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.ok(activeEditor instanceof AdeExtensionWebviewEditorInput, 'idle antigravity-cli ChatEditorInput must upgrade to native webview');
+		assert.strictEqual(editorsList.indexOf(activeEditor), 1, 'upgraded tab must preserve original tab index');
+		assert.strictEqual(stickyEditors.has(activeEditor), true, 'upgraded tab must preserve sticky state');
+		assert.strictEqual(activeEditor.getName(), 'Nexus-PM');
+		assert.strictEqual(activeEditor.conversation.appDataDir, 'antigravity-cli');
+		assert.deepStrictEqual(closedEditors, [restoredChat]);
+
+		// 4. If CLI hub fails, restoreCompleted prevents infinite retry loops on that ChatEditorInput.
+		hubReg.dispose();
+		const failHubReg = store.add(registerAntigravityHubEnsurer(async () => undefined));
+		const failedChat = store.add(inst.createInstance(ChatEditorInput, cliResource, { title: { preferred: 'Nexus-PM' } }));
+		editorsList.splice(0, editorsList.length, failedChat);
+		activeEditor = failedChat;
+		const callsBefore = infoCalls;
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(activeEditor, failedChat);
+		assert.strictEqual(infoCalls, callsBefore + 1);
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(infoCalls, callsBefore + 1, 'failed CLI hub upgrade must not infinite-retry');
+		failHubReg.dispose();
+	});
+
+	test('antigravity-cli upgrade guards second-check downgrade, detached attachments/mid-upgrade streaming, preview tab/title preservation, and updateSurface cancellation', async () => {
+		const inst = workbenchInstantiationService(undefined, store);
+		const folder = URI.file('/qa/Nexus');
+		const cliId = '90d5aee5-4c4b-4615-8824-fd7023c1f0dd';
+		const cliResource = URI.from({ scheme: 'aexus-antigravity', path: '/' + cliId });
+
+		// 1. Detached ChatEditorInput with live model + attachment-only input blocks upgrade even when no widget is mounted.
+		const reqInProgress = observableValue('requestInProgress', false);
+		const detachedInputState = observableValue<IChatModelInputState | undefined>('inputState', {
+			inputText: '',
+			attachments: [{ id: 'att-1' } as never],
+			mode: { id: 'agent', kind: undefined },
+		} as unknown as IChatModelInputState);
+		const fakeChatModel = new class extends mock<IChatModel>() {
+			override readonly sessionResource = cliResource;
+			override readonly title = 'Custom Tab Name';
+			override readonly hasCustomTitle = false;
+			override readonly requestInProgress = reqInProgress;
+			override readonly onDidChange = Event.None;
+			override readonly inputModel = { state: detachedInputState } as unknown as IChatModel['inputModel'];
+			override getPendingRequests() { return []; }
+		}();
+		inst.stub(IChatService, {
+			acquireOrLoadSession: async () => ({ object: fakeChatModel, dispose: () => { } }),
+			getSession: () => undefined,
+			getSessionTitle: () => 'Custom Tab Name',
+		});
+		inst.stub(IChatSessionsService, {
+			getChatSessionContribution: () => undefined,
+			getAllChatSessionContributions: () => [],
+			onDidChangeSessionItems: Event.None,
+			onDidChangeItemsProviders: Event.None,
+		});
+		inst.stub(IChatWidgetService, { getWidgetBySessionResource: () => undefined });
+
+		const previewChat = store.add(inst.createInstance(ChatEditorInput, cliResource, { title: { preferred: 'Custom Tab Name' } }));
+		await previewChat.resolve();
+		assert.strictEqual(previewChat.hasLiveModel(), true);
+		assert.strictEqual(previewChat.canReleaseIdleModel(), false, 'attachment-only live model must block release & upgrade');
+
+		const leadingTab = store.add(new class extends EditorInput {
+			readonly resource = URI.file('/qa/Nexus/a.ts');
+			override get typeId() { return 'test.leading'; }
+			override getName() { return 'a.ts'; }
+		}());
+		const editorsList: EditorInput[] = [leadingTab, previewChat];
+		let activeEditor: EditorInput | undefined = previewChat;
+		const pinnedSet = new Set<EditorInput>([leadingTab]); // previewChat at index 1 is UNPINNED!
+		const openOptionsLog: Array<{ editor: EditorInput; pinned?: boolean; index?: number }> = [];
+		const closedLog: EditorInput[] = [];
+		let moveEditorCalls = 0;
+
+		const group: Partial<IEditorGroup> & { pageHidden: boolean } = {
+			id: 1,
+			pageHidden: false,
+			get editors() { return editorsList; },
+			get activeEditor() { return activeEditor; },
+			getIndexOfEditor: (e: EditorInput) => editorsList.indexOf(e),
+			isSticky: () => false,
+			isPinned: (e: EditorInput) => pinnedSet.has(e),
+			moveEditor: (e: EditorInput, _target: IEditorGroup, opts?: { index?: number; pinned?: boolean }) => {
+				moveEditorCalls++;
+				// Mirror real EditorGroupView.moveEditor: unconditionally pins!
+				pinnedSet.add(e);
+				const from = editorsList.indexOf(e);
+				if (from >= 0 && opts?.index !== undefined) {
+					editorsList.splice(from, 1);
+					editorsList.splice(opts.index, 0, e);
+				}
+				return true;
+			},
+			openEditor: async (e: EditorInput, opts?: { pinned?: boolean; index?: number }) => {
+				openOptionsLog.push({ editor: e, pinned: opts?.pinned, index: opts?.index });
+				if (opts?.pinned) { pinnedSet.add(e); }
+				if (!editorsList.includes(e)) {
+					if (opts?.index !== undefined && opts.index >= 0 && opts.index <= editorsList.length) {
+						editorsList.splice(opts.index, 0, e);
+					} else {
+						editorsList.push(e);
+					}
+				}
+				activeEditor = e;
+				return { input: e } as never;
+			},
+			closeEditor: async (e: EditorInput) => {
+				const idx = editorsList.indexOf(e);
+				if (idx >= 0) { editorsList.splice(idx, 1); }
+				closedLog.push(e);
+				return true;
+			},
+		};
+
+		inst.stub(IEditorGroupsService, {
+			groups: [group as IEditorGroup],
+			activeGroup: group as IEditorGroup,
+			getGroup: (id: number) => id === 1 ? group as IEditorGroup : undefined,
+			onDidChangeActiveGroup: Event.None,
+		});
+		let editorOpenCalls = 0;
+		inst.stub(IEditorService, {
+			get activeEditor() { return activeEditor; },
+			get activeEditorPane() { return { group: group as IEditorGroup } as never; },
+			get editors() { return editorsList; },
+			onDidActiveEditorChange: Event.None,
+			onDidVisibleEditorsChange: Event.None,
+			onDidEditorsChange: Event.None,
+			openEditor: (async (e: EditorInput, opts?: { pinned?: boolean; index?: number }) => {
+				editorOpenCalls++;
+				openOptionsLog.push({ editor: e, pinned: opts?.pinned, index: opts?.index });
+				if (opts?.pinned) {
+					pinnedSet.add(e);
+				} else {
+					// Mirror real EditorGroupModel: opening an unpinned preview replaces & disposes existing unpinned preview!
+					const existingPreviewIdx = editorsList.findIndex(item => !pinnedSet.has(item));
+					if (existingPreviewIdx >= 0 && editorsList[existingPreviewIdx] !== e) {
+						const [evicted] = editorsList.splice(existingPreviewIdx, 1);
+						evicted.dispose();
+					}
+				}
+				if (!editorsList.includes(e)) {
+					if (opts?.index !== undefined && opts.index >= 0 && opts.index <= editorsList.length) {
+						editorsList.splice(opts.index, 0, e);
+					} else {
+						editorsList.push(e);
+					}
+				}
+				activeEditor = e;
+				store.add(e);
+				return { input: e } as never;
+			}) as unknown as IEditorService['openEditor'],
+			closeEditor: async ({ editor }: { editor: EditorInput }) => {
+				await group.closeEditor!(editor);
+			},
+		});
+		inst.stub(IExtensionService, {
+			extensions: [{ ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }],
+			getExtension: async (id: string) => id === 'google.google-antigravity'
+				? { ...nullExtensionDescription, identifier: new ExtensionIdentifier('google.google-antigravity'), version: '1.14.0' }
+				: undefined,
+			activateById: async () => undefined,
+			activateByEvent: async () => undefined,
+			onDidChangeExtensions: Event.None,
+			whenInstalledExtensionsRegistered: async () => true,
+		});
+		inst.stub(IProjectNavigationService, { bindCodingAgentProject: () => undefined });
+		inst.stub(ICommandService, {}, 'executeCommand', async <T>(command: string) => {
+			if (command === 'aexus.agentEngines.info') {
+				return {
+					resource: cliResource,
+					nativeId: cliId,
+					projectUri: folder,
+					label: 'Provider label',
+					nativeUnsupported: false,
+					appDataDir: 'antigravity-cli',
+				} as T;
+			}
+			return undefined as T;
+		});
+
+		let hubEnsureHook: (() => void) | undefined;
+		const hubReg = store.add(registerAntigravityHubEnsurer(async () => {
+			hubEnsureHook?.();
+			return 'http://127.0.0.1:55111';
+		}));
+		let providerTitle: string | undefined = 'Provider label';
+		let isCustomTitle = false;
+		const service = store.add(inst.createInstance(AdeSessionsService));
+		inst.stub(IAdeSessionsService, {
+			onDidChangeEngines: Event.None,
+			onDidRenameSession: Event.None,
+			onDidChangeSessionTitle: Event.None,
+			getEngineName: () => 'Google Antigravity',
+			getSessionTitle: () => providerTitle,
+			isCustomSessionTitle: () => isCustomTitle,
+			getIcon: () => undefined,
+		});
+
+		// Detached attachment-only draft blocks upgrade!
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.strictEqual(activeEditor, previewChat, 'detached attachment-only ChatEditorInput must NOT upgrade');
+		assert.strictEqual(closedLog.length, 0);
+
+		// 2. Clear attachment, but start streaming DURING async CLI hub startup -> shouldCommit() aborts BEFORE editors.openEditor so previewChat is NEVER disposed!
+		detachedInputState.set({ inputText: '', attachments: [], mode: { id: 'agent', kind: undefined } } as unknown as IChatModelInputState, undefined);
+		hubEnsureHook = () => { reqInProgress.set(true, undefined); };
+		editorOpenCalls = 0;
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		hubEnsureHook = undefined;
+		assert.strictEqual(editorOpenCalls, 0, 'shouldCommit() must abort BEFORE editors.openEditor so previewChat is never evicted');
+		assert.strictEqual(previewChat.isDisposed(), false, 'previewChat must remain undisposed when streaming starts during async open');
+		assert.strictEqual(activeEditor, previewChat, 'mid-upgrade streaming must keep original ChatEditorInput active');
+
+		// 3. Stop streaming -> upgrades unpinned previewChat at index=1 preserving pinned=false (0 moveEditor calls!) and existing title 'Custom Tab Name' over non-custom 'Provider label'!
+		reqInProgress.set(false, undefined);
+		openOptionsLog.length = 0;
+		closedLog.length = 0;
+		moveEditorCalls = 0;
+		(service as unknown as { providerGeneration: number }).providerGeneration++;
+		service.syncTitles();
+		await new Promise<void>(resolve => setTimeout(resolve, 25));
+		assert.ok(activeEditor instanceof AdeExtensionWebviewEditorInput);
+		assert.strictEqual(editorsList.indexOf(activeEditor), 1, 'upgraded preview tab must land at original index=1');
+		assert.strictEqual(pinnedSet.has(activeEditor), false, 'preview/unpinned tab must stay unpinned after upgrade');
+		assert.strictEqual(moveEditorCalls, 0, 'unpinned preview upgrade must NOT call moveEditor (which unconditionally pins)');
+		assert.strictEqual(activeEditor.getName(), 'Custom Tab Name', 'preserved tab title must beat non-custom provider label');
+		// Explicit user rename (isCustomSessionTitle === true) overrides preserved label cleanly:
+		providerTitle = 'User Renamed Title';
+		isCustomTitle = true;
+		assert.strictEqual(activeEditor.getName(), 'User Renamed Title', 'explicit custom rename must take precedence');
+
+		// 4. Second-check CLI hub failure inside showSurface(): existingChat at index=0 (sticky=true, pinned=true) stays at index=0 with sticky=true & marked fallback!
+		hubReg.dispose();
+		let ensureCount = 0;
+		const flakyHubReg = store.add(registerAntigravityHubEnsurer(async () => {
+			ensureCount++;
+			return ensureCount === 1 ? 'http://127.0.0.1:55111' : undefined;
+		}));
+		const existingChat = store.add(inst.createInstance(ChatEditorInput, cliResource, { title: { preferred: 'Nexus-PM' } }));
+		const spacerTab = store.add(new class extends EditorInput {
+			readonly resource = URI.file('/qa/Nexus/b.ts');
+			override get typeId() { return 'test.spacer'; }
+			override getName() { return 'b.ts'; }
+		}());
+		const editors2: EditorInput[] = [existingChat, spacerTab];
+		let active2: EditorInput | undefined = existingChat;
+		const closed2: EditorInput[] = [];
+		const group2OpenCalls: Array<{ editor: EditorInput; index?: number; sticky?: boolean; pinned?: boolean }> = [];
+		const group2: Partial<IEditorGroup> & { pageHidden: boolean } = {
+			id: 2,
+			pageHidden: false,
+			get editors() { return editors2; },
+			get activeEditor() { return active2; },
+			getIndexOfEditor: (e: EditorInput) => editors2.indexOf(e),
+			isSticky: (e: EditorInput) => e === existingChat,
+			isPinned: (e: EditorInput) => e === existingChat || e === spacerTab,
+			openEditor: async (e: EditorInput, opts?: { index?: number; sticky?: boolean; pinned?: boolean }) => {
+				group2OpenCalls.push({ editor: e, index: opts?.index, sticky: opts?.sticky, pinned: opts?.pinned });
+				if (e === existingChat) {
+					active2 = existingChat;
+					return { input: existingChat } as never;
+				}
+				editors2.push(e);
+				active2 = e;
+				return { input: e } as never;
+			},
+			closeEditor: async (e: EditorInput) => {
+				const idx = editors2.indexOf(e);
+				if (idx >= 0) { editors2.splice(idx, 1); }
+				closed2.push(e);
+				return true;
+			},
+		};
+		const pane2 = store.add(inst.createInstance(AdeExtensionWebviewEditorPane, group2 as IEditorGroup));
+		const fakeSessions: Partial<IAdeSessionsService> = {
+			openNativeEditor: async () => {
+				ensureCount++;
+				assert.strictEqual(ensureCount, 1);
+				const nativeInput = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'google.google-antigravity', 'aexus-antigravity', {
+					projectId: folder.toString(), session: cliResource.toString(), nativeId: cliId, label: 'Nexus-PM', appDataDir: 'antigravity-cli',
+				}));
+				await group2.openEditor!(nativeInput); // placed at index 2 (not sticky)
+				// showSurface runs second ensure check -> fails -> downgrades cleanly to existingChat in-place!
+				await (pane2 as unknown as { showSurface(input: AdeExtensionWebviewEditorInput, token: CancellationToken): Promise<void> }).showSurface(nativeInput, CancellationToken.None);
+				return true;
+			},
+		};
+		inst.stub(IEditorGroupsService, {
+			groups: [group2 as IEditorGroup],
+			activeGroup: group2 as IEditorGroup,
+			getGroup: (id: number) => id === 2 ? group2 as IEditorGroup : undefined,
+			onDidChangeActiveGroup: Event.None,
+		});
+		await openAgentSessionInEditor(inst, { activeEditor: active2, closeEditor: async () => undefined } as unknown as IEditorService, {
+			resource: cliResource, nativeId: cliId, projectUri: folder, label: 'Nexus-PM', appDataDir: 'antigravity-cli',
+		}, fakeSessions as IAdeSessionsService);
+		assert.strictEqual(active2, existingChat, 'second-check CLI hub failure must keep original ChatEditorInput open');
+		assert.strictEqual(editors2.indexOf(existingChat), 0, 'existingChat must stay at its original index=0');
+		const reactivateCall = group2OpenCalls.find(c => c.editor === existingChat);
+		assert.ok(reactivateCall, 'downgrade must reactivate existingChat directly without creating a duplicate');
+		assert.strictEqual(reactivateCall!.index, undefined, 'downgrade must NOT pass nativeInput index when reactivating existingChat');
+		assert.strictEqual(reactivateCall!.sticky, true, 'downgrade must preserve existingChat sticky=true');
+		assert.strictEqual(reactivateCall!.pinned, true, 'downgrade must preserve existingChat pinned=true');
+		assert.ok(!closed2.includes(existingChat), 'openAgentSessionInEditor must NEVER close original ChatEditorInput after downgrade');
+		assert.strictEqual(isExplicitBuiltInChatFallback(existingChat), true, 'reused fallback ChatEditorInput must be marked explicit fallback');
+		flakyHubReg.dispose();
+
+		// 5. updateSurface(true) followed immediately by detach() cancels CTS so stale async showSurface does not mount an overlay.
+		let resolveGate!: (val: string | undefined) => void;
+		const slowHubReg = store.add(registerAntigravityHubEnsurer(() => new Promise<string | undefined>(resolve => { resolveGate = resolve; })));
+		let overlaysCreated = 0;
+		inst.stub(IWebviewService, {
+			createWebviewOverlay: () => {
+				overlaysCreated++;
+				return new class extends mock<IOverlayWebview>() {
+					override claim() { }
+					override release() { }
+					override setAnchorElement() { }
+					override focus() { }
+					override dispose() { }
+				}();
+			},
+		});
+		const slowInput = store.add(inst.createInstance(AdeExtensionWebviewEditorInput, 'antigravity', 'antigravity.panel', 'google.google-antigravity', 'aexus-antigravity', {
+			projectId: folder.toString(), session: cliResource.toString(), nativeId: cliId, label: 'Nexus-PM', appDataDir: 'antigravity-cli',
+		}));
+		const pane3 = store.add(inst.createInstance(AdeExtensionWebviewEditorPane, group2 as IEditorGroup));
+		(pane3 as unknown as { createEditor(el: HTMLElement): void; hasArea: boolean; current: AdeExtensionWebviewEditorInput }).createEditor(document.createElement('div'));
+		(pane3 as unknown as { hasArea: boolean; current: AdeExtensionWebviewEditorInput }).hasArea = true;
+		(pane3 as unknown as { current: AdeExtensionWebviewEditorInput }).current = slowInput;
+		(pane3 as unknown as { updateSurface(v: boolean): void }).updateSurface(true);
+		await new Promise<void>(resolve => setTimeout(resolve, 10));
+		pane3.clearInput();
+		resolveGate('http://127.0.0.1:55111');
+		await new Promise<void>(resolve => setTimeout(resolve, 15));
+		assert.strictEqual(overlaysCreated, 0, 'cancelled updateSurface CTS must prevent stale async completion from mounting overlay');
+		slowHubReg.dispose();
 	});
 
 	test('Windows SSH hosts and hosts without aexus-code-server fall back to built-in ChatEditorInput', async () => {
@@ -580,10 +1204,18 @@ suite('Native session tabs', () => {
 
 		let nativeOpened = 0;
 		let allowNative = true;
+		const fakeNative = store.add(new class extends EditorInput {
+			readonly resource = URI.from({ scheme: 'aexus-native', authority: 'aexus+bupt208', path: '/demo', query: 'claude', fragment: 'e548a845-1695-4083-9498-a259a24e9214' });
+			readonly sessionResource = resource;
+			override get typeId() { return 'workbench.input.adeRemote'; }
+			override getName() { return 'cyber-VNC'; }
+		}());
 		const sessionsStub: Partial<IAdeSessionsService> = {
 			openNativeEditor: async () => {
 				if (!allowNative) { return false; }
 				nativeOpened++;
+				editors.push(fakeNative);
+				active = fakeNative;
 				return true;
 			},
 		};
@@ -596,7 +1228,8 @@ suite('Native session tabs', () => {
 		// When native is ineligible (openNativeEditor returns false), focus the existing ChatEditorInput.
 		allowNative = false;
 		const fallbackChat = store.add(inst.createInstance(ChatEditorInput, resource, { title: { preferred: 'cyber-VNC' } }));
-		editors.push(fallbackChat);
+		editors.splice(0, editors.length, fallbackChat);
+		active = fallbackChat;
 		await openAgentSessionInEditor(inst, { openEditor: async () => undefined } as unknown as IEditorService, session, sessionsStub as IAdeSessionsService);
 		assert.deepStrictEqual(openedInGroup, [fallbackChat]);
 	});

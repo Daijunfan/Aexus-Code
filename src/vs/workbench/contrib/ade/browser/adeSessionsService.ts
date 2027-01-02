@@ -36,7 +36,7 @@ import { IEditorGroup, IEditorGroupsService } from '../../../services/editor/com
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { IExtensionService } from '../../../services/extensions/common/extensions.js';
 import { WebviewInput } from '../../webviewPanel/browser/webviewEditorInput.js';
-import { editorCodexHostQuery, isExplicitBuiltInChatFallback, isProvisionalDraftEditor, nativeSessionResource, navigateCodexEditorToConversation, normalizeCodexHostQuery, openNativeEditor } from './adeNativeEditor.js';
+import { editorCodexHostQuery, isExplicitBuiltInChatFallback, isProvisionalDraftEditor, markExplicitBuiltInChatFallback, nativeSessionResource, navigateCodexEditorToConversation, normalizeCodexHostQuery, openNativeEditor } from './adeNativeEditor.js';
 import { AdeSessionSelection, AdeSessionTree } from './adeSessionTree.js';
 import { IChatWidgetService } from '../../chat/browser/chat.js';
 import { ChatEditorInput } from '../../chat/browser/widgetHosts/editor/chatEditorInput.js';
@@ -118,6 +118,12 @@ export interface IAdeEngineSession extends IAdeSession {
 	readonly provisional?: boolean;
 	readonly unmaterialized?: boolean;
 	readonly nativeUnsupported?: boolean;
+	readonly appDataDir?: 'antigravity' | 'antigravity-cli';
+	readonly pinned?: boolean;
+	readonly sticky?: boolean;
+	readonly index?: number;
+	readonly preserveLabel?: boolean;
+	readonly shouldCommit?: () => boolean;
 	readonly running?: boolean;
 	readonly waiting?: boolean;
 	readonly externalTurn?: boolean;
@@ -251,17 +257,41 @@ export async function borrowSingletonSessionEditor(
 }
 
 function isChatEditorBusy(instantiation: IInstantiationService, input: ChatEditorInput, resource: URI): boolean {
-	if (input.isDirty()) {
+	if (input.isDirty() || input.showConfirm()) {
+		return true;
+	}
+	if (input.hasLiveModel() && !input.canReleaseIdleModel()) {
 		return true;
 	}
 	const chatWidgets = instantiation.invokeFunction(accessor => {
 		try { return accessor.get(IChatWidgetService); } catch { return undefined; }
 	});
 	const widget = chatWidgets?.getWidgetBySessionResource(resource);
+	const inputState = widget?.viewModel?.model.inputModel.state.get();
 	return Boolean(
-		widget?.getInput()
+		widget?.getInput().trim()
+		|| inputState?.inputText?.trim()
+		|| inputState?.attachments.length
 		|| widget?.viewModel?.model.requestInProgress.get()
 		|| widget?.viewModel?.model.getPendingRequests().length
+	);
+}
+
+function safeEditorName(editor: EditorInput): string | undefined {
+	try {
+		return editor.getName();
+	} catch {
+		return undefined;
+	}
+}
+
+function isGenuineNativeReplacement(candidate: EditorInput | undefined, oldChat: ChatEditorInput, resource: URI): boolean {
+	return Boolean(
+		candidate
+		&& !candidate.isDisposed()
+		&& candidate !== oldChat
+		&& !(candidate instanceof ChatEditorInput)
+		&& sessionKey(candidate) === resource.toString()
 	);
 }
 
@@ -288,7 +318,10 @@ export async function openAgentSessionInEditor(
 	const hiddenPageGroups = allGroups.filter(group => !isGroupOnCurrentPage(group));
 
 	const resolveNativeUpgradeTarget = async () => {
-		const needsInfo = (!session.nativeId && !session.unmaterialized) || !session.projectUri || session.provisional;
+		const needsInfo = (!session.nativeId && !session.unmaterialized)
+			|| !session.projectUri
+			|| session.provisional
+			|| (session.resource.scheme === 'aexus-antigravity' && !session.appDataDir);
 		const info = needsInfo
 			? await Promise.resolve(instantiation.invokeFunction(accessor => {
 				try {
@@ -303,8 +336,9 @@ export async function openAgentSessionInEditor(
 		const nativeId = session.nativeId ?? info?.nativeId;
 		const unmaterialized = session.unmaterialized ?? info?.unmaterialized;
 		const projectUri = session.projectUri ?? (info?.projectUri ? URI.revive(info.projectUri) : undefined);
+		const appDataDir = session.appDataDir ?? info?.appDataDir;
 		const eligible = Boolean(sessions?.openNativeEditor && !secretary && !nativeUnsupported && (nativeId || unmaterialized));
-		return { eligible, info, projectUri };
+		return { eligible, info, projectUri, appDataDir };
 	};
 
 	let onHiddenPage: { group: IEditorGroup; editor: EditorInput } | undefined;
@@ -317,17 +351,59 @@ export async function openAgentSessionInEditor(
 		const onCurrentPage = findSessionInGroups(currentPageGroups, key, session.codexHostQuery);
 		if (onCurrentPage) {
 			if (sessions?.openNativeEditor && onCurrentPage.editor instanceof ChatEditorInput && !session.secretary && !session.nativeUnsupported) {
-				const { eligible, info, projectUri } = await resolveNativeUpgradeTarget();
+				const { eligible, info, projectUri, appDataDir } = await resolveNativeUpgradeTarget();
 				if (eligible && !isChatEditorBusy(instantiation, onCurrentPage.editor, session.resource)) {
+					const oldChat = onCurrentPage.editor;
+					const originalIndex = typeof onCurrentPage.group.getIndexOfEditor === 'function' ? onCurrentPage.group.getIndexOfEditor(oldChat) : -1;
+					const wasSticky = Boolean(onCurrentPage.group.isSticky?.(oldChat));
+					const wasPinned = typeof onCurrentPage.group.isPinned === 'function' ? onCurrentPage.group.isPinned(oldChat) : true;
+					const existingLabel = safeEditorName(oldChat);
+					const preserveExistingLabel = Boolean(existingLabel && !isGenericSessionTitle(existingLabel));
+					const preservedLabel = preserveExistingLabel
+						? existingLabel
+						: (session.label || info?.label || existingLabel);
 					const upgraded = await sessions.openNativeEditor(
 						session.resource.scheme,
 						projectUri,
-						{ ...info, ...session, ...(projectUri ? { projectUri } : {}), resource: session.resource },
+						{
+							...info,
+							...session,
+							label: preservedLabel,
+							preserveLabel: preserveExistingLabel,
+							pinned: wasPinned,
+							sticky: wasSticky,
+							...(originalIndex >= 0 ? { index: originalIndex } : {}),
+							shouldCommit: () => !oldChat.isDisposed() && !isChatEditorBusy(instantiation, oldChat, session.resource),
+							...(projectUri ? { projectUri } : {}),
+							...(appDataDir ? { appDataDir } : {}),
+							resource: session.resource,
+						},
 						isCurrent,
 					);
 					if (upgraded) {
-						if (!isChatEditorBusy(instantiation, onCurrentPage.editor, session.resource)) {
-							await closeEditorSafely(editors, onCurrentPage.group, onCurrentPage.editor);
+						const activeAfter = onCurrentPage.group.activeEditor ?? editors.activeEditor;
+						if (!activeAfter || !isGenuineNativeReplacement(activeAfter, oldChat, session.resource)) {
+							return;
+						}
+						if (!oldChat.isDisposed() && isChatEditorBusy(instantiation, oldChat, session.resource)) {
+							await closeEditorSafely(editors, onCurrentPage.group, activeAfter);
+							await onCurrentPage.group.openEditor(oldChat, { pinned: wasPinned });
+							return;
+						}
+						const activeIndex = typeof onCurrentPage.group.getIndexOfEditor === 'function'
+							? onCurrentPage.group.getIndexOfEditor(activeAfter)
+							: -1;
+						if (activeIndex >= 0) {
+							if (wasSticky && !onCurrentPage.group.isSticky?.(activeAfter)) {
+								onCurrentPage.group.stickEditor?.(activeAfter);
+							}
+							// Never call moveEditor on unpinned preview tabs: EditorGroupView.moveEditor unconditionally pins.
+							if (wasPinned && originalIndex >= 0 && activeIndex !== originalIndex && typeof onCurrentPage.group.moveEditor === 'function') {
+								onCurrentPage.group.moveEditor(activeAfter, onCurrentPage.group, { index: originalIndex, pinned: true, sticky: wasSticky });
+							}
+						}
+						if (!oldChat.isDisposed()) {
+							await closeEditorSafely(editors, onCurrentPage.group, oldChat);
 						}
 						return;
 					}
@@ -701,6 +777,7 @@ export class AdeSessionsService implements IAdeSessionsService {
 			...(session.nativeId ? { nativeId: session.nativeId } : {}),
 			...(session.provisional !== undefined ? { provisional: session.provisional } : {}),
 			...(session.unmaterialized !== undefined ? { unmaterialized: session.unmaterialized } : {}),
+			...(session.appDataDir ? { appDataDir: session.appDataDir } : {}),
 			...(session.codexHostQuery !== undefined ? { codexHostQuery: session.codexHostQuery } : {}),
 			...(session.customLabel ? { customLabel: true } : {}),
 			...(session.updated ? { updated: session.updated } : {}),
@@ -840,7 +917,10 @@ export class AdeSessionsService implements IAdeSessionsService {
 			if (this.editors.activeEditor === input) {
 				const retries = (this.missingInfoRetries.get(input) ?? 0) + 1;
 				this.missingInfoRetries.set(input, retries);
-				const delay = retries <= 5 ? 500 : 5000;
+				if (retries > 3) {
+					return;
+				}
+				const delay = 500;
 				this.restoreAttempts.set(input, { retryAt: Date.now() + delay, gen: this.providerGeneration });
 				this.restoreRetryScheduler.schedule(delay);
 			}
@@ -855,9 +935,39 @@ export class AdeSessionsService implements IAdeSessionsService {
 		if ((!info.nativeId && !info.unmaterialized) || !projectUri || ![Schemas.file, AEXUS_SSH_SCHEME].includes(projectUri.scheme) || this.editors.activeEditor !== input) {
 			return;
 		}
+		const groupsService = this.instantiation.invokeFunction(accessor => {
+			try { return accessor.get(IEditorGroupsService); } catch { return undefined; }
+		});
+		const sourceGroup = (groupId !== undefined ? groupsService?.getGroup(groupId) : undefined)
+			?? groupsService?.groups.find(g => g.editors.includes(input));
+		if (sourceGroup && !isGroupOnCurrentPage(sourceGroup)) {
+			return;
+		}
 		if (isChatEditorBusy(this.instantiation, input, resource)) { return; }
-		const opened = await this.openNativeEditor(resource.scheme, projectUri, { ...info, projectUri, resource });
+		const originalIndex = sourceGroup && typeof sourceGroup.getIndexOfEditor === 'function' ? sourceGroup.getIndexOfEditor(input) : -1;
+		const wasSticky = Boolean(sourceGroup?.isSticky?.(input));
+		const wasPinned = sourceGroup && typeof sourceGroup.isPinned === 'function' ? sourceGroup.isPinned(input) : true;
+		const existingLabel = safeEditorName(input);
+		const preserveExistingLabel = Boolean(existingLabel && !isGenericSessionTitle(existingLabel));
+		const preservedLabel = preserveExistingLabel
+			? existingLabel
+			: (info.label || existingLabel);
+		const opened = await this.openNativeEditor(resource.scheme, projectUri, {
+			...info,
+			label: preservedLabel,
+			preserveLabel: preserveExistingLabel,
+			pinned: wasPinned,
+			sticky: wasSticky,
+			...(originalIndex >= 0 ? { index: originalIndex } : {}),
+			shouldCommit: () => !this.disposed && !input.isDisposed() && this.editors.activeEditor === input && !isChatEditorBusy(this.instantiation, input, resource),
+			projectUri,
+			resource,
+		});
 		if (!opened) {
+			if (info.appDataDir === 'antigravity-cli' && !isChatEditorBusy(this.instantiation, input, resource) && !input.isDisposed() && this.editors.activeEditor === input) {
+				this.restoreCompleted.add(input);
+				return;
+			}
 			if (projectUri.scheme === AEXUS_SSH_SCHEME) {
 				const sshCtx = await this.commands.executeCommand<{ readonly os?: string } | undefined>('aexus.ade.getCloudHostSshContext', projectUri.authority).catch(() => undefined);
 				if (sshCtx?.os === 'windows') {
@@ -866,12 +976,43 @@ export class AdeSessionsService implements IAdeSessionsService {
 			}
 			return;
 		}
-		const transferred = isEqual(nativeSessionResource(this.editors.activeEditor), resource);
-		if (transferred) {
-			this.restoreCompleted.add(input);
-			this.restoreRetryScheduler.cancel();
-			if (groupId !== undefined && !isChatEditorBusy(this.instantiation, input, resource)) {
+		const upgraded = sourceGroup?.activeEditor ?? this.editors.activeEditor;
+		if (!upgraded || !isGenuineNativeReplacement(upgraded, input, resource)) {
+			if (upgraded instanceof ChatEditorInput) {
+				markExplicitBuiltInChatFallback(upgraded);
+				markExplicitBuiltInChatFallback(input);
+				this.restoreCompleted.add(input);
+			}
+			return;
+		}
+		if (!input.isDisposed() && isChatEditorBusy(this.instantiation, input, resource)) {
+			if (sourceGroup) {
+				await closeEditorSafely(this.editors, sourceGroup, upgraded);
+				await sourceGroup.openEditor(input, { pinned: wasPinned });
+			} else if (groupId !== undefined) {
+				await this.editors.closeEditor({ editor: upgraded, groupId }, { preserveFocus: true });
+			}
+			return;
+		}
+		this.restoreCompleted.add(input);
+		this.restoreRetryScheduler.cancel();
+		const upgradedIndex = sourceGroup && typeof sourceGroup.getIndexOfEditor === 'function'
+			? sourceGroup.getIndexOfEditor(upgraded)
+			: -1;
+		if (sourceGroup && upgradedIndex >= 0) {
+			if (wasSticky && !sourceGroup.isSticky?.(upgraded)) {
+				sourceGroup.stickEditor?.(upgraded);
+			}
+			// Never call moveEditor on unpinned preview tabs: EditorGroupView.moveEditor unconditionally pins.
+			if (wasPinned && originalIndex >= 0 && upgradedIndex !== originalIndex && typeof sourceGroup.moveEditor === 'function') {
+				sourceGroup.moveEditor(upgraded, sourceGroup, { index: originalIndex, pinned: true, sticky: wasSticky });
+			}
+		}
+		if (!input.isDisposed()) {
+			if (groupId !== undefined) {
 				await this.editors.closeEditor({ editor: input, groupId });
+			} else if (sourceGroup) {
+				await closeEditorSafely(this.editors, sourceGroup, input);
 			}
 		}
 	}

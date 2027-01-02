@@ -21,6 +21,7 @@ import {
 	isProcessAlive,
 	matchesWebRequestUrlPattern,
 	mintHubBootstrapToken,
+	needsHubBootstrapRedirect,
 	probeHubHasRunningConversations,
 	probeHubServerConfiguration,
 } from '../../node/antigravityHubDaemon.js';
@@ -694,6 +695,590 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
 			if (hubServer) {
 				hubServer.closeAllConnections();
 				await new Promise<void>(resolve => hubServer!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test('lazily starts isolated antigravity-cli hub on demand and routes multi-hub URLs independently', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-dual-test-'));
+		const ideDaemonDir = path.join(tmpDir, 'daemon-ide');
+		const cliDaemonDir = path.join(tmpDir, 'daemon-cli');
+		await fs.mkdir(ideDaemonDir, { recursive: true });
+		await fs.mkdir(cliDaemonDir, { recursive: true });
+
+		let service: AntigravityHubDaemonService | undefined;
+		const spawnedPids = new Set<number>();
+
+		try {
+			const mockLsPath = path.join(tmpDir, 'mock_dual_ls');
+			const mockLsScript = `#!${process.execPath}
+const http = require('http');
+const args = process.argv.slice(2);
+if (!args.includes('--enable_sidecars') || args.includes('--allow_all_sidecars') || args.includes('--csrf_token')) {
+	process.exit(42);
+}
+const portIdx = args.indexOf('--http_server_port');
+const port = portIdx >= 0 ? Number(args[portIdx + 1]) : 0;
+const appDataIdx = args.indexOf('--app_data_dir');
+const appDataDir = appDataIdx >= 0 ? args[appDataIdx + 1] : '';
+const csrf = process.env.ANTIGRAVITY_SERVER_CSRF_TOKEN || '';
+if (!port || !csrf || !appDataDir) {
+	process.exit(43);
+}
+let mintSeq = 0;
+const server = http.createServer((req, res) => {
+	let body = '';
+	req.setEncoding('utf8');
+	req.on('data', c => body += c);
+	req.on('end', () => {
+		if (req.url === '/' && req.method === 'GET') {
+			res.writeHead(200, { 'Content-Type': 'text/html' });
+			res.end('<html>' + appDataDir + '</html>');
+			return;
+		}
+		if (req.url === '/app-data-dir' && req.method === 'GET') {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ appDataDir }));
+			return;
+		}
+		if (req.url === '/exit-now' && req.method === 'GET') {
+			server.close(() => process.exit(0));
+			setImmediate(() => process.exit(0));
+			return;
+		}
+		if (req.headers['x-codeium-csrf-token'] !== csrf) {
+			res.writeHead(403);
+			res.end('bad-csrf');
+			return;
+		}
+		if (req.url === '/auth/mint') {
+			mintSeq++;
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ bootstrapToken: appDataDir.replace(/[^a-z]/g, '') + 'boot' + String(mintSeq).padStart(4, '0') }));
+			return;
+		}
+		if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ config: { sidecars: { enabled: true } } }));
+			return;
+		}
+		if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+			res.writeHead(200, { 'Content-Type': 'application/json' });
+			res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+});
+server.listen(port, '127.0.0.1');
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`;
+			await fs.writeFile(mockLsPath, mockLsScript, { mode: 0o700 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir, ideDaemonDir, 'antigravity', cliDaemonDir);
+			const env = { ...process.env, AEXUS_ANTIGRAVITY_LS_PATH: mockLsPath };
+
+			// 1. Default ensureRunning() starts ONLY the IDE hub — CLI hub stays lazy.
+			const ideState = await service.ensureRunning(env);
+			assert.ok(ideState, 'expected IDE hub to start');
+			spawnedPids.add(ideState.pid);
+			assert.strictEqual(service.getCurrentState('antigravity')?.port, ideState.port);
+			assert.strictEqual(service.getCurrentState('antigravity-cli'), undefined, 'CLI hub must remain lazy until requested');
+
+			const filesBeforeCli = await fs.readdir(tmpDir);
+			assert.ok(filesBeforeCli.includes('antigravity-hub.json'));
+			assert.ok(filesBeforeCli.includes('antigravity-hub.log'));
+			assert.ok(!filesBeforeCli.includes('antigravity-cli-hub.json'), 'CLI hub state must not exist before demand');
+			assert.ok(!filesBeforeCli.includes('antigravity-cli-hub.log'), 'CLI hub log must not exist before demand');
+
+			// 2. On-demand ensureRunningForAppDataDir('antigravity-cli') spawns isolated CLI hub.
+			const cliUrl = await service.ensureRunningForAppDataDir('antigravity-cli', env);
+			const cliState = service.getCurrentState('antigravity-cli');
+			assert.ok(cliUrl && cliState, 'expected CLI hub to start on demand');
+			spawnedPids.add(cliState.pid);
+			assert.strictEqual(cliUrl, cliState.serverUrl);
+			assert.notStrictEqual(cliState.port, ideState.port, 'CLI hub must listen on its own distinct port');
+			assert.notStrictEqual(cliState.pid, ideState.pid);
+
+			// Verify persisted CLI state/log files are isolated from IDE hub files.
+			const cliPersisted = JSON.parse(await fs.readFile(path.join(tmpDir, 'antigravity-cli-hub.json'), 'utf8')) as { pid: number; port: number; csrfToken?: string };
+			assert.strictEqual(cliPersisted.pid, cliState.pid);
+			assert.strictEqual(cliPersisted.port, cliState.port);
+			assert.strictEqual(typeof cliPersisted.csrfToken, 'string');
+			const idePersisted = JSON.parse(await fs.readFile(path.join(tmpDir, 'antigravity-hub.json'), 'utf8')) as { pid: number; port: number };
+			assert.strictEqual(idePersisted.pid, ideState.pid);
+			assert.strictEqual(idePersisted.port, ideState.port);
+
+			// Verify each spawned daemon received its matching --app_data_dir flag.
+			const http = await import('http');
+			const fetchJson = (url: string) => new Promise<{ appDataDir?: string }>((resolve, reject) => {
+				http.get(url, res => {
+					let body = '';
+					res.setEncoding('utf8');
+					res.on('data', chunk => { body += chunk; });
+					res.on('end', () => resolve(JSON.parse(body)));
+				}).on('error', reject);
+			});
+			assert.strictEqual((await fetchJson(`${ideState.serverUrl}/app-data-dir`)).appDataDir, 'antigravity');
+			assert.strictEqual((await fetchJson(`${cliState.serverUrl}/app-data-dir`)).appDataDir, 'antigravity-cli');
+
+			// 3. Multi-hub URL matching and bootstrap redirect routing.
+			assert.strictEqual(service.isHubUrl(`${ideState.serverUrl}/c/ide-1`), true);
+			assert.strictEqual(service.isHubUrl(`${cliState.serverUrl}/c/cli-1`), true);
+			assert.strictEqual(service.isHubUrl('http://127.0.0.1:65432/c/other'), false);
+
+			assert.strictEqual(service.needsBootstrapRedirect(`${ideState.serverUrl}/c/ide-1`, 'subFrame'), true);
+			assert.strictEqual(service.needsBootstrapRedirect(`${cliState.serverUrl}/c/cli-1`, 'subFrame'), true);
+
+			const ideRedirect = await service.mintBootstrapRedirect(`${ideState.serverUrl}/c/ide-1`, 'subFrame');
+			const cliRedirect = await service.mintBootstrapRedirect(`${cliState.serverUrl}/c/cli-1`, 'subFrame');
+			assert.ok(ideRedirect && cliRedirect);
+			assert.ok(ideRedirect.startsWith(`${ideState.serverUrl}/c/ide-1`), 'IDE redirect must stay on IDE hub port');
+			assert.ok(cliRedirect.startsWith(`${cliState.serverUrl}/c/cli-1`), 'CLI redirect must stay on CLI hub port');
+			assert.ok(new URL(ideRedirect).hash.includes('antigravityboot'));
+			assert.ok(new URL(cliRedirect).hash.includes('antigravitycliboot'));
+			assert.strictEqual(service.needsBootstrapRedirect(cliRedirect, 'subFrame'), false);
+
+			// 4. Stopping IDE hub keeps isActive() true via CLI hub, and ensureRunningForUrl(ideUrl) recovers ONLY IDE hub.
+			await new Promise<void>(resolve => {
+				const req = http.get(`${ideState.serverUrl}/exit-now`, res => {
+					res.resume();
+					res.on('end', resolve);
+				});
+				req.on('error', () => resolve());
+				req.on('close', () => resolve());
+			});
+			await new Promise(resolve => setTimeout(resolve, 150));
+			assert.strictEqual(isProcessAlive(ideState.pid), false);
+			assert.strictEqual(await service.isActive(), true, 'isActive() must remain true while CLI hub is alive');
+
+			await service.ensureRunningForUrl(`${ideState.serverUrl}/c/ide-1`);
+			const restartedIde = service.getCurrentState('antigravity');
+			assert.ok(restartedIde && restartedIde.pid !== ideState.pid);
+			spawnedPids.add(restartedIde.pid);
+			assert.strictEqual(service.getCurrentState('antigravity-cli')?.pid, cliState.pid, 'restarting IDE hub must not restart CLI hub');
+		} finally {
+			service?.dispose();
+			for (const pid of spawnedPids) {
+				try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test('CLI hub peer adoption reads cli daemon dir and ignores cli_*.json discovery files', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-cli-adopt-test-'));
+		const ideDaemonDir = path.join(tmpDir, 'daemon-ide');
+		const cliDaemonDir = path.join(tmpDir, 'daemon-cli');
+		await fs.mkdir(ideDaemonDir, { recursive: true });
+		await fs.mkdir(cliDaemonDir, { recursive: true });
+
+		const cliCsrf = 'cli-peer-csrf-token';
+		let cliServer: http.Server | undefined;
+		let decoyServer: http.Server | undefined;
+		let cliPid: number | undefined;
+		let decoyPid: number | undefined;
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			const http = await import('http');
+			cliServer = http.createServer((req, res) => {
+				if (req.url === '/' && req.method === 'GET') {
+					res.writeHead(200, { 'Content-Type': 'text/html' });
+					res.end('<html>cli-peer</html>');
+					return;
+				}
+				if (req.headers['x-codeium-csrf-token'] !== cliCsrf) {
+					res.writeHead(403);
+					res.end('forbidden');
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+					return;
+				}
+				if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ config: { sidecars: { enabled: true } } }));
+					return;
+				}
+				if (req.url === '/auth/mint') {
+					res.writeHead(200, { 'Content-Type': 'application/json' });
+					res.end(JSON.stringify({ bootstrapToken: 'cli-adopted-tok-1' }));
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+			await new Promise<void>(resolve => cliServer!.listen(0, '127.0.0.1', resolve));
+			const cliPort = (cliServer.address() as { port: number }).port;
+
+			// Live decoy server on a VALID port advertised only via cli_<port>.json — must be ignored by filename regex.
+			decoyServer = http.createServer((_req, res) => {
+				res.writeHead(200, { 'Content-Type': 'application/json' });
+				res.end(JSON.stringify({ authResult: { hasValidAuth: true }, config: { sidecars: { enabled: true } }, bootstrapToken: 'wrong-decoy-tok' }));
+			});
+			await new Promise<void>(resolve => decoyServer!.listen(0, '127.0.0.1', resolve));
+			const decoyPort = (decoyServer.address() as { port: number }).port;
+
+			const cliChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			cliPid = cliChild.pid;
+			const decoyChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+			decoyPid = decoyChild.pid;
+			assert.ok(cliPid && decoyPid);
+
+			// Decoy cli_<validPort>.json (newer mtime) must be ignored by peer discovery.
+			await fs.writeFile(path.join(cliDaemonDir, `hub_${cliPort}.json`), JSON.stringify({
+				pid: cliPid,
+				httpPort: cliPort,
+				csrfToken: cliCsrf,
+			}), { mode: 0o600 });
+			await new Promise(resolve => setTimeout(resolve, 25));
+			await fs.writeFile(path.join(cliDaemonDir, `cli_${decoyPort}.json`), JSON.stringify({
+				pid: decoyPid,
+				httpPort: decoyPort,
+				csrfToken: 'wrong-decoy',
+			}), { mode: 0o600 });
+
+			// Poison IDE daemon dir with a wrong CSRF for the same port to prove CLI lookups read cliDaemonDir, never ideDaemonDir.
+			await fs.writeFile(path.join(ideDaemonDir, `hub_${cliPort}.json`), JSON.stringify({
+				pid: cliPid,
+				httpPort: cliPort,
+				csrfToken: 'wrong-ide-dir-csrf',
+			}), { mode: 0o600 });
+
+			const fakeLsPath = path.join(tmpDir, 'should_not_spawn_cli_ls');
+			await fs.writeFile(fakeLsPath, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir, ideDaemonDir, 'antigravity', cliDaemonDir);
+			const env = { ...process.env, AEXUS_ANTIGRAVITY_LS_PATH: fakeLsPath };
+
+			const url = await service.ensureRunningForAppDataDir('antigravity-cli', env);
+			assert.strictEqual(url, `http://127.0.0.1:${cliPort}`);
+			const cliState = service.getCurrentState('antigravity-cli');
+			assert.strictEqual(cliState?.pid, cliPid);
+			assert.strictEqual(cliState?.bootstrapToken, 'cli-adopted-tok-1');
+			assert.strictEqual(service.getCurrentState('antigravity'), undefined, 'adopting CLI hub must not start IDE hub');
+
+			// Now verify persisted reattach WITHOUT inline csrfToken resolves CSRF from cliDaemonDir (not ideDaemonDir).
+			await fs.writeFile(path.join(tmpDir, 'antigravity-cli-hub.json'), JSON.stringify({
+				pid: cliPid,
+				port: cliPort,
+				serverUrl: `http://127.0.0.1:${cliPort}`,
+				bootstrapToken: 'cli-adopted-tok-1',
+				binaryPath: fakeLsPath,
+				startedAt: Date.now(),
+				backend: 'language_server',
+				sidecarsEnabled: true,
+			}), { mode: 0o600 });
+			service.dispose();
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir, ideDaemonDir, 'antigravity', cliDaemonDir);
+			const reattachedUrl = await service.ensureRunningForAppDataDir('antigravity-cli', env);
+			assert.strictEqual(reattachedUrl, `http://127.0.0.1:${cliPort}`);
+			const minted = await service.mintBootstrapRedirect(`http://127.0.0.1:${cliPort}/c/cli-reattach`, 'subFrame');
+			assert.ok(minted && minted.includes('#t=cli-adopted-tok-1'), 'mintBootstrapRedirect must read CSRF from cliDaemonDir');
+		} finally {
+			service?.dispose();
+			if (cliPid) {
+				try { process.kill(cliPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (decoyPid) {
+				try { process.kill(decoyPid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			if (cliServer) {
+				await new Promise<void>(resolve => cliServer!.close(() => resolve()));
+			}
+			if (decoyServer) {
+				await new Promise<void>(resolve => decoyServer!.close(() => resolve()));
+			}
+			await fs.rm(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	test('AntigravitySidecarTokenStore isolates sidecar tokens between IDE hub and CLI hub generations', () => {
+		const store = new AntigravitySidecarTokenStore();
+		let ideHub: IAntigravityHubState = {
+			pid: 10001,
+			port: 61001,
+			serverUrl: 'http://127.0.0.1:61001',
+			bootstrapToken: 'ide-boot-1',
+			binaryPath: '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
+			startedAt: 1000,
+			backend: 'language_server',
+			sidecarsEnabled: true,
+		};
+		let cliHub: IAntigravityHubState | undefined;
+
+		const dualHubStub = {
+			isHubUrl: (u: string) =>
+				u.startsWith(`${ideHub.serverUrl}/`) || u === ideHub.serverUrl
+				|| Boolean(cliHub && (u.startsWith(`${cliHub.serverUrl}/`) || u === cliHub.serverUrl)),
+			getCurrentState: () => ideHub,
+			getHubGenerationForUrl: (u: string) => {
+				if (u.startsWith(`${ideHub.serverUrl}/`) || u === ideHub.serverUrl) {
+					return { hubKey: 'antigravity' as const, generation: `${ideHub.pid}:${ideHub.port}` };
+				}
+				if (cliHub && (u.startsWith(`${cliHub.serverUrl}/`) || u === cliHub.serverUrl)) {
+					return { hubKey: 'antigravity-cli' as const, generation: `${cliHub.pid}:${cliHub.port}` };
+				}
+				return undefined;
+			},
+			getHubGenerationByKey: (hubKey: string) => {
+				if (hubKey === 'antigravity') {
+					return `${ideHub.pid}:${ideHub.port}`;
+				}
+				if (hubKey === 'antigravity-cli' && cliHub) {
+					return `${cliHub.pid}:${cliHub.port}`;
+				}
+				return undefined;
+			},
+		};
+
+		// 1. Record sidecar token under IDE hub
+		assert.strictEqual(
+			store.recordFromSubFrameRequest(1, 'http://localhost:62001/?token=tok-ide-1', `${ideHub.serverUrl}/?extensionView=true`, dualHubStub),
+			true,
+		);
+
+		// 2. Lazily start CLI hub and record sidecar token under CLI hub — IDE token MUST remain intact
+		cliHub = {
+			pid: 20001,
+			port: 61002,
+			serverUrl: 'http://127.0.0.1:61002',
+			bootstrapToken: 'cli-boot-1',
+			binaryPath: '/Applications/Antigravity.app/Contents/Resources/bin/language_server',
+			startedAt: 2000,
+			backend: 'language_server',
+			sidecarsEnabled: true,
+		};
+		assert.strictEqual(
+			store.recordFromSubFrameRequest(2, 'http://localhost:62002/?token=tok-cli-1', `${cliHub.serverUrl}/?extensionView=true`, dualHubStub),
+			true,
+		);
+		assert.deepStrictEqual(store.getToken(1, 'http://localhost:62001/api', dualHubStub), {
+			origin: 'http://localhost:62001',
+			token: 'tok-ide-1',
+		});
+		assert.deepStrictEqual(store.getToken(2, 'http://localhost:62002/api', dualHubStub), {
+			origin: 'http://localhost:62002',
+			token: 'tok-cli-1',
+		});
+
+		// 3. Restarting CLI hub evicts ONLY CLI sidecar tokens — IDE sidecar token MUST survive
+		cliHub = { ...cliHub, pid: 20002, port: 61004, serverUrl: 'http://127.0.0.1:61004' };
+		assert.strictEqual(store.getToken(2, 'http://localhost:62002/api', dualHubStub), undefined);
+		assert.deepStrictEqual(store.getToken(1, 'http://localhost:62001/api', dualHubStub), {
+			origin: 'http://localhost:62001',
+			token: 'tok-ide-1',
+		});
+
+		// 4. Record new CLI token, then restart IDE hub — evicts ONLY IDE sidecar tokens while CLI token survives
+		assert.strictEqual(
+			store.recordFromSubFrameRequest(2, 'http://localhost:62003/?token=tok-cli-2', `${cliHub.serverUrl}/?extensionView=true`, dualHubStub),
+			true,
+		);
+		ideHub = { ...ideHub, pid: 10002, port: 61003, serverUrl: 'http://127.0.0.1:61003' };
+		assert.strictEqual(store.getToken(1, 'http://localhost:62001/api', dualHubStub), undefined);
+		assert.deepStrictEqual(store.getToken(2, 'http://localhost:62003/api', dualHubStub), {
+			origin: 'http://localhost:62003',
+			token: 'tok-cli-2',
+		});
+
+		// 5. Same webContentsId + same sidecar origin across BOTH hubs must never overwrite or evict each other
+		assert.strictEqual(
+			store.recordFromSubFrameRequest(9, 'http://localhost:62500/?token=shared-ide-tok', `${ideHub.serverUrl}/?extensionView=true`, dualHubStub),
+			true,
+		);
+		assert.strictEqual(
+			store.recordFromSubFrameRequest(9, 'http://localhost:62500/?token=shared-cli-tok', `${cliHub.serverUrl}/?extensionView=true`, dualHubStub),
+			false,
+		);
+		assert.deepStrictEqual(
+			store.getToken(9, 'http://localhost:62500/api', dualHubStub, `${ideHub.serverUrl}/`),
+			{ origin: 'http://localhost:62500', token: 'shared-ide-tok' },
+		);
+		assert.deepStrictEqual(
+			store.getToken(9, 'http://localhost:62500/api', dualHubStub, `${cliHub.serverUrl}/`),
+			{ origin: 'http://localhost:62500', token: 'shared-cli-tok' },
+		);
+
+		// Filling 32+ origins under CLI hub on webContents 9 must NEVER evict IDE hub's origin on webContents 9
+		for (let i = 0; i < 40; i++) {
+			store.recordFromSubFrameRequest(9, `http://localhost:${63000 + i}/?token=cli-fill-${i}`, `${cliHub.serverUrl}/`, dualHubStub);
+		}
+		assert.deepStrictEqual(
+			store.getToken(9, 'http://localhost:62500/api', dualHubStub, `${ideHub.serverUrl}/`),
+			{ origin: 'http://localhost:62500', token: 'shared-ide-tok' },
+		);
+
+		// Restarting CLI hub after shared origin collision must still leave IDE hub token intact (even without parentHubUrl)
+		cliHub = { ...cliHub, pid: 20003, port: 61005, serverUrl: 'http://127.0.0.1:61005' };
+		assert.deepStrictEqual(
+			store.getToken(9, 'http://localhost:62500/api', dualHubStub),
+			{ origin: 'http://localhost:62500', token: 'shared-ide-tok' },
+		);
+	});
+
+	test('preserves intermediate port across repeated migrations and treats localhost consistently with 127.0.0.1', async function () {
+		if (isWindows) {
+			this.skip();
+		}
+		// Helper check: localhost:<port> matches current port and redirects canonically to 127.0.0.1:<port>
+		assert.strictEqual(needsHubBootstrapRedirect(stateV1, 'http://localhost:50268/c/conv-1', 'subFrame'), true);
+		assert.strictEqual(
+			buildHubBootstrapRedirect(stateV1, 'http://localhost:50268/c/conv-1', 'subFrame'),
+			'http://127.0.0.1:50268/c/conv-1?_aexusBoot=aaaa1111#t=aaaa1111bbbb2222',
+		);
+		// Empty bootstrapToken on adopted state still needs redirect and supports fresh overrideToken
+		const emptyBootState: IAntigravityHubState = { ...stateV1, bootstrapToken: '' };
+		assert.strictEqual(needsHubBootstrapRedirect(emptyBootState, 'http://127.0.0.1:50268/c/conv-1', 'subFrame'), true);
+		assert.strictEqual(
+			buildHubBootstrapRedirect(emptyBootState, 'http://127.0.0.1:50268/c/conv-1', 'subFrame', undefined, 'fresh12345678'),
+			'http://127.0.0.1:50268/c/conv-1?_aexusBoot=fresh123#t=fresh12345678',
+		);
+
+		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aexus-hub-migrate-test-'));
+		const servers: http.Server[] = [];
+		const pids: number[] = [];
+		let service: AntigravityHubDaemonService | undefined;
+
+		try {
+			const http = await import('http');
+			const startDummyHub = async (csrf: string, allowMint = true) => {
+				let mintEnabled = allowMint;
+				let mintSeq = 0;
+				const srv = http.createServer((req, res) => {
+					if (req.url === '/' && req.method === 'GET') {
+						res.writeHead(200, { 'Content-Type': 'text/html' });
+						res.end('<html>ok</html>');
+						return;
+					}
+					if (req.headers['x-codeium-csrf-token'] !== csrf) {
+						res.writeHead(403);
+						res.end('forbidden');
+						return;
+					}
+					if (req.url === '/exa.language_server_pb.LanguageServerService/GetAuthStatus') {
+						res.writeHead(200, { 'Content-Type': 'application/json' });
+						res.end(JSON.stringify({ authResult: { hasValidAuth: true } }));
+						return;
+					}
+					if (req.url === '/exa.language_server_pb.LanguageServerService/GetServerConfiguration') {
+						res.writeHead(200, { 'Content-Type': 'application/json' });
+						res.end(JSON.stringify({ config: { sidecars: { enabled: true } } }));
+						return;
+					}
+					if (req.url === '/auth/mint') {
+						if (!mintEnabled) {
+							res.writeHead(503);
+							res.end('transient');
+							return;
+						}
+						mintSeq++;
+						res.writeHead(200, { 'Content-Type': 'application/json' });
+						res.end(JSON.stringify({ bootstrapToken: `minted${mintSeq}abcdef` }));
+						return;
+					}
+					res.writeHead(404);
+					res.end();
+				});
+				await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve));
+				const port = (srv.address() as { port: number }).port;
+				const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000);'], { stdio: 'ignore' });
+				assert.ok(child.pid);
+				servers.push(srv);
+				pids.push(child.pid);
+				return { port, pid: child.pid, setMintEnabled: (v: boolean) => { mintEnabled = v; } };
+			};
+
+			const h1 = await startDummyHub('csrf-1');
+			const h2 = await startDummyHub('csrf-2');
+			const h3 = await startDummyHub('csrf-3', false); // starts with transient /auth/mint failure on adoption!
+
+			const fakeLsPath = path.join(tmpDir, 'no_spawn_ls');
+			await fs.writeFile(fakeLsPath, '#!/bin/sh\nexit 99\n', { mode: 0o700 });
+			const env = { ...process.env, AEXUS_ANTIGRAVITY_LS_PATH: fakeLsPath };
+
+			const writePersisted = (port: number, pid: number, csrf: string, boot: string) => fs.writeFile(
+				path.join(tmpDir, 'antigravity-hub.json'),
+				JSON.stringify({
+					pid,
+					port,
+					serverUrl: `http://127.0.0.1:${port}`,
+					bootstrapToken: boot,
+					binaryPath: fakeLsPath,
+					startedAt: Date.now(),
+					backend: 'language_server',
+					sidecarsEnabled: true,
+					csrfToken: csrf,
+				}),
+				{ mode: 0o600 },
+			);
+
+			service = new AntigravityHubDaemonService(new NullLogService(), tmpDir);
+
+			// Migration 1 -> 2 -> 3
+			await writePersisted(h1.port, h1.pid, 'csrf-1', 'boot1111aaaa');
+			assert.strictEqual((await service.ensureRunning(env))?.port, h1.port);
+
+			// Kill h1 and migrate to h2
+			try { process.kill(h1.pid, 'SIGTERM'); } catch { /* ignore */ }
+			await new Promise(resolve => setTimeout(resolve, 100));
+			await writePersisted(h2.port, h2.pid, 'csrf-2', 'boot2222bbbb');
+			assert.strictEqual((await service.ensureRunning(env))?.port, h2.port);
+
+			// Kill h2 and adopt h3 via peer discovery while /auth/mint transiently fails (bootstrapToken === '')
+			try { process.kill(h2.pid, 'SIGTERM'); } catch { /* ignore */ }
+			await new Promise(resolve => setTimeout(resolve, 100));
+			await fs.unlink(path.join(tmpDir, 'antigravity-hub.json'));
+			const daemonDir = path.join(tmpDir, 'daemon');
+			await fs.mkdir(daemonDir, { recursive: true });
+			await fs.writeFile(path.join(daemonDir, `hub_${h3.port}.json`), JSON.stringify({
+				pid: h3.pid,
+				httpPort: h3.port,
+				csrfToken: 'csrf-3',
+			}), { mode: 0o600 });
+
+			const adopted3 = await service.ensureRunning(env);
+			assert.strictEqual(adopted3?.port, h3.port);
+			assert.strictEqual(adopted3?.bootstrapToken, '', 'transient adoption mint failure produces empty bootstrapToken');
+
+			// Intermediate port h2 MUST remain recognized as a retired hub port alongside h1!
+			assert.strictEqual(service.isHubUrl(`http://127.0.0.1:${h1.port}/c/old-1`), true);
+			assert.strictEqual(service.isHubUrl(`http://127.0.0.1:${h2.port}/c/old-2`), true, 'intermediate port h2 must stay in retiredPorts');
+			assert.strictEqual(service.isHubUrl(`http://localhost:${h3.port}/c/cur-3`), true);
+
+			// Even with empty bootstrapToken, needsBootstrapRedirect MUST be true (both 127.0.0.1 and localhost, and retired h2)!
+			assert.strictEqual(service.needsBootstrapRedirect(`http://127.0.0.1:${h3.port}/c/cur-3`, 'subFrame'), true);
+			assert.strictEqual(service.needsBootstrapRedirect(`http://localhost:${h3.port}/c/cur-3`, 'subFrame'), true);
+			assert.strictEqual(service.needsBootstrapRedirect(`http://127.0.0.1:${h2.port}/c/old-2`, 'subFrame'), true);
+
+			// Once /auth/mint recovers on h3, mintBootstrapRedirect MUST succeed, self-heal bootstrapToken, and stay idempotent!
+			h3.setMintEnabled(true);
+			const redirFromH2 = await service.mintBootstrapRedirect(`http://127.0.0.1:${h2.port}/c/old-2`, 'subFrame');
+			assert.ok(redirFromH2 && redirFromH2.startsWith(`http://127.0.0.1:${h3.port}/c/old-2?_aexusBoot=minted1a#t=minted1abcdef`));
+			assert.strictEqual(service.getCurrentState()?.bootstrapToken, 'minted1abcdef');
+			assert.strictEqual(service.needsBootstrapRedirect(redirFromH2, 'subFrame'), false);
+
+			// localhost:<h3.port> must also redirect canonically to 127.0.0.1:<h3.port>
+			const redirFromLocalhost = await service.mintBootstrapRedirect(`http://localhost:${h3.port}/c/cur-3`, 'subFrame');
+			assert.ok(redirFromLocalhost && redirFromLocalhost.startsWith(`http://127.0.0.1:${h3.port}/c/cur-3?_aexusBoot=minted1a#t=minted2abcdef`));
+		} finally {
+			service?.dispose();
+			for (const pid of pids) {
+				try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+			}
+			for (const srv of servers) {
+				await new Promise<void>(resolve => srv.close(() => resolve()));
 			}
 			await fs.rm(tmpDir, { recursive: true, force: true });
 		}

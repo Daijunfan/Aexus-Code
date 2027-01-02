@@ -41,6 +41,7 @@ import { CLAUDE_PANEL_VIEW_TYPE, CODEX_EDITOR_VIEW_TYPE } from '../browser/adeNa
 import { IBrowserViewModel, IBrowserViewWorkbenchService } from '../../browserView/common/browserView.js';
 import { focusWebContentsViewContainer, WebContentsViewHost } from '../../browserView/electron-browser/webContentsViewHost.js';
 import { markExplicitBuiltInChatFallback } from '../browser/adeNativeEditor.js';
+import { AntigravityAppDataDir, registerAntigravityHubEnsurer } from '../browser/adeSessionEditor.js';
 import {
 	registerRemoteEvictionSafetyChecker,
 	registerWarmRemoteViewCounter,
@@ -1573,6 +1574,10 @@ CommandsRegistry.registerCommand('_aexus.openRemoteDiffInHost', async (
 	return isOpenedEditorPane(pane);
 });
 
+interface IAntigravityHubMainChannel {
+	ensureRunningForAppDataDir?(appDataDir: AntigravityAppDataDir): Promise<string | undefined>;
+}
+
 class AdeEvictionSafetyContribution extends Disposable implements IWorkbenchContribution {
 	static readonly ID = 'workbench.contrib.adeEvictionSafety';
 
@@ -1582,6 +1587,7 @@ class AdeEvictionSafetyContribution extends Disposable implements IWorkbenchCont
 		super();
 		const webviewService = ProxyChannel.toService<IWebviewManagerService>(mainProcessService.getChannel('webview'));
 		const browserViewService = ProxyChannel.toService<IBrowserViewService>(mainProcessService.getChannel(ipcBrowserViewChannelName));
+		const antigravityHubService = ProxyChannel.toService<IAntigravityHubMainChannel>(mainProcessService.getChannel('antigravityHub'));
 		this._register(registerWebviewEvictionSafetyChecker(async (windowId, frameName) => {
 			try {
 				return typeof webviewService.checkFrameEvictionSafety === 'function'
@@ -1600,7 +1606,16 @@ class AdeEvictionSafetyContribution extends Disposable implements IWorkbenchCont
 				return 'unknown';
 			}
 		}));
+		this._register(registerAntigravityHubEnsurer(async appDataDir => {
+			try {
+				return typeof antigravityHubService.ensureRunningForAppDataDir === 'function'
+					? await antigravityHubService.ensureRunningForAppDataDir(appDataDir)
+					: undefined;
+			} catch {
+				return undefined;
+			}
+		}));
 	}
 }
 
-registerWorkbenchContribution2(AdeEvictionSafetyContribution.ID, AdeEvictionSafetyContribution, WorkbenchPhase.AfterRestored);
+registerWorkbenchContribution2(AdeEvictionSafetyContribution.ID, AdeEvictionSafetyContribution, WorkbenchPhase.BlockRestore);

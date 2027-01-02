@@ -24,7 +24,7 @@ import { openPiEditor } from './adePiEditor.js';
 import { adeBi } from '../common/adeLocalization.js';
 import { isStandaloneAgentSessionResource, normalizeAdeShortEngineId } from '../common/ade.js';
 import type { IAdeEngineSession } from './adeSessionsService.js';
-import type { AdeExtensionWebviewEditorInput } from './adeSessionEditor.js';
+import type { AdeExtensionWebviewEditorInput, AntigravityAppDataDir } from './adeSessionEditor.js';
 import type { AdePageTab } from './adePageTab.js';
 
 // Plugin panels have their own URIs. Remember the actual editor, without
@@ -460,6 +460,12 @@ interface NativeTarget {
 	readonly unmaterialized?: boolean;
 	readonly secretary?: boolean;
 	readonly nativeUnsupported?: boolean;
+	readonly appDataDir?: AntigravityAppDataDir;
+	readonly pinned?: boolean;
+	readonly sticky?: boolean;
+	readonly index?: number;
+	readonly preserveLabel?: boolean;
+	readonly shouldCommit?: () => boolean;
 	readonly projectUri?: URI;
 	readonly codexHostQuery?: string;
 }
@@ -616,13 +622,25 @@ async function doOpenNativeEditor(
 		await commands.executeCommand('_aexus.openRemoteTab', nativeRemoteRequest(targetFolder, engine, id), target?.resource, target?.label ?? info?.label);
 		return { result: true, cancelled: false };
 	}
+	let resolvedAppDataDir: AntigravityAppDataDir | undefined = target?.appDataDir ?? info?.appDataDir;
 	if (engine === 'antigravity' && target && id && folder.scheme === Schemas.file) {
-		const agyInfo = info ?? await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource).catch(() => undefined);
+		const agyInfo = (info && (info.nativeUnsupported !== undefined || info.appDataDir !== undefined))
+			? info
+			: (target.nativeUnsupported !== undefined || target.appDataDir !== undefined)
+				? target
+				: await commands.executeCommand<NativeTarget | undefined>('aexus.agentEngines.info', target.resource).catch(() => undefined);
 		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
+		resolvedAppDataDir = agyInfo?.appDataDir ?? resolvedAppDataDir;
 		if (agyInfo?.nativeUnsupported) {
-			// antigravity-cli conversations live in ~/.gemini/antigravity-cli and cannot be opened
-			// by google.google-antigravity's --app_data_dir=antigravity hub; fall back to ChatEditorInput.
 			return { result: false, cancelled: false };
+		}
+		if (resolvedAppDataDir === 'antigravity-cli') {
+			const { ensureAntigravityHubRunning } = await import('./adeSessionEditor.js');
+			const cliHubUrl = await ensureAntigravityHubRunning('antigravity-cli');
+			if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
+			if (!cliHubUrl) {
+				return { result: false, cancelled: false };
+			}
 		}
 	}
 	const extension = await extensions.getExtension(extensionId);
@@ -642,13 +660,19 @@ async function doOpenNativeEditor(
 	if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
 	// A deferred page tab may finish resolving while its page menu is open.
 	// Stay on the current page: only reuse an editor already open in a visible current-page group.
-	const reveal = { pinned: true, preserveFocus: !!isCurrent };
+	const reveal = {
+		pinned: target?.pinned ?? true,
+		...(target?.sticky ? { sticky: true } : {}),
+		...(target?.index !== undefined && target.index >= 0 ? { index: target.index } : {}),
+		preserveFocus: !!isCurrent,
+	};
 	const targetCodexHostQuery = engine === 'codex' ? normalizeCodexHostQuery(target?.codexHostQuery ?? info?.codexHostQuery) : '';
 	const rememberSession = (editor: EditorInput) => {
 		if (target) {
 			openedSessions.set(editor, {
 				resource: target.resource, projectUri: folder, nativeId: info?.nativeId ?? target.nativeId,
 				provisional: info?.provisional ?? target.provisional, unmaterialized: info?.unmaterialized ?? target.unmaterialized,
+				...(resolvedAppDataDir ? { appDataDir: resolvedAppDataDir } : {}),
 				codexHostQuery: targetCodexHostQuery, label: target.label ?? info?.label,
 			});
 		}
@@ -660,6 +684,13 @@ async function doOpenNativeEditor(
 	const previousGroup = target && currentPageGroups.find(g => g.editors.some(matchesTarget));
 	const previous = target && previousGroup?.editors.find(matchesTarget);
 	if (previous && previousGroup && !(engine === 'pi' && previous.typeId === 'workbench.input.adeExtensionWebview')) {
+		if (target?.shouldCommit && !target.shouldCommit()) { return { result: false, cancelled: true }; }
+		if (resolvedAppDataDir && previous.typeId === 'workbench.input.adeExtensionWebview') {
+			const webviewInput = previous as AdeExtensionWebviewEditorInput;
+			if (webviewInput.conversation.appDataDir !== resolvedAppDataDir) {
+				webviewInput.conversation = { ...webviewInput.conversation, appDataDir: resolvedAppDataDir };
+			}
+		}
 		await previousGroup.openEditor(previous, reveal);
 		if (!previous.isDisposed()) {
 			rememberSession(previous);
@@ -712,6 +743,7 @@ async function doOpenNativeEditor(
 				.catch(error => console.warn('Unable to recover Codex clipboard images', error));
 		}
 		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
+		if (target?.shouldCommit && !target.shouldCommit()) { return { result: false, cancelled: true }; }
 		const pane = await editors.openEditor({ resource: codexEditorResource(id, targetCodexHostQuery), options: { ...reveal, override: CODEX_EDITOR_VIEW_TYPE } });
 		const opened = pane?.input;
 		if (!opened || opened.isDisposed()) {
@@ -750,9 +782,13 @@ async function doOpenNativeEditor(
 		if (!view) { return { result: false, cancelled: false }; }
 		const { AdeExtensionWebviewEditorInput } = await import('./adeSessionEditor.js');
 		if (isCurrent && !isCurrent()) { return { result: true, cancelled: true }; }
+		if (target?.shouldCommit && !target.shouldCommit()) { return { result: false, cancelled: true }; }
 		const input = instantiation.createInstance(AdeExtensionWebviewEditorInput, engine, view, extensionId, engineId, {
 			projectId: folder?.toString(), session: target?.resource.toString(), nativeId: id,
-			label: target?.label || info?.label, draft: target ? undefined : generateUuid(),
+			label: target?.label || info?.label,
+			...(target?.preserveLabel ? { preserveLabel: true } : {}),
+			draft: target ? undefined : generateUuid(),
+			...(resolvedAppDataDir ? { appDataDir: resolvedAppDataDir } : {}),
 		});
 		rememberSession(input);
 		await editors.openEditor(input, reveal);
